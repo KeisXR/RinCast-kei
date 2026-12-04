@@ -3,6 +3,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -40,6 +41,9 @@ struct android_app;
 namespace rv {
 
 enum class Mode { Home, Connecting, Desktop, LaunchingVr, Vr };
+
+// The panel that opens just above the dock, one at a time.
+enum class DockPopup { None, Audio, Shortcuts, Monitors };
 
 struct MonitorInfo {
     std::string id;
@@ -125,9 +129,28 @@ class App {
     void ToggleWindow(const std::string& id, bool show);
     void ToggleWindow(const std::string& id) { ToggleWindow(id, !IsVisible(id)); }
     bool IsVisible(const std::string& id);
+    // All monitors at once (the dock's Desktop button). Which ones are shown among them stays
+    // as chosen (SetMonitorShown).
     void ShowMonitors(bool show);
     bool MonitorsVisible() const { return m_monitorsVisible; }
+    // One monitor of the connected PC: a hidden one isn't streamed at all, which saves the
+    // bandwidth and the headset's decoder. Remembered per PC.
+    bool MonitorShown(const std::string& monitorId);
+    void SetMonitorShown(const std::string& monitorId, bool shown);
+    bool MonitorStreaming(const std::string& monitorId) const;
+    void ShowAllMonitors();
+    // Forgets where this PC's monitors were put and arranges them as at first.
+    void ResetMonitorLayout();
+    // The panel above the dock: opening one closes the other; the same button closes it.
+    // anchorX: where on the dock's canvas the button that opened it is (its centre, in px).
+    DockPopup CurrentDockPopup() const { return m_dockPopup; }
+    void ToggleDockPopup(DockPopup popup, float anchorX);
+    bool MicMuted() const { return m_micMuted; }
+    void SetMicMuted(bool muted);
     void SendKey(uint16_t vk, bool down);
+    // Presses the keys in order and lets them go in reverse: modifiers first, e.g. {VK_CONTROL, 'C'}.
+    void SendKeyChord(std::initializer_list<uint16_t> vks) { SendKeyChord(vks.begin(), vks.size()); }
+    void SendKeyChord(const uint16_t* vks, size_t count);
     void SendText(const std::string& text);
     void PostNotice(const std::string& text, const std::string& level = "info", const std::string& action = {});
     void DismissNotice();
@@ -179,7 +202,19 @@ class App {
     void OnVideoFrame(rc::ReceivedFrame&& frame);
     void ConfigureDesktopStreams(const json& streams);
     void ConfigureVrStream(const json& stream);
+    // force: the dock goes in front of the user and every monitor around it, where it was saved
+    // for this PC or in its default place. Otherwise only monitors not placed yet are placed.
     void LayoutMonitors(bool force);
+    // The monitors' place relative to the dock, kept for this PC (and saved with the settings).
+    void CaptureMonitorLayouts(bool save);
+    void OnWindowDragEnd(Window& w);
+    void OnWindowClose(Window& w);
+    // Asks the PC for the monitors that are shown, or stops the desktop when none is.
+    void StartDesktopStreams();
+    void UpdateDockPopup();
+    std::string PcKey();
+    std::map<std::string, MonitorLayout>& SavedMonitors() { return m_settings.monitorLayouts[PcKey()]; }
+    Window* MonitorWindow(const std::string& monitorId);
     void LayoutHome(bool force);
     void FollowSpaceChange(const Pose& before, const Pose& after);
     std::string MonitorKey(const DesktopStreamInfo& d) const;
@@ -288,14 +323,20 @@ class App {
     std::map<uint8_t, XrSwapchainGl> m_monitorLayers;
     std::map<uint8_t, bool> m_monitorFresh;
     bool m_monitorsVisible = true;
-    // Where each monitor (MonitorKey) was last, for this run of the app: a reconnection or a
-    // new stream list puts it back there instead of laying everything out again.
+    // Where each monitor (MonitorKey) was last, for this run of the app (pinned state + session fallback).
     struct MonitorPlacement {
         Pose pose;
         float widthM = 1, aspect = 0.5625f;
         bool pinned = false;
     };
     std::map<std::string, MonitorPlacement> m_monitorPlacements;
+    bool m_monitorsLaidOut = false;
+    std::set<std::string> m_placedMonitors;  // monitor ids placed this session
+    bool m_desktopStartPending = false;      // waiting for the PC's monitor list to choose from
+    bool m_desktopStreamsDirty = false;      // which monitors are shown changed: ask the PC next frame
+    DockPopup m_dockPopup = DockPopup::None;
+    float m_dockPopupAnchor = 0;             // px on the dock's canvas
+    bool m_micMuted = false;                 // the dock's mute: the microphone stays open, nothing is sent
     int m_vrEyeWidth = 0, m_vrEyeHeight = 0;
     rc::VideoCodec m_vrCodec = rc::VideoCodec::HEVC;
     // Foveated encoding: the stream's frames are squeezed (see rc::VrFoveationMetadata);

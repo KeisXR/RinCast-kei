@@ -12,6 +12,71 @@ namespace rv {
 
 using json = nlohmann::json;
 
+namespace {
+
+json LayoutsToJson(const MonitorLayouts& layouts) {
+    json pcs = json::object();
+    for (const auto& [pc, monitors] : layouts) {
+        json list = json::object();
+        for (const auto& [id, m] : monitors) {
+            json e = {{"visible", m.visible}, {"hasLayout", m.hasLayout}};
+            if (m.hasLayout) {
+                e["widthM"] = m.widthM;
+                e["curveRadius"] = m.curveRadius;
+                e["position"] = {m.position[0], m.position[1], m.position[2]};
+                e["orientation"] = {m.orientation[0], m.orientation[1], m.orientation[2], m.orientation[3]};
+            }
+            list[id] = e;
+        }
+        if (!list.empty()) pcs[pc] = list;
+    }
+    return pcs;
+}
+
+// Anything unreadable is left out, or falls back to "shown, placed by default".
+MonitorLayouts LayoutsFromJson(const json& j) {
+    MonitorLayouts out;
+    if (!j.is_object()) return out;
+    for (const auto& [pc, list] : j.items()) {
+        if (pc.empty() || !list.is_object()) continue;
+        for (const auto& [id, e] : list.items()) {
+            if (id.empty() || !e.is_object()) continue;
+            MonitorLayout m;
+            const auto boolean = [&](const char* k, bool fallback) {
+                return e.contains(k) && e[k].is_boolean() ? e[k].get<bool>() : fallback;
+            };
+            const auto number = [&](const json& v, float& f) {
+                if (!v.is_number()) return false;
+                f = v.get<float>();
+                return std::isfinite(f);
+            };
+            m.visible = boolean("visible", true);
+            m.hasLayout = boolean("hasLayout", false);
+            if (m.hasLayout) {
+                bool ok = e.contains("widthM") && number(e["widthM"], m.widthM) && m.widthM > 0.05f &&
+                          e.contains("curveRadius") && number(e["curveRadius"], m.curveRadius) && m.curveRadius >= 0;
+                const json p = e.value("position", json()), q = e.value("orientation", json());
+                ok = ok && p.is_array() && p.size() == 3 && q.is_array() && q.size() == 4;
+                for (int i = 0; ok && i < 3; i++) ok = number(p[i], m.position[i]);
+                for (int i = 0; ok && i < 4; i++) ok = number(q[i], m.orientation[i]);
+                const float n = ok ? std::sqrt(m.orientation[0] * m.orientation[0] + m.orientation[1] * m.orientation[1] +
+                                               m.orientation[2] * m.orientation[2] + m.orientation[3] * m.orientation[3])
+                                   : 0.f;
+                if (ok && n > 1e-4f) {
+                    for (float& c : m.orientation) c /= n;
+                } else {
+                    m = MonitorLayout{};
+                    m.visible = boolean("visible", true);
+                }
+            }
+            out[pc][id] = m;
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
 json HeadsetSettings::ToJson() const {
     return {{"environment", environment},
             {"skyBrightness", skyBrightness},
@@ -38,6 +103,7 @@ json HeadsetSettings::ToJson() const {
             {"desktopInput", desktopInput},
             {"desktopLaserAutoSleep", desktopLaserAutoSleep},
             {"pinWindowsByDefault", pinWindowsByDefault},
+            {"monitorLayouts", LayoutsToJson(monitorLayouts)},
             {"upscaling", upscaling},
             {"frameGeneration", frameGeneration},
             {"bodyTracking", bodyTracking},
@@ -114,6 +180,7 @@ void HeadsetSettings::FromJson(const json& j) {
     get("desktopInput", desktopInput);
     get("desktopLaserAutoSleep", desktopLaserAutoSleep);
     get("pinWindowsByDefault", pinWindowsByDefault);
+    if (j.contains("monitorLayouts")) monitorLayouts = LayoutsFromJson(j["monitorLayouts"]);
     get("upscaling", upscaling);
     get("frameGeneration", frameGeneration);
     get("bodyTracking", bodyTracking);

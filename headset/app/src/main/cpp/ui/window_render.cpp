@@ -23,8 +23,14 @@ void WindowManager::RenderChrome(Window& w, HitZone hover) {
         const bool hot = hover == HitZone::Pin;
         const Color pinColor = w.pinned ? Color(0.42f, 0.7f, 1.f, 1.f) : Color(1, 1, 1, hot ? 1.f : 0.55f);
         if (hot || w.pinned)
-            m_r->RectFill({cw * 0.73f, 4, cw * 0.14f, ch - 8.f}, Color(0.12f, 0.2f, 0.32f, hot ? 0.85f : 0.55f), 8);
+            m_r->RectFill({cw * WindowManager::kPinLeft, 4, cw * (WindowManager::kPinRight - WindowManager::kPinLeft), ch - 8.f}, Color(0.12f, 0.2f, 0.32f, hot ? 0.85f : 0.55f), 8);
         m_r->Icon("push_pin", cw * 0.8f, ch / 2.f, 34, pinColor);
+    }
+    if (w.closable) {
+        const bool hot = hover == HitZone::Close;
+        const float left = cw * WindowManager::kCloseLeft, width = cw * (WindowManager::kCloseRight - WindowManager::kCloseLeft);
+        if (hot) m_r->RectFill({left, 4, width, ch - 8.f}, Color(0.66f, 0.13f, 0.1f, 0.85f), 8);
+        m_r->Icon("close", left + width / 2, ch / 2.f, 34, Color(1, 1, 1, hot ? 1.f : 0.55f));
     }
     if (w.resizable) {  // always there, so it can be found: faint until pointed at
         const Color c = hover == HitZone::None ? Color(1, 1, 1, 0.3f) : Color(1, 1, 1, 0.6f);

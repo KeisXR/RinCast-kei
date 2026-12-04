@@ -1154,6 +1154,9 @@ void BuildMain(Ui& ui, const Rect& r) {
 
 // ---- Dock ---------------------------------------------------------------------
 
+// The dock's canvas: the connection summary, then the buttons in groups.
+constexpr int kDockCanvasW = 1300, kDockCanvasH = 112;
+
 void BuildDock(Ui& ui, const Rect& r) {
     App& app = *g_app;
     UiRenderer& R = ui.R();
@@ -1166,22 +1169,28 @@ void BuildDock(Ui& ui, const Rect& r) {
     R.TextIn(sub, {r.x + 24, r.y + 54, 176, 30}, 19, slow ? kWarn : kMuted);
     R.RectFill({r.x + 212, r.y + 14, 2, r.h - 28}, kLine);
 
+    const HeadsetSettings& s = app.Settings();
+    const bool micOn = s.micPassthrough && Platform::HasMicPermission();
+    const bool muted = micOn && app.MicMuted();
     struct Btn {
         const char* id;
         const char* icon;
         const char* label;
     };
     // The labels are i18n keys; "SteamVR" isn't one and Tr passes it through.
-    const Btn btns[] = {{"monitors", "desktop_windows", "nav.desktop"}, {"games", "sports_esports", "nav.games"},
-                        {"keyboard", "keyboard", "dock.keyboard"}, {"menu", "apps", "dock.menu"},
+    const Btn btns[] = {{"monitors", "desktop_windows", "nav.desktop"}, {"screens", "monitor", "dock.screens"},
+                        {"games", "sports_esports", "nav.games"}, {"keyboard", "keyboard", "dock.keyboard"},
+                        {"menu", "apps", "dock.menu"},
+                        {"mic", micOn && !muted ? "mic" : "mic_off", muted ? "dock.muted" : micOn ? "dock.mic" : "dock.micOff"},
+                        {"audio", "volume_up", "dock.audio"}, {"shortcuts", "keyboard_tab", "dock.shortcuts"},
                         {"steamvr", "rocket_launch", app.VrRunning() ? "btn.backToVr" : "dock.steamvr"}, {"recenter", "center_focus_strong", "btn.recenter"},
                         {"disconnect", "logout", "btn.disconnect"}};
-    const float bw = 100, gap = 4;
+    const float bw = 90, gap = 4;
     float x = r.x + 224;
     int index = 0;
     for (const auto& b : btns) {
-        // Toggles, then one-shot actions, then the way out.
-        if (index == 4 || index == 6) {
+        // Toggles and panels, the microphone and the PC, one-shot actions, then the way out.
+        if (index == 5 || index == 8 || index == 10) {
             R.RectFill({x + 4, r.y + 14, 2, r.h - 28}, kLine);
             x += 14;
         }
@@ -1189,16 +1198,39 @@ void BuildDock(Ui& ui, const Rect& r) {
         const Rect br{x, r.y + 8, bw, r.h - 16};
         const std::string id = b.id;
         const bool panel = app.IsVisible("home");
+        const DockPopup popup = app.CurrentDockPopup();
         bool active = false;
         if (id == "monitors") active = app.MonitorsVisible();
+        if (id == "screens") active = popup == DockPopup::Monitors;
         if (id == "games") active = panel && g_page == kGames;
         if (id == "keyboard") active = app.IsVisible("keyboard");
         if (id == "menu") active = panel;
+        if (id == "audio") active = popup == DockPopup::Audio;
+        if (id == "shortcuts") active = popup == DockPopup::Shortcuts;
         // Disconnecting takes a second press within a few seconds: it ends what you're doing.
         const bool armed = id == "disconnect" && ui.Time() - g_disconnectArmed < 4.f;
         if (armed) R.RectFill(br, kDangerFill, kRadius);
+        // Muted stands out: whatever is said isn't heard on the PC.
+        if (id == "mic" && muted) R.RectFill(br, kDangerFill, kRadius);
         if (ui.IconButton(b.id, br, armed ? "warning" : b.icon, active, armed ? Tr("btn.pressAgain") : Tr(b.label))) {
+            const float anchor = br.x + br.w / 2 - r.x;
             if (id == "monitors") app.ShowMonitors(!app.MonitorsVisible());
+            if (id == "screens") app.ToggleDockPopup(DockPopup::Monitors, anchor);
+            if (id == "audio") app.ToggleDockPopup(DockPopup::Audio, anchor);
+            if (id == "shortcuts") app.ToggleDockPopup(DockPopup::Shortcuts, anchor);
+            if (id == "mic") {
+                if (micOn) {
+                    app.SetMicMuted(!muted);
+                    ui.Announce(Tr(muted ? "dock.mic" : "dock.muted"));
+                } else if (Platform::HasMicPermission()) {
+                    // Off in the settings: one press turns it on, unmuted.
+                    app.SetMicMuted(false);
+                    app.Settings().micPassthrough = true;
+                    app.ApplyStreamSettings();
+                } else {
+                    app.ToggleDockPopup(DockPopup::Audio, anchor);  // says why it can't
+                }
+            }
             if (id == "games") {
                 if (panel && g_page == kGames) {
                     app.ToggleWindow("home", false);
@@ -1221,6 +1253,130 @@ void BuildDock(Ui& ui, const Rect& r) {
             }
         }
         x += bw + gap;
+    }
+}
+
+// ---- Dock popups -----------------------------------------------------------------
+
+void PopupTitle(Ui& ui, const Rect& r, const char* icon, const std::string& title) {
+    ui.R().Icon(icon, r.x + 40, r.y + 38, 30, kAccent);
+    ui.R().TextIn(title, {r.x + 66, r.y + 18, r.w - 90, 40}, 24, kText, Face::SemiBold);
+}
+
+void BuildAudioPopup(Ui& ui, const Rect& r) {
+    App& app = *g_app;
+    HeadsetSettings& s = app.Settings();
+    PopupTitle(ui, r, "volume_up", Tr("dock.audio"));
+    Column c{r.x + 28, r.y + 70, r.w - 56};
+    bool changed = CheckRow(ui, c, "audio", Tr("general.playSound"), s.streamAudio);
+    float v = s.volume;
+    if (BarRow(ui, c, "volume", Tr("general.volume"), v, 0, 1, 0.05f, Percent(s.volume), s.streamAudio)) {
+        s.volume = v;
+        changed = true;
+    }
+    const bool micAllowed = Platform::HasMicPermission();
+    bool mic = s.micPassthrough && micAllowed;
+    if (CheckRow(ui, c, "mic", Tr("general.useMic"), mic,
+                 micAllowed ? std::string() : Trf("general.micPermission", {{"where", std::string(app.Device().SettingsName())}}),
+                 micAllowed)) {
+        s.micPassthrough = mic;
+        if (mic) app.SetMicMuted(false);
+        changed = true;
+    }
+    float mv = s.micVolume;
+    if (BarRow(ui, c, "micvolume", Tr("general.micVolume"), mv, 0, 2, 0.05f, Percent(s.micVolume), mic, 1.f)) {
+        s.micVolume = mv;
+        changed = true;
+    }
+    if (changed) app.ApplyStreamSettings();
+}
+
+void BuildShortcutsPopup(Ui& ui, const Rect& r) {
+    App& app = *g_app;
+    PopupTitle(ui, r, "keyboard_tab", Tr("shortcuts.title"));
+    // Windows virtual-key codes, as the PC's input injection takes them.
+    constexpr uint16_t kTab = 0x09, kShift = 0x10, kCtrl = 0x11, kAlt = 0x12, kEsc = 0x1B, kWin = 0x5B;
+    struct Shortcut {
+        const char* id;
+        const char* label;
+        const char* keys;
+        uint16_t chord[3];  // 0: unused
+    };
+    const Shortcut shortcuts[] = {
+        {"alttab", "shortcut.altTab", "Alt+Tab", {kAlt, kTab}},
+        {"wintab", "shortcut.winTab", "Win+Tab", {kWin, kTab}},
+        {"wind", "shortcut.showDesktop", "Win+D", {kWin, 'D'}},
+        {"lock", "shortcut.lock", "Win+L", {kWin, 'L'}},
+        {"copy", "shortcut.copy", "Ctrl+C", {kCtrl, 'C'}},
+        {"paste", "shortcut.paste", "Ctrl+V", {kCtrl, 'V'}},
+        {"undo", "shortcut.undo", "Ctrl+Z", {kCtrl, 'Z'}},
+        {"taskmgr", "shortcut.taskManager", "Ctrl+Shift+Esc", {kCtrl, kShift, kEsc}},
+    };
+    const int cols = 4;
+    const float pad = 20, cellGap = 8;
+    const float cw = (r.w - 2 * pad - (cols - 1) * cellGap) / cols, chh = 100;
+    for (int i = 0; i < int(std::size(shortcuts)); i++) {
+        const Shortcut& sc = shortcuts[i];
+        const Rect cell{r.x + pad + (i % cols) * (cw + cellGap), r.y + 74 + (i / cols) * (chh + cellGap), cw, chh};
+        ui.NextLabel(std::string(Tr(sc.label)) + ", " + sc.keys);
+        const bool clicked = ui.Row(sc.id, cell);
+        ui.R().RectBorder(cell, Color(0, 0, 0, 0), kRadius, kLine, 1.5f);
+        ui.R().TextIn(Tr(sc.label), {cell.x + 6, cell.y + 16, cell.w - 12, 36}, 20, kText, Face::SemiBold, Align::Center);
+        ui.R().TextIn(sc.keys, {cell.x + 6, cell.y + 56, cell.w - 12, 28}, 17, kMuted, Face::Medium, Align::Center);
+        if (clicked && app.Settings().desktopInput) app.SendKeyChord(sc.chord, sc.chord[2] ? 3 : 2);
+    }
+}
+
+void BuildMonitorsPopup(Ui& ui, const Rect& r) {
+    App& app = *g_app;
+    UiRenderer& R = ui.R();
+    PopupTitle(ui, r, "monitor", Tr("dock.screens"));
+    const auto& monitors = app.Monitors();
+    float y = r.y + 70;
+    if (monitors.empty()) {
+        R.TextIn(Tr("monitors.none"), {r.x + 28, y, r.w - 56, 60}, 20, kMuted);
+        y += 72;
+    }
+    for (const MonitorInfo& m : monitors) {
+        const Rect row{r.x + 16, y, r.w - 32, 64};
+        const std::string id = "mon#" + m.id;
+        bool shown = app.MonitorShown(m.id);
+        const std::string name = !m.name.empty() ? m.name : Trf("monitors.name", {{"n", std::to_string(m.index + 1)}});
+        ui.NextLabel(name);
+        // The whole row toggles; the box at its left says how it is.
+        if (ui.Check(id.c_str(), row, std::string(), shown)) {
+            app.SetMonitorShown(m.id, shown);
+            if (shown && !app.MonitorsVisible()) app.ShowMonitors(true);
+        }
+        R.Icon("desktop_windows", row.x + 80, row.y + 32, 30, shown ? kText : kFaint);
+        const float tx = row.x + 108;
+        float nameW = std::min(R.Measure(name, 21, Face::SemiBold), row.Right() - tx - 140);
+        R.TextIn(name, {tx, row.y + 6, nameW, 30}, 21, shown ? kText : kMuted, Face::SemiBold);
+        if (m.primary) {
+            const std::string badge = Tr("monitors.primary");
+            const float bw = R.Measure(badge, 16, Face::SemiBold) + 18;
+            const Rect b{tx + nameW + 10, row.y + 10, bw, 24};
+            R.RectFill(b, kAccent.WithAlpha(0.22f), 12);
+            R.TextIn(badge, b, 16, kAccent, Face::SemiBold, Align::Center);
+        }
+        const std::string detail = shown ? PixelSize(m.width, m.height) : PixelSize(m.width, m.height) + " · " + Tr("monitors.hidden");
+        R.TextIn(detail, {tx, row.y + 36, row.Right() - tx - 16, 24}, 17, kMuted);
+        y += 72;
+    }
+    ButtonRow b{r.x + 28, r.Bottom() - 74};
+    if (b.Add(ui, "showall", Tr("monitors.showAll"))) app.ShowAllMonitors();
+    if (b.Add(ui, "resetlayout", Tr("monitors.resetLayout"))) app.ResetMonitorLayout();
+}
+
+void BuildDockPopup(Ui& ui, const Rect& r) {
+    App& app = *g_app;
+    if (app.CurrentDockPopup() == DockPopup::None) return;
+    Background(ui, r);
+    switch (app.CurrentDockPopup()) {
+        case DockPopup::Audio: BuildAudioPopup(ui, r); break;
+        case DockPopup::Shortcuts: BuildShortcutsPopup(ui, r); break;
+        case DockPopup::Monitors: BuildMonitorsPopup(ui, r); break;
+        case DockPopup::None: break;
     }
 }
 
@@ -1390,9 +1546,14 @@ void Build(App& app, WindowManager& wm) {
     Window* home = make("home", 1240, 860, 1.34f, true, BuildMain);
     home->visible = true;
     home->pinnable = true;
-    Window* dock = make("dock", 1000, 112, 0.84f, false, BuildDock);
+    // 0.84 m for every 1000 px, as it was before it had more buttons.
+    Window* dock = make("dock", kDockCanvasW, kDockCanvasH, 0.84f * kDockCanvasW / 1000.f, false, BuildDock);
     dock->showChrome = true;
     dock->movementAnchor = true;
+    // Opens above the dock (App::UpdateDockPopup places and sizes it).
+    Window* popup = make("dock-popup", 560, 360, 0.47f, false, BuildDockPopup);
+    popup->showChrome = false;
+    popup->movable = false;
     // The keyboard (keyboard/keyboard.h) sizes, draws and points for itself: both hands at once,
     // its own handles, and the clear space around it lets the ray through.
     Window* kb = make("keyboard", 1600, 700, 0.6f, true, nullptr);

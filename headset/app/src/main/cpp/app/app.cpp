@@ -28,6 +28,7 @@
 #include "rc/platform.h"
 #include "rc/protocol.h"
 #include "stb/stb_image.h"
+#include "monitor_layout.h"
 #include "strings.h"
 
 namespace rv {
@@ -194,6 +195,8 @@ void App::Init() {
     m_scene.Init();
     m_hands.Init();
     m_windows.Init(&m_ui, &m_scene);
+    m_windows.onClose = [this](Window& w) { OnWindowClose(w); };
+    m_windows.onDragEnd = [this](Window& w, HitZone) { OnWindowDragEnd(w); };
     m_xr.SetRefreshRate(m_settings.refreshRate);
     m_discovery.Start(Platform::DeviceId(), Platform::DeviceModel());
     m_cloud.Start(m_settings.cloudServer, m_settings.cloudRefreshToken, m_settings.cloudUserName,
@@ -431,6 +434,7 @@ void App::DisconnectNow() {
         std::lock_guard lock(m_decoderMutex);
         m_decoders.clear();
     }
+    CaptureMonitorLayouts(true);
     RememberMonitors();  // (before the PC's info goes, below: it's part of the key)
     for (auto& [id, ds] : m_desktopStreams) m_windows.Remove("monitor-" + std::to_string(id));
     m_desktopStreams.clear();
@@ -444,6 +448,12 @@ void App::DisconnectNow() {
     m_vrLastActive = -1e9f;
     m_serverInfo = json::object();
     m_games.clear();
+    m_monitors.clear();  // the next PC tells its own
+    m_monitorsLaidOut = false;
+    m_placedMonitors.clear();
+    m_desktopStartPending = false;
+    m_desktopStreamsDirty = false;
+    m_dockPopup = DockPopup::None;
     EnterMode(Mode::Home);
 }
 
@@ -619,10 +629,9 @@ void App::ExitVr(bool byUser) {
     EnterMode(Mode::Desktop);
 }
 
-// The Recenter button: everything back on the arc in front, and the places monitors had are
-// forgotten, so one that comes back later doesn't land on the fresh arrangement.
+// The dock goes in front of the user, and the monitors around it as they were arranged for this
+// PC (those never moved: in their default places), the way dragging the dock carries pinned ones.
 void App::Recenter() {
-    m_monitorPlacements.clear();
     LayoutMonitors(true);
     LayoutHome(true);
 }
@@ -740,6 +749,8 @@ void App::UpdateScreenShape(float previousDistance) {
             w->widthM *= distance / std::max(0.2f, previousDistance);
         }
     }
+    // What's kept for this PC follows (written with the settings that changed this).
+    CaptureMonitorLayouts(false);
 }
 
 void App::RetryConnection() {
@@ -782,6 +793,16 @@ void App::ApplyAccessibility() {
 }
 
 void App::SendKey(uint16_t vk, bool down) { m_client.SendControl({{"type", rc::msg::kKey}, {"vk", vk}, {"down", down}}); }
+
+void App::SendKeyChord(const uint16_t* vks, size_t count) {
+    for (size_t i = 0; i < count; i++) SendKey(vks[i], true);
+    for (size_t i = count; i-- > 0;) SendKey(vks[i], false);
+}
+
+void App::SetMicMuted(bool muted) {
+    m_micMuted = muted;
+    m_mic.SetMuted(muted);
+}
 
 void App::SendText(const std::string& text) { m_client.SendControl({{"type", rc::msg::kText}, {"text", text}}); }
 
@@ -885,7 +906,179 @@ void App::ToggleWindow(const std::string& id, bool show) {
 void App::ShowMonitors(bool show) {
     m_monitorsVisible = show;
     for (auto& [id, ds] : m_desktopStreams)
-        if (Window* w = m_windows.Find("monitor-" + std::to_string(id))) w->visible = show && m_mode == Mode::Desktop;
+        if (Window* w = m_windows.Find("monitor-" + std::to_string(id)))
+            w->visible = show && m_mode == Mode::Desktop && MonitorShown(ds.monitorId);
+}
+
+// ---------------------------------------------------------------------------
+// Monitors: which are shown, and where, per PC
+// ---------------------------------------------------------------------------
+
+// The PC's own id; its name only for a PC that never said it.
+std::string App::PcKey() {
+    std::string key = m_serverInfo.value("serverId", "");
+    if (key.empty()) key = m_settings.lastPc;
+    if (key.empty()) key = "name:" + m_client.ServerName();
+    return key;
+}
+
+Window* App::MonitorWindow(const std::string& monitorId) {
+    for (auto& [id, d] : m_desktopStreams)
+        if (d.monitorId == monitorId) return m_windows.Find("monitor-" + std::to_string(id));
+    return nullptr;
+}
+
+bool App::MonitorShown(const std::string& monitorId) {
+    auto& saved = m_settings.monitorLayouts;
+    const auto pc = saved.find(PcKey());
+    if (pc == saved.end()) return true;
+    const auto it = pc->second.find(monitorId);
+    return it == pc->second.end() || it->second.visible;
+}
+
+bool App::MonitorStreaming(const std::string& monitorId) const {
+    for (auto& [id, d] : m_desktopStreams)
+        if (d.monitorId == monitorId) return true;
+    return false;
+}
+
+void App::SetMonitorShown(const std::string& monitorId, bool shown) {
+    if (monitorId.empty() || MonitorShown(monitorId) == shown) return;
+    // Where it is now is where it comes back.
+    if (!shown && m_monitorsLaidOut) CaptureMonitorLayouts(false);
+    SavedMonitors()[monitorId].visible = shown;
+    SaveSettings();
+    if (Window* w = MonitorWindow(monitorId); w && !shown) w->visible = false;  // at once; the stream stops shortly
+    // Asked for at the start of the next frame: this runs from inside window updates and
+    // drawing, and a few changes at once (Show all) are one request.
+    m_desktopStreamsDirty = true;
+}
+
+void App::ShowAllMonitors() {
+    bool changed = false;
+    for (auto& [id, m] : SavedMonitors()) {
+        changed |= !m.visible;
+        m.visible = true;
+    }
+    if (!changed) return;
+    SaveSettings();
+    if (!m_monitorsVisible) ShowMonitors(true);
+    m_desktopStreamsDirty = true;
+}
+
+void App::ResetMonitorLayout() {
+    m_monitorPlacements.clear();
+    auto& saved = SavedMonitors();
+    for (auto it = saved.begin(); it != saved.end();) {
+        it->second.hasLayout = false;
+        if (it->second.visible) it = saved.erase(it);  // nothing left worth keeping
+        else ++it;
+    }
+    if (saved.empty()) m_settings.monitorLayouts.erase(PcKey());
+    SaveSettings();
+    LayoutMonitors(true);
+}
+
+void App::StartDesktopStreams() {
+    m_desktopStartPending = false;
+    const auto pc = m_settings.monitorLayouts.find(PcKey());
+    const auto* saved = pc == m_settings.monitorLayouts.end() ? nullptr : &pc->second;
+    bool anyHidden = false;
+    if (saved)
+        for (auto& [id, m] : *saved) anyHidden |= !m.visible;
+    // Nothing hidden: all of them, whatever the PC has now (also for PCs before the list).
+    if (!anyHidden) {
+        m_client.SendControl({{"type", rc::msg::kStartDesktop}});
+        return;
+    }
+    // Which to leave out needs the PC's list of monitors; it comes right after connecting.
+    if (m_monitors.empty()) {
+        m_desktopStartPending = true;
+        return;
+    }
+    std::vector<std::string> all;
+    for (const auto& m : m_monitors) all.push_back(m.id);
+    const std::vector<std::string> visible = VisibleMonitorIds(saved, all);
+    if (visible.empty()) {
+        // An empty list means "all" to the PC: stop instead, and let the windows go here.
+        m_client.SendControl({{"type", rc::msg::kStopDesktop}});
+        ConfigureDesktopStreams(json::array());
+        return;
+    }
+    m_client.SendControl({{"type", rc::msg::kStartDesktop}, {"monitors", visible}});
+}
+
+void App::CaptureMonitorLayouts(bool save) {
+    Window* dock = m_windows.Find("dock");
+    if (!dock || !m_monitorsLaidOut) return;
+    bool any = false;
+    for (auto& [id, d] : m_desktopStreams) {
+        Window* w = m_windows.Find("monitor-" + std::to_string(id));
+        if (!w || d.monitorId.empty() || !m_placedMonitors.count(d.monitorId)) continue;
+        CaptureMonitorLayout(SavedMonitors()[d.monitorId], dock->pose, w->pose, w->widthM, w->curveRadius);
+        any = true;
+    }
+    if (any && save) SaveSettings();
+}
+
+void App::OnWindowDragEnd(Window& w) {
+    // A monitor moved or resized, or the dock that the arrangement is kept around.
+    if (w.id == "dock" || w.id.rfind("monitor-", 0) == 0) CaptureMonitorLayouts(true);
+}
+
+void App::OnWindowClose(Window& w) {
+    for (auto& [id, d] : m_desktopStreams) {
+        if (w.id != "monitor-" + std::to_string(id)) continue;
+        const std::string monitorId = d.monitorId;  // (SetMonitorShown can change the streams)
+        SetMonitorShown(monitorId, false);
+        bool anyShown = false;
+        for (const auto& m : m_monitors) anyShown |= MonitorShown(m.id);
+        if (!m_monitors.empty() && !anyShown) PostNotice(Tr("notice.allScreensHidden"), "info");
+        return;
+    }
+}
+
+void App::ToggleDockPopup(DockPopup popup, float anchorX) {
+    m_dockPopup = m_dockPopup == popup ? DockPopup::None : popup;
+    m_dockPopupAnchor = anchorX;
+    UpdateDockPopup();
+}
+
+// Just above the dock, under the button that opened it, as long as the dock is there.
+void App::UpdateDockPopup() {
+    if (m_desktopStreamsDirty && m_mode == Mode::Desktop) StartDesktopStreams();
+    m_desktopStreamsDirty = false;
+    Window* popup = m_windows.Find("dock-popup");
+    Window* dock = m_windows.Find("dock");
+    if (!popup || !dock) return;
+    if (m_mode != Mode::Desktop || !dock->visible) m_dockPopup = DockPopup::None;
+    if (m_dockPopup == DockPopup::None) {
+        popup->visible = false;
+        return;
+    }
+    int cw = 560, ch = 360;
+    if (m_dockPopup == DockPopup::Shortcuts) cw = 640, ch = 300;
+    if (m_dockPopup == DockPopup::Monitors) {
+        cw = 640;
+        ch = 160 + std::max<int>(1, int(m_monitors.size())) * 72;
+    }
+    if (popup->canvasW != cw || popup->canvasH != ch) {
+        popup->canvasW = cw;
+        popup->canvasH = ch;
+        popup->aspect = float(ch) / float(cw);
+        popup->needsRedraw = true;
+    }
+    // The dock's scale, so its text is the same size.
+    const float mPerPx = dock->widthM / float(dock->canvasW);
+    popup->widthM = cw * mPerPx;
+    float x = (m_dockPopupAnchor - dock->canvasW / 2.f) * mPerPx;
+    const float room = std::max(0.f, (dock->widthM - popup->widthM) / 2);
+    x = std::clamp(x, -room, room);
+    const float y = dock->HeightM() / 2 + 0.02f + popup->HeightM() / 2;
+    popup->pose = {dock->pose.orientation, dock->pose.Transform({x, y, 0.004f})};
+    popup->roll = 0;
+    if (!popup->visible) popup->appear = 0;
+    popup->visible = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -916,9 +1109,7 @@ void App::EnterMode(Mode m) {
             ToggleWindow("dock", true);
             if (m_settings.showStats) ToggleWindow("stats", true);
             m_arrival = 0;
-            if (prev == Mode::Vr || prev == Mode::LaunchingVr) {
-                m_client.SendControl({{"type", rc::msg::kStartDesktop}});
-            }
+            if (prev == Mode::Vr || prev == Mode::LaunchingVr) StartDesktopStreams();
             ShowMonitors(m_monitorsVisible);
             break;
         case Mode::LaunchingVr:
@@ -1064,7 +1255,7 @@ void App::UpdateMode(float dt) {
                 // while a game runs goes back into it anyway (kVrState), and one that comes back
                 // on the desktop stays there.
                 const bool launchSteamVr = m_settings.autoLaunchSteamVr && !Reconnecting();
-                if (!launchSteamVr) m_client.SendControl({{"type", rc::msg::kStartDesktop}});
+                if (!launchSteamVr) StartDesktopStreams();
                 m_problem.clear();
                 m_retryUntil = 0;
                 m_retryAttempt = 0;
@@ -1216,6 +1407,8 @@ void App::HandleControl(const json& m) {
         for (const auto& mon : m.value("monitors", json::array()))
             m_monitors.push_back({mon.value("id", ""), mon.value("name", ""), mon.value("index", 0),
                                   mon.value("width", 0), mon.value("height", 0), mon.value("primary", false)});
+        // Waiting for this list to leave out the monitors this PC's user hid.
+        if (m_desktopStartPending && m_mode == Mode::Desktop) StartDesktopStreams();
     } else if (type == rc::msg::kStreamConfig) {
         if (m.value("kind", "") == "desktop")
             ConfigureDesktopStreams(m.value("streams", json::array()));
@@ -1316,15 +1509,24 @@ void App::ConfigureDesktopStreams(const json& streams) {
         m_client.ResetStream(id);
         if (m_monitorLayers.count(id)) m_xr.DestroySwapchain(m_monitorLayers[id]);
         m_monitorLayers.erase(id);
+        // Stream ids follow the PC's monitor order: one that now shows another monitor is placed anew.
+        if (const auto old = m_desktopStreams.find(id); old != m_desktopStreams.end() && old->second.monitorId != d.monitorId)
+            m_placedMonitors.erase(old->second.monitorId);
         Window* w = m_windows.Create("monitor-" + std::to_string(id), WindowKind::Video, m_settings.pinWindowsByDefault);
+        w->closable = true;
         w->title = d.name;
         w->aspect = float(d.height) / float(d.width);
         w->minWidthM = 0.4f;
         w->maxWidthM = 6.f;
         w->videoReady = false;
     }
+    // Where the ones that go were, for when they're shown again.
+    bool going = false;
+    for (auto& [id, d] : m_desktopStreams) going |= !next.count(id);
+    if (going) CaptureMonitorLayouts(true);
     for (auto& [id, d] : m_desktopStreams) {
         if (!next.count(id)) {
+            m_placedMonitors.erase(d.monitorId);
             m_windows.Remove("monitor-" + std::to_string(id));
             std::lock_guard lock(m_decoderMutex);
             m_decoders.erase(id);
@@ -1333,7 +1535,8 @@ void App::ConfigureDesktopStreams(const json& streams) {
         }
     }
     m_desktopStreams = next;
-    PlaceMonitors();
+    LayoutMonitors(!m_monitorsLaidOut);
+    if (!m_desktopStreams.empty()) m_monitorsLaidOut = true;
     ShowMonitors(m_monitorsVisible);
 }
 
@@ -1403,13 +1606,31 @@ void App::LayoutHome(bool force) {
 }
 
 void App::LayoutMonitors(bool force) {
-    if (!force || m_desktopStreams.empty()) return;
+    Window* dock = m_windows.Find("dock");
+    // The head the default arc is around: the user's, when everything is placed anew. A monitor
+    // shown later goes where it would have been then, around the dock where it is now (the
+    // inverse of how the dock is placed, PlaceInFront(head, 0.9, 0, -0.5)).
+    Pose head = m_head;
+    if (force) {
+        if (dock) {
+            dock->pose = WindowManager::PlaceInFront(m_head, 0.9f, 0, -0.50f, 0);
+            m_placed.insert("dock");
+        }
+        m_placedMonitors.clear();
+    } else if (dock && m_placed.count("dock")) {
+        head = {dock->pose.orientation, dock->pose.Transform({0, 0, 0.9f}) + Vec3{0, 0.5f, 0}};
+    }
+    if (m_desktopStreams.empty()) return;
+    const auto pc = m_settings.monitorLayouts.find(PcKey());
+    const auto* saved = pc == m_settings.monitorLayouts.end() ? nullptr : &pc->second;
+
     // Arrange monitors on an arc around the user, primary in the middle.
     std::vector<uint8_t> order;
     for (auto& [id, d] : m_desktopStreams) order.push_back(id);
     const float distance = m_settings.screenDistance;
     const float width = 1.45f * distance / 1.35f;
     const float gapM = 0.06f;
+    const float curve = m_settings.curvature > 0.02f ? distance / std::max(0.05f, m_settings.curvature) : 0.f;
     // A portrait monitor is a landscape one turned on its side: as tall as the others are
     // wide, not as wide (that made a 16:10 one 2.3 m tall).
     std::vector<float> widths(order.size(), width);
@@ -1424,15 +1645,25 @@ void App::LayoutMonitors(bool force) {
         Window* w = m_windows.Find("monitor-" + std::to_string(order[i]));
         const float centre = along + widths[i] / 2;
         along += widths[i] + gapM;
-        if (!w) continue;
-        w->widthM = widths[i];
-        w->curveRadius = m_settings.curvature > 0.02f ? distance / std::max(0.05f, m_settings.curvature) : 0.f;
+        const std::string& monitorId = m_desktopStreams[order[i]].monitorId;
+        if (!w || m_placedMonitors.count(monitorId)) continue;
+        m_placedMonitors.insert(monitorId);
+        if (const auto pit = m_monitorPlacements.find(MonitorKey(m_desktopStreams[order[i]])); pit != m_monitorPlacements.end())
+            w->pinned = pit->second.pinned;
+        const MonitorLayout* layout = nullptr;
+        if (saved && dock)
+            if (const auto it = saved->find(monitorId); it != saved->end() && it->second.hasLayout) layout = &it->second;
+        if (layout) {
+            // Where it was left, around the dock; flat or curved as the setting is now.
+            w->pose = RestoreMonitorPose(*layout, dock->pose);
+            w->widthM = std::clamp(layout->widthM, w->minWidthM, w->maxWidthM);
+            w->curveRadius = curve > 0 ? (layout->curveRadius > 0 ? layout->curveRadius : curve) : 0.f;
+        } else {
+            w->widthM = widths[i];
+            w->curveRadius = curve;
+            w->pose = WindowManager::PlaceInFront(head, distance, centre / distance * 180.f / kPi, 0.05f);
+        }
         w->layerBacked = m_settings.sharpLayers && (w->curveRadius == 0 || m_xr.CylinderLayers());
-        w->pose = WindowManager::PlaceInFront(m_head, distance, centre / distance * 180.f / kPi, 0.05f);
-    }
-    if (Window* dock = m_windows.Find("dock")) {
-        dock->pose = WindowManager::PlaceInFront(m_head, 0.9f, 0, -0.50f, 0);
-        m_placed.insert("dock");
     }
 }
 
@@ -1518,6 +1749,7 @@ void App::Frame() {
     }
     if (m_disconnectRequested) DisconnectNow();
     UpdateMode(dt);
+    UpdateDockPopup();
     UpdateBody(frame);
     UpdateInput(frame, dt);
     if (m_client.GetState() == StreamClient::State::Connected) {

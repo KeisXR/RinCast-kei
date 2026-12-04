@@ -149,6 +149,17 @@ static bool HitContent(const Window& w, const Vec3& origin, const Vec3& dir, Win
     return false;
 }
 
+HitZone WindowManager::ChromeZoneAt(const Window& w, float u) {
+    if (u < 0 || u > 1) return HitZone::None;
+    const float handleHalf = std::min(0.16f, 0.12f / std::max(w.widthM, 0.3f)) + 0.06f;
+    if (w.pinnable && u >= kPinLeft && u <= kPinRight) return HitZone::Pin;
+    if (w.closable && u >= kCloseLeft && u <= kCloseRight) return HitZone::Close;
+    if (w.movable && std::fabs(u - 0.5f) < handleHalf) return HitZone::Handle;
+    if (w.resizable && u < 0.1f) return HitZone::ResizeLeft;
+    if (w.resizable && u > 0.9f) return HitZone::ResizeRight;
+    return HitZone::None;
+}
+
 WindowHit WindowManager::Raycast(const Vec3& origin, const Vec3& dir) {
     WindowHit best;
     for (auto& wp : m_windows) {
@@ -166,12 +177,8 @@ WindowHit WindowManager::Raycast(const Vec3& origin, const Vec3& dir) {
             const float t = RayRect(origin, dir, cp, w.widthM / 2, w.ChromeHeightM() / 2, &local);
             if (t > 0 && t < best.distance) {
                 const float u = local.x / w.widthM + 0.5f;
-                HitZone zone = HitZone::None;
-                const float handleHalf = std::min(0.16f, 0.12f / std::max(w.widthM, 0.3f)) + 0.06f;
-                if (w.pinnable && u >= 0.73f && u <= 0.87f) zone = HitZone::Pin;
-                else if (w.movable && !ReducedChrome(w) && std::fabs(u - 0.5f) < handleHalf) zone = HitZone::Handle;
-                else if (w.resizable && u < 0.1f) zone = HitZone::ResizeLeft;
-                else if (w.resizable && u > 0.9f) zone = HitZone::ResizeRight;
+                HitZone zone = ChromeZoneAt(w, u);
+                if (zone == HitZone::Handle && ReducedChrome(w)) zone = HitZone::None;
                 if (zone != HitZone::None) {
                     best.window = &w;
                     best.zone = zone;
@@ -214,7 +221,9 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
         const HandRay& r = hands[m_drag.hand];
         Window& w = *m_drag.window;
         if (!r.valid || !(m_drag.grip ? r.gripDown : r.triggerDown) || !w.visible) {
+            const HitZone zone = m_drag.zone;
             m_drag = {};
+            if (onDragEnd) onDragEnd(w, zone);
         } else if (m_drag.rigid) {
             // Held like an object in the hand: moving the controller moves it, turning the wrist
             // turns it. The stick pushes it away or pulls it in along the line from the hand
@@ -310,6 +319,12 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
                 hit.window->pinned = !hit.window->pinned;
                 m_hapticPending = true;
                 m_hapticHand = h;
+                break;
+            }
+            if (hit.zone == HitZone::Close && hit.window->closable) {
+                m_hapticPending = true;
+                m_hapticHand = h;
+                if (onClose) onClose(*hit.window);
                 break;
             }
             if (hit.zone == HitZone::Handle || hit.zone == HitZone::ResizeLeft || hit.zone == HitZone::ResizeRight ||

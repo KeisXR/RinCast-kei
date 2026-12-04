@@ -12,6 +12,9 @@ static void Check(bool condition, const char* message) {
     if (!condition) { std::fprintf(stderr, "FAIL: %s\n", message); std::exit(1); }
 }
 static bool Near(Vec3 a, Vec3 b) { return Length(a - b) < 0.0001f; }
+static bool SamePose(const Pose& a, const Pose& b) {
+    return Near(a.position, b.position) && Near(a.Forward(), b.Forward()) && Near(a.Up(), b.Up());
+}
 static void CheckPose(const Pose& a, const Pose& b, const char* message) {
     Check(Near(a.position, b.position) && Near(a.Forward(), b.Forward()) && Near(a.Up(), b.Up()), message);
 }
@@ -86,5 +89,68 @@ int main() {
     clicks.Remove("screen");
     clicks.Update(hands, {}, 0.016f, 4, hits);
     Check(!clicks.Find("screen"), "removed windows are purged safely");
+
+    // ---- the close button on a monitor's handle bar ----
+    for (float width : {0.3f, 0.4f, 0.84f, 1.45f, 3.f, 6.f}) {
+        Window probe;
+        probe.kind = WindowKind::Video;
+        probe.pinnable = probe.closable = true;
+        probe.widthM = width;
+        Check(WindowManager::ChromeZoneAt(probe, 0.2f) == HitZone::Close, "close button on the left");
+        Check(WindowManager::ChromeZoneAt(probe, 0.8f) == HitZone::Pin, "pin stays on the right");
+        Check(WindowManager::ChromeZoneAt(probe, 0.5f) == HitZone::Handle, "handle stays in the middle");
+        Check(WindowManager::ChromeZoneAt(probe, 0.03f) == HitZone::ResizeLeft, "left corner still resizes");
+        Check(WindowManager::ChromeZoneAt(probe, 0.97f) == HitZone::ResizeRight, "right corner still resizes");
+        // The handle never reaches into the close button, at any width.
+        for (float u = WindowManager::kCloseLeft; u <= WindowManager::kCloseRight; u += 0.005f)
+            Check(WindowManager::ChromeZoneAt(probe, u) == HitZone::Close, "the whole close button closes");
+        probe.closable = false;
+        Check(WindowManager::ChromeZoneAt(probe, 0.2f) != HitZone::Close, "no close button unless asked for");
+    }
+    {
+        WindowManager wm2;
+        Window* mon = wm2.Create("monitor-1", WindowKind::Video);
+        mon->closable = true;
+        mon->visible = true; mon->appear = 1;
+        mon->pose = {Quat::Yaw(0.3f), {0.2f, 1.1f, -1.4f}};
+        mon->widthM = 1.2f;
+        int closed = 0;
+        std::string closedId;
+        wm2.onClose = [&](Window& w) { closed++; closedId = w.id; w.visible = false; };
+        int dragEnds = 0;
+        HitZone endedZone = HitZone::None;
+        wm2.onDragEnd = [&](Window&, HitZone z) { dragEnds++; endedZone = z; };
+        const Pose before = mon->pose;
+        const float widthBefore = mon->widthM;
+        WindowManager::HandRay r[2]; WindowHit h[2];
+        r[1].valid = r[1].triggerDown = r[1].triggerPressed = true;
+        r[1].origin = mon->ChromePose().Transform({(0.2f - 0.5f) * mon->widthM, 0, 1});
+        r[1].dir = mon->pose.Forward();
+        wm2.Update(r, {}, 0.016f, 1, h);
+        Check(h[1].zone == HitZone::Close && h[1].window == mon, "the ray finds the close button");
+        Check(closed == 1 && closedId == "monitor-1", "pressing it closes once");
+        Check(!wm2.Dragging() && !mon->pinned, "closing neither drags nor pins");
+        Check(SamePose(mon->pose, before) && mon->widthM == widthBefore, "closing keeps the window's layout");
+        r[1].triggerPressed = false;
+        wm2.Update(r, {}, 0.016f, 2, h);
+        Check(closed == 1, "holding the trigger doesn't close again");
+        Check(dragEnds == 0, "a close isn't a drag");
+
+        // Dragging the handle and letting go reports the end, with where it ended up.
+        mon->visible = true; mon->appear = 1;
+        r[1].triggerDown = r[1].triggerPressed = true;
+        r[1].origin = mon->ChromePose().Transform({0, 0, 1});
+        r[1].dir = mon->pose.Forward();
+        wm2.Update(r, {}, 0.016f, 3, h);
+        Check(wm2.Dragging(), "the handle drags");
+        r[1].triggerPressed = false;
+        r[1].origin.x += 0.3f;
+        wm2.Update(r, {}, 0.016f, 4, h);
+        Check(dragEnds == 0, "no end while held");
+        r[1].triggerDown = false; r[1].triggerReleased = true;
+        wm2.Update(r, {}, 0.016f, 5, h);
+        Check(!wm2.Dragging() && dragEnds == 1 && endedZone == HitZone::Handle, "letting go ends the drag once");
+        Check(!Near(mon->pose.position, before.position), "the drag moved it");
+    }
     std::puts("Window pinning tests passed");
 }
