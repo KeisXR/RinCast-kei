@@ -1726,11 +1726,45 @@ void App::UpdateInput(const FrameState& frame, float dt) {
     p.visible = 1;
     p.u = hit.uv.x;
     p.v = hit.uv.y;
-    p.inputSeq = ++m_pointerSeq;
-    m_client.SendPointer(p);
 
     const HandInput& in = m_input.Hand(mouseHand);
     auto& st = m_handState[mouseHand];
+    // Pulling a controller's trigger moves the ray a little, which the PC would take for
+    // a drag: the cursor stays where the press landed until the ray has clearly moved
+    // away, so a click is a click. The drag then starts from the pressed spot.
+    if (!in.isHand) {
+        const bool down = m_rays[mouseHand].triggerDown;
+        if (down && !st.trigger) {
+            st.pressHeld = true;
+            st.pressStream = streamId;
+            st.pressUv = hit.uv;
+            st.pressPoint = hit.point;
+            st.pressTime = 0;
+        } else if (!down && !st.trigger) {
+            st.pressHeld = false;
+        }
+        if (down) st.pressTime += dt;
+        // (On the frame the trigger lets go, the button goes up where it went down.)
+        // A click is quick: a press held longer is a drag, even a small one (selecting text).
+        if (st.pressHeld) {
+            const Vec3 d = hit.point - st.pressPoint;
+            const float moved = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+            constexpr float kDragStartRad = 0.012f;  // about 0.7 degrees of ray travel
+            constexpr float kClickHoldS = 0.25f;
+            if (streamId != st.pressStream || moved > std::max(hit.distance, 0.1f) * kDragStartRad ||
+                (down && st.pressTime > kClickHoldS)) {
+                st.pressHeld = false;
+            } else {
+                p.u = st.pressUv.x;
+                p.v = st.pressUv.y;
+            }
+        }
+    } else {
+        st.pressHeld = false;
+    }
+    p.inputSeq = ++m_pointerSeq;
+    m_client.SendPointer(p);
+
     auto button = [&](bool now, bool& prev, int index) {
         if (now != prev) {
             m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", now}});
