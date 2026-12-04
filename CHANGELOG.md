@@ -9,6 +9,9 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
 - Passthrough hand/arm masks reserve only the required mesh capacity and update just vertices
   when topology is unchanged. Startup failures now show the failing OpenXR call in Environment
   settings and log its result, rather than silently falling back to virtual hands.
+- The headset microphone was far too loud by default on Android headsets: their voice preset
+  already boosts it, and RinCast passed that on unchanged. 100% now sends half that level
+  (-6 dB); 200% gives the old level.
 
 ### Added
 

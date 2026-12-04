@@ -53,7 +53,8 @@ class MicCapture {
     void Stop();
     bool Running() const { return m_stream != nullptr; }
     void SetMuted(bool m) { m_muted = m; }
-    void SetGain(float g) { m_gain = g; }  // the microphone volume setting, 0 .. 2
+    // The microphone volume setting, 0 .. 2; 1 is kMicReference (audio.cpp) of what the microphone gives.
+    void SetGain(float g) { m_gain = g; }
 
    private:
     // Converts what the microphone delivers to 48 kHz mono and sends it in 10 ms packets.
