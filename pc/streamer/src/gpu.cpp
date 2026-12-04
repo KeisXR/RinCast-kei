@@ -2,7 +2,10 @@
 
 #include <d3dcompiler.h>
 
+#include <algorithm>
 #include <cmath>
+
+#include "capture/hdr_tonemap.h"
 
 #include "rc/platform.h"
 
@@ -73,7 +76,7 @@ ComPtr<ID3DBlob> CompileShader(const char* source, const char* entry, const char
 }
 
 static const char* kQuadShader = R"(
-cbuffer C : register(b0) { float4 dstRect; float4 uvRect; float4 rot; };
+cbuffer C : register(b0) { float4 dstRect; float4 uvRect; float4 rot; float4 hdr; };
 Texture2D tex : register(t0);
 SamplerState samp : register(s0);
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -87,14 +90,30 @@ V vs(uint id : SV_VertexID) {
     return o;
 }
 float4 ps(V i) : SV_Target { return tex.Sample(samp, i.uv); }
+// scRGB HDR desktop -> sRGB-encoded SDR (capture/hdr_tonemap.h, ScRgbToSdr).
+float3 SrgbOetf(float3 x) {
+    x = saturate(x);
+    return lerp(1.055 * pow(x, 1.0 / 2.4) - 0.055, x * 12.92, step(x, 0.0031308));
+}
+float4 psHdr(V i) : SV_Target {
+    float3 c = max(tex.Sample(samp, i.uv).rgb, 0.0) * hdr.x;
+    float peak = max(c.r, max(c.g, c.b));
+    float knee = hdr.y, range = 1.0 - knee;
+    float mapped = peak <= knee ? peak : knee + range * (1.0 - exp(-(peak - knee) / range));
+    c *= peak > 0.0 ? mapped / peak : 1.0;
+    return float4(SrgbOetf(c), 1.0);
+}
 )";
 
 bool QuadRenderer::Init(ID3D11Device* device) {
     auto vs = CompileShader(kQuadShader, "vs", "vs_5_0");
     auto ps = CompileShader(kQuadShader, "ps", "ps_5_0");
+    auto psHdr = CompileShader(kQuadShader, "psHdr", "ps_5_0");
     if (!vs || !ps) return false;
     device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &m_vs);
     device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &m_ps);
+    // Only an HDR desktop needs it; without it, capture falls back to Windows' own conversion.
+    if (psHdr) device->CreatePixelShader(psHdr->GetBufferPointer(), psHdr->GetBufferSize(), nullptr, &m_psHdr);
 
     D3D11_BUFFER_DESC cb{};
     cb.ByteWidth = sizeof(Constants);
@@ -138,6 +157,20 @@ bool QuadRenderer::Init(ID3D11Device* device) {
 void QuadRenderer::Draw(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv,
                         UINT rtWidth, UINT rtHeight, float dstX, float dstY, float dstW, float dstH, Blend blend,
                         int uvRotation, float uvX, float uvY, float uvW, float uvH) {
+    DrawWith(m_ps.Get(), ctx, srv, rtv, rtWidth, rtHeight, dstX, dstY, dstW, dstH, blend, uvRotation, uvX, uvY, uvW,
+             uvH, 1.f);
+}
+
+void QuadRenderer::DrawHdrToSdr(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv,
+                                UINT rtWidth, UINT rtHeight, int uvRotation, float sdrScale) {
+    DrawWith(m_psHdr ? m_psHdr.Get() : m_ps.Get(), ctx, srv, rtv, rtWidth, rtHeight, 0, 0, float(rtWidth),
+             float(rtHeight), Blend::Opaque, uvRotation, 0, 0, 1, 1, sdrScale);
+}
+
+void QuadRenderer::DrawWith(ID3D11PixelShader* ps, ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv,
+                            ID3D11RenderTargetView* rtv, UINT rtWidth, UINT rtHeight, float dstX, float dstY,
+                            float dstW, float dstH, Blend blend, int uvRotation, float uvX, float uvY, float uvW,
+                            float uvH, float sdrScale) {
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (FAILED(ctx->Map(m_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
     auto* c = static_cast<Constants*>(mapped.pData);
@@ -153,6 +186,9 @@ void QuadRenderer::Draw(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv,
     c->rotation[0] = std::cos(angle);
     c->rotation[1] = std::sin(angle);
     c->rotation[2] = c->rotation[3] = 0;
+    c->hdr[0] = 1.f / std::max(sdrScale, 1e-3f);
+    c->hdr[1] = hdr::kKnee;
+    c->hdr[2] = c->hdr[3] = 0;
     ctx->Unmap(m_cb.Get(), 0);
 
     D3D11_VIEWPORT vp{0, 0, float(rtWidth), float(rtHeight), 0, 1};
@@ -167,7 +203,7 @@ void QuadRenderer::Draw(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv,
     ctx->IASetInputLayout(nullptr);
     ctx->VSSetShader(m_vs.Get(), nullptr, 0);
     ctx->VSSetConstantBuffers(0, 1, m_cb.GetAddressOf());
-    ctx->PSSetShader(m_ps.Get(), nullptr, 0);
+    ctx->PSSetShader(ps, nullptr, 0);
     ctx->PSSetShaderResources(0, 1, &srv);
     ctx->PSSetSamplers(0, 1, m_linear.GetAddressOf());
     ctx->Draw(4, 0);

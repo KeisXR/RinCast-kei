@@ -13,6 +13,7 @@
 
 #include "../app.h"
 #include "../audio/audio.h"
+#include "../capture/monitor_diff.h"
 #include "../encode/encoder.h"
 #include "../input/input_injector.h"
 #include "../settings.h"
@@ -385,6 +386,10 @@ void ClientSession::HandleMessage(const json& m) {
             NotifyVrState("error", "steamvr", "", "SteamVR did not start. Check SteamVR on your PC.");
         }
         FollowSteamVrResolution();
+        if (m_monitorRechecks > 0) {
+            m_monitorRechecks--;
+            SendMonitors();
+        }
         // Server statistics for the headset's performance overlay.
         json stats{{"type", rc::msg::kServerStats}};
         {
@@ -406,7 +411,12 @@ void ClientSession::HandleMessage(const json& m) {
         SendControl(stats);
         return;
     }
-    if (type == "_monitors") return SendMonitors();
+    if (type == "_monitors") {
+        // Windows can still be settling the new mode when the first word of it comes: look again
+        // over the next seconds.
+        m_monitorRechecks = 2;
+        return SendMonitors();
+    }
     if (type == rc::msg::kControllerProfiles) {
         ApplyClientInfo(m);
         const auto caps = Caps();
@@ -436,15 +446,12 @@ void ClientSession::HandleMessage(const json& m) {
         if (videoChanged) RestartVr();
         if (before.codec != after.codec || before.tenBit != after.tenBit || before.desktopFps != after.desktopFps ||
             before.desktopBitrateMbps != after.desktopBitrateMbps) {
-            json monitors = json::array();
+            std::vector<std::string> monitors;
             {
                 std::lock_guard lock(m_mutex);
                 for (auto& [id, d] : m_desktop) monitors.push_back(d->Monitor().id);
             }
-            if (!monitors.empty()) {
-                StopDesktop();
-                StartDesktop(json{{"monitors", monitors}});
-            }
+            if (!monitors.empty()) RestartDesktop(monitors);
         }
         if (before.streamAudio != after.streamAudio || before.micPassthrough != after.micPassthrough) UpdateAudio();
         return;
@@ -778,16 +785,50 @@ void ClientSession::SendMonitors() {
                         {"width", mon.width},
                         {"height", mon.height},
                         {"primary", mon.primary},
-                        {"refreshHz", mon.refreshHz}});
+                        {"refreshHz", mon.refreshHz},
+                        {"rotation", mon.rotation},
+                        {"hdr", mon.hdrEnabled}});
+    // What the running desktop streams were set up for, against the monitors now: one unplugged,
+    // plugged in, turned, at a new resolution or switched to or from HDR starts them over.
+    std::vector<MonitorInfo> streamed;
+    bool all = false;
     {
         std::lock_guard lock(m_mutex);
         m_monitors = monitors;
+        for (auto& [id, d] : m_desktop) streamed.push_back(d->Monitor());
+        all = m_desktopAll;
     }
     SendControl({{"type", rc::msg::kMonitors}, {"monitors", list}});
+    const MonitorDiff diff = DiffMonitors(streamed, monitors, all);
+    if (!diff.changed) return;
+    RC_LOGI("Desktop: monitors changed under %zu stream(s); starting them again", streamed.size());
+    RestartDesktop(diff.keep);
+}
+
+void ClientSession::RestartDesktop(const std::vector<std::string>& keep) {
+    bool all;
+    {
+        std::lock_guard lock(m_mutex);
+        all = m_desktopAll;
+    }
+    StopDesktop();
+    if (all) StartDesktop(json::object());
+    else if (!keep.empty()) StartDesktop(json{{"monitors", keep}});
+    bool none;
+    {
+        std::lock_guard lock(m_mutex);
+        none = m_desktop.empty();
+    }
+    // Nothing left to show (the only monitor streamed was unplugged): the headset closes its windows.
+    if (none) SendControl({{"type", rc::msg::kStreamConfig}, {"kind", "desktop"}, {"streams", json::array()}});
 }
 
 void ClientSession::OnMonitorsChanged() {
+    if (m_closed) return;
     std::lock_guard lock(m_queueMutex);
+    // Several streams (and Windows itself) say so at once: one look is enough.
+    for (const auto& q : m_queue)
+        if (q.value("type", "") == "_monitors") return;
     m_queue.push_back(json{{"type", "_monitors"}});
     m_queueCv.notify_one();
 }
@@ -814,6 +855,7 @@ void ClientSession::StartDesktop(const json& m) {
     {
         std::lock_guard lock(m_mutex);
         m_monitors = monitors;
+        m_desktopAll = wanted.empty();
         caps = m_caps;
         st = m_settings;
         codec = ChooseCodec(false);
@@ -862,6 +904,8 @@ void ClientSession::StartDesktop(const json& m) {
         const uint8_t streamId = uint8_t(rc::kFirstMonitorStreamId + mon->index);
         if (streamId >= rc::kMaxStreams) continue;
         auto ds = std::make_unique<DesktopStream>(m_connection.get(), streamId, *mon, cfg);
+        // The streams are stopped (joined) before the session goes, so `this` outlives the callback.
+        ds->SetOnModeChanged([this] { OnMonitorsChanged(); });
         streams.push_back(ds->Describe());
         created[streamId] = std::move(ds);
     }

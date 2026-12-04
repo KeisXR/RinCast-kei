@@ -1209,11 +1209,27 @@ void App::ConfigureDesktopStreams(const json& streams) {
             m_decoders[id] = std::move(dec);
         }
         m_client.ResetStream(id);
+        // The layer image is the stream's size: a new one comes with the first new picture.
         if (m_monitorLayers.count(id)) m_xr.DestroySwapchain(m_monitorLayers[id]);
         m_monitorLayers.erase(id);
-        Window* w = m_windows.Create("monitor-" + std::to_string(id), WindowKind::Video, m_settings.pinWindowsByDefault);
+        m_monitorFresh[id] = false;
+        m_monitorPost.erase(id);
+        const std::string windowId = "monitor-" + std::to_string(id);
+        Window* existing = m_windows.Find(windowId);
+        Window* w = existing ? existing : m_windows.Create(windowId, WindowKind::Video, m_settings.pinWindowsByDefault);
+        const float aspect = float(d.height) / float(std::max(1, d.width));
+        if (existing && std::fabs(existing->aspect - aspect) > 1e-3f) {
+            // The PC changed the monitor's resolution or turned it: the window stays where the user
+            // put it, pinned or not, as wide and as curved. Only turned between landscape and
+            // portrait does it keep its long side instead, so it doesn't grow to twice its height.
+            const bool turned = (existing->aspect > 1.f) != (aspect > 1.f);
+            if (turned)
+                w->widthM = std::clamp(w->widthM * std::max(existing->aspect, 1.f) / std::max(aspect, 1.f), w->minWidthM,
+                                       w->maxWidthM);
+            RC_LOGI("Monitor %s is now %dx%d", d.name.c_str(), d.width, d.height);
+        }
         w->title = d.name;
-        w->aspect = float(d.height) / float(d.width);
+        w->aspect = aspect;
         w->minWidthM = 0.4f;
         w->maxWidthM = 6.f;
         w->videoReady = false;
@@ -1225,6 +1241,8 @@ void App::ConfigureDesktopStreams(const json& streams) {
             m_decoders.erase(id);
             if (m_monitorLayers.count(id)) m_xr.DestroySwapchain(m_monitorLayers[id]);
             m_monitorLayers.erase(id);
+            m_monitorFresh.erase(id);
+            m_monitorPost.erase(id);
         }
     }
     m_desktopStreams = next;
@@ -2245,6 +2263,21 @@ void App::GenerateFrame(const FrameState& frame) {
     }
 }
 
+void App::BlitMonitor(uint8_t id, VideoDecoder& dec) {
+    Window* w = m_windows.Find("monitor-" + std::to_string(id));
+    if (!w || !w->layerBacked) return;
+    auto& sc = m_monitorLayers[id];
+    if (!sc.handle) m_xr.CreateSwapchain(dec.Width(), dec.Height(), GL_SRGB8_ALPHA8, 1, false, sc);
+    if (!sc.handle) return;
+    const DesktopPostProcess post = m_settings.DesktopPost();
+    const GLuint fbo = m_xr.AcquireImage(sc);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    m_scene.BlitExternal(dec.Texture(), sc.width, sc.height, dec.Crop(), post);
+    m_xr.ReleaseImage(sc);
+    m_monitorFresh[id] = true;
+    m_monitorPost[id] = post;
+}
+
 void App::LatchVideo(const FrameState& frame, bool late) {
     // Latching waits for swapchain images and blits: keep the network thread out of that.
     // (Only this thread removes decoders, so the last reference still drops on the GL thread.)
@@ -2261,6 +2294,9 @@ void App::LatchVideo(const FrameState& frame, bool late) {
         DecodedFrameInfo info;
         if (!dec->Latch(info)) {
             if (id == rc::kVrStreamId) m_behindSinceNs = 0;  // no picture to take: none waited behind one either
+            // A still desktop sends nothing new: a moved brightness, contrast or sharpening slider
+            // draws the picture it has again, so the change shows while it's being made.
+            else if (m_monitorFresh[id] && m_monitorPost[id] != m_settings.DesktopPost()) BlitMonitor(id, *dec);
             continue;
         }
         const int64_t latchNs = rc::NowNs();
@@ -2356,17 +2392,7 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             w->videoTexture = dec->Texture();
             std::memcpy(w->videoCrop, dec->Crop(), sizeof(w->videoCrop));
             w->videoReady = true;
-            if (w->layerBacked) {
-                auto& sc = m_monitorLayers[id];
-                if (!sc.handle) m_xr.CreateSwapchain(dec->Width(), dec->Height(), GL_SRGB8_ALPHA8, 1, false, sc);
-                if (sc.handle) {
-                    const GLuint fbo = m_xr.AcquireImage(sc);
-                    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-                    m_scene.BlitExternal(dec->Texture(), sc.width, sc.height, dec->Crop());
-                    m_xr.ReleaseImage(sc);
-                    m_monitorFresh[id] = true;
-                }
-            }
+            if (w->layerBacked) BlitMonitor(id, *dec);
             if (info.receivedNs) {
                 const int64_t displayNs = m_xr.ToMonotonicNs(frame.predictedDisplayTime);
                 rc::DesktopFrameMetadata dm{};
@@ -2644,7 +2670,7 @@ void App::RenderEyes(const FrameState& frame, float dt) {
                    m_tunnelOrientation);
 
         m_scene.SetViewProjection(viewProj, v.pose.position);
-        m_windows.Draw(m_scene);
+        m_windows.Draw(m_scene, m_settings.DesktopPost());
         if (!m_xr.PassthroughMaskActive()) m_hands.Draw(viewProj, v.pose.position);
 
         // Lasers.
@@ -2857,8 +2883,11 @@ void App::BuildLayers(const FrameState& frame) {
             const void* next = nullptr;
             if (m_xr.LayerSettings()) {
                 XrCompositionLayerSettingsFB s{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
-                s.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SUPER_SAMPLING_BIT_FB |
-                               XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB;
+                // The compositor's own sharpening only while ours (CAS, in the layer image) is off:
+                // both at once ring around text.
+                s.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SUPER_SAMPLING_BIT_FB;
+                if (!(m_settings.DesktopPost().Sharpens() && m_scene.DesktopPostReady()))
+                    s.layerFlags |= XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB;
                 m_layerSettings.push_back(s);
                 next = &m_layerSettings.back();
             }

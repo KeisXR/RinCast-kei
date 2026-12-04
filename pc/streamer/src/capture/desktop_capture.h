@@ -1,5 +1,6 @@
 // DXGI Desktop Duplication of one monitor, composed with the mouse cursor
-// and scaled into an encoder-ready BGRA texture.
+// and scaled into an encoder-ready BGRA texture. An HDR desktop (scRGB, FP16)
+// is tone mapped to SDR on the way.
 #pragma once
 
 #include <d3d11_4.h>
@@ -14,7 +15,10 @@ namespace rcs {
 
 class DesktopCapture {
    public:
-    enum class Result { NewFrame, NoChange, Lost, Error };
+    // ModeChanged: the monitor's size, rotation or colour format is no longer what the stream was
+    // set up for (reported once per change). Capture carries on, scaled into the old output size,
+    // and a frame was composed if one came: the caller should set the stream up again.
+    enum class Result { NewFrame, NoChange, Lost, Error, ModeChanged };
 
     // `device` must live on the monitor's adapter.
     bool Init(ID3D11Device* device, const MonitorInfo& monitor, UINT outWidth, UINT outHeight);
@@ -35,6 +39,8 @@ class DesktopCapture {
 
    private:
     bool CreateDuplication();
+    bool CreateDesktopTexture(UINT width, UINT height, DXGI_FORMAT format);
+    void NoteMode();
     void UpdateCursorShape(const DXGI_OUTDUPL_FRAME_INFO& info);
     void Compose();
 
@@ -44,6 +50,13 @@ class DesktopCapture {
     ComPtr<IDXGIOutputDuplication> m_dup;
     DXGI_OUTDUPL_DESC m_dupDesc{};
     UINT m_frameWidth = 0, m_frameHeight = 0;  // the duplicated frames' size (unrotated)
+    DXGI_FORMAT m_frameFormat = DXGI_FORMAT_B8G8R8A8_UNORM;  // FP16 (scRGB) while Windows HDR is on
+    int m_rotation = 0;                        // 0/90/180/270, from the duplication
+    UINT m_logicalWidth = 0, m_logicalHeight = 0;  // the desktop as it appears (rotated): cursor space
+    float m_sdrScale = 1.f;                    // HDR: scRGB value of SDR white (hdr::SdrScale)
+    DXGI_FORMAT m_lastFrameFormat = DXGI_FORMAT_UNKNOWN;  // of the last frame taken, for format changes
+    bool m_modeChanged = false;                // to report from the next Capture
+    uint64_t m_reportedMode = 0;               // the last mode reported, so each is said once
     QuadRenderer m_quad;
 
     ComPtr<ID3D11Texture2D> m_desktop;  // last full desktop image (source orientation)

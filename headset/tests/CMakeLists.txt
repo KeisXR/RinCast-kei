@@ -5,6 +5,13 @@ target_compile_features(passthrough-geometry-tests PRIVATE cxx_std_20)
 enable_testing()
 add_test(NAME passthrough-geometry COMMAND passthrough-geometry-tests)
 
+# The desktop picture adjustments' reference math and their settings: no graphics headers needed.
+add_executable(desktop-post-tests desktop_post_tests.cpp ../app/src/main/cpp/app/settings.cpp)
+target_compile_features(desktop-post-tests PRIVATE cxx_std_20)
+target_include_directories(desktop-post-tests PRIVATE ../app/src/main/cpp ../../shared/include ../../third_party)
+target_compile_definitions(desktop-post-tests PRIVATE NOMINMAX)
+add_test(NAME desktop-post COMMAND desktop-post-tests)
+
 # Optional host test of the actual OpenXR mask lifecycle. GLES headers are needed
 # by xr_context.h, but no graphics libraries or headset are used by this test.
 set(RINCAST_GLES_HEADERS "" CACHE PATH "Directory containing EGL/, GLES2/, GLES3/ and KHR/ headers")

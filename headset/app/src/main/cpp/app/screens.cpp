@@ -776,6 +776,30 @@ bool PageDesktop(Ui& ui, const Rect& body) {
     if (b.Add(ui, "arrange", Tr("btn.recenter"))) app.Recenter();
     l.y += 64;
     changed |= CheckRow(ui, l, "pin-default", Tr("desktop.pinDefault"), s.pinWindowsByDefault, Tr("desktop.pinDefaultHint"));
+    l.y += 8;
+    // The PC's picture, adjusted here: shows at once, also on a desktop that isn't changing.
+    Section(ui, l, Tr("desktop.pictureSection"));
+    float brightness = s.desktopBrightness;
+    if (BarRow(ui, l, "brightness", Tr("desktop.brightness"), brightness, DesktopPostProcess::kMinBrightness,
+               DesktopPostProcess::kMaxBrightness, 0.05f, Percent(s.desktopBrightness))) {
+        s.desktopBrightness = brightness;
+        changed = true;
+    }
+    l.y += 8;
+    float contrast = s.desktopContrast;
+    if (BarRow(ui, l, "contrast", Tr("desktop.contrast"), contrast, DesktopPostProcess::kMinContrast,
+               DesktopPostProcess::kMaxContrast, 0.05f, Percent(s.desktopContrast))) {
+        s.desktopContrast = contrast;
+        changed = true;
+    }
+    l.y += 8;
+    float sharpening = s.desktopSharpening;
+    if (BarRow(ui, l, "sharpening", Tr("desktop.sharpening"), sharpening, DesktopPostProcess::kMinSharpening,
+               DesktopPostProcess::kMaxSharpening, 0.05f,
+               s.desktopSharpening < 0.001f ? Tr("desktop.sharpeningOff") : Percent(s.desktopSharpening))) {
+        s.desktopSharpening = sharpening;
+        changed = true;
+    }
 
     Column c{body.x + w + gap, body.y - scroll, w};
     Section(ui, c, Tr("desktop.qualitySection"));

@@ -37,6 +37,9 @@ json HeadsetSettings::ToJson() const {
             {"sharpLayers", sharpLayers},
             {"desktopInput", desktopInput},
             {"pinWindowsByDefault", pinWindowsByDefault},
+            {"desktopBrightness", desktopBrightness},
+            {"desktopContrast", desktopContrast},
+            {"desktopSharpening", desktopSharpening},
             {"upscaling", upscaling},
             {"frameGeneration", frameGeneration},
             {"bodyTracking", bodyTracking},
@@ -112,6 +115,15 @@ void HeadsetSettings::FromJson(const json& j) {
     get("sharpLayers", sharpLayers);
     get("desktopInput", desktopInput);
     get("pinWindowsByDefault", pinWindowsByDefault);
+    get("desktopBrightness", desktopBrightness);
+    get("desktopContrast", desktopContrast);
+    get("desktopSharpening", desktopSharpening);
+    {
+        const DesktopPostProcess post = DesktopPost();
+        desktopBrightness = post.brightness;
+        desktopContrast = post.contrast;
+        desktopSharpening = post.sharpening;
+    }
     get("upscaling", upscaling);
     get("frameGeneration", frameGeneration);
     get("bodyTracking", bodyTracking);

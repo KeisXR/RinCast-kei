@@ -166,6 +166,10 @@ void App::PushUi(const json& message) {
     if (sink) sink(message.dump());
 }
 
+void App::OnDisplayChanged() {
+    if (auto session = m_server.ActiveSession()) session->OnMonitorsChanged();
+}
+
 void App::OnSessionStarted(ClientSession* session) {
     m_streaming = true;
     bool remember = true;

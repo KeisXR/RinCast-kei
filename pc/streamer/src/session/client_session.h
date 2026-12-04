@@ -108,6 +108,9 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     void SendMonitors();
     void StartDesktop(const json& m);
     void StopDesktop();
+    // Stops the desktop streams and starts them again for the same request: every monitor if
+    // that's what the headset asked for, otherwise those of `keep`.
+    void RestartDesktop(const std::vector<std::string>& keep);
     void StartVr();
     void StopVr();
     void RestartVr();
@@ -144,6 +147,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     ClientStreamSettings m_settings;
     std::vector<MonitorInfo> m_monitors;
     std::map<uint8_t, std::unique_ptr<DesktopStream>> m_desktop;  // by stream id
+    bool m_desktopAll = false;  // the headset asked for every monitor (one plugged in joins)
     std::unique_ptr<VrStream> m_vr;
     std::unique_ptr<AudioStreamer> m_audio;
     std::unique_ptr<MicPlayer> m_mic;
@@ -170,6 +174,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     uint64_t m_shotCap = 0, m_shotWritten = 0;
     void ResetShot();
     uint32_t m_lastMouseMonitor = 0;
+    int m_monitorRechecks = 0;  // worker thread: more looks at the monitors after a change
 };
 
 }  // namespace rcs

@@ -80,6 +80,13 @@ target_include_directories(capture-test PRIVATE common ../third_party)
 target_compile_definitions(capture-test PRIVATE UNICODE _UNICODE)
 target_link_libraries(capture-test PRIVATE rincast-core)
 
+# Host tests: the desktop pipeline's HDR tone map and monitor change detection.
+enable_testing()
+add_executable(streamer-desktop-tests streamer/tests/desktop_tests.cpp)
+target_include_directories(streamer-desktop-tests PRIVATE streamer/src common)
+target_compile_definitions(streamer-desktop-tests PRIVATE UNICODE _UNICODE NOMINMAX)
+add_test(NAME streamer-desktop COMMAND streamer-desktop-tests)
+
 # Developer tool: frame generation quality and estimator speed on this GPU.
 add_executable(motion-bench ../tools/motion-bench/main.cpp streamer/src/stream/motion_estimator.cpp)
 target_include_directories(motion-bench PRIVATE common ../third_party)
