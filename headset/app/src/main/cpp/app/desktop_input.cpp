@@ -1,0 +1,101 @@
+#include "desktop_input.h"
+
+namespace rv {
+
+bool LaserSleep::Update(bool enabled, bool valid, const Vec3& origin, const Vec3& dir, bool input, bool holding,
+                        float dt) {
+    if (!enabled || !valid) {
+        m_have = m_asleep = false;
+        m_idle = 0;
+        return false;
+    }
+    const Vec3 d = Normalize(dir);
+    bool moved = !m_have || input || holding;
+    if (!moved) {
+        // Against where it came to rest, not the last frame: a slow, steady turn adds up and
+        // wakes it, the shake of a hand held still doesn't.
+        const float cosAngle = std::clamp(Dot(d, m_dir), -1.f, 1.f);
+        moved = cosAngle < std::cos(kWakeAngleDeg * kPi / 180.f) || Length(origin - m_origin) > kWakeMoveM;
+    }
+    if (moved) {
+        m_origin = origin;
+        m_dir = d;
+        m_have = true;
+        m_idle = 0;
+        m_asleep = false;
+        return false;
+    }
+    m_idle += dt;
+    if (m_idle >= kSleepAfterS) m_asleep = true;
+    return m_asleep;
+}
+
+void GripTaps::Update(const float squeeze[2], const bool usable[2], float dt, bool tapped[2]) {
+    bool now[2];
+    for (int h = 0; h < 2; h++) {
+        now[h] = usable[h] && (m_down[h] ? squeeze[h] > kUp : squeeze[h] > kDown);
+        tapped[h] = false;
+    }
+    for (int h = 0; h < 2; h++) {
+        if (now[h] && !m_down[h]) {
+            m_held[h] = 0;
+            m_chord[h] = false;
+        }
+        if (now[h]) {
+            m_held[h] += dt;
+            if (now[1 - h]) m_chord[h] = true;
+        } else if (m_down[h]) {
+            tapped[h] = usable[h] && !m_chord[h] && m_held[h] <= kMaxTapS;
+            m_chord[h] = false;
+            m_held[h] = 0;
+        }
+    }
+    m_down[0] = now[0];
+    m_down[1] = now[1];
+}
+
+int PickMouseHand(const bool onMonitor[2], const bool triggerDown[2], int lockedHand) {
+    if (lockedHand == 0 || lockedHand == 1) return lockedHand;
+    int hand = -1;
+    for (int h = 1; h >= 0; h--)
+        if (onMonitor[h] && (hand < 0 || triggerDown[h])) hand = h;
+    return hand;
+}
+
+static Vec2 FlatUv(const Vec3& o, const Vec3& d, float widthM, float heightM) {
+    Vec3 p;
+    const float t = std::fabs(d.z) > 1e-5f ? -o.z / d.z : -1.f;
+    if (t > 0) {
+        p = o + d * t;
+    } else {
+        // Along the picture or away from it: towards the edge it points at.
+        p = o + Vec3{d.x, d.y, 0} * 1e4f;
+    }
+    return {Clamp01(p.x / widthM + 0.5f), Clamp01(0.5f - p.y / heightM)};
+}
+
+Vec2 ClampedContentUv(const ContentSurface& s, const Vec3& origin, const Vec3& dir) {
+    const Quat inv = s.pose.orientation.Conjugate();
+    const Vec3 o = inv.Rotate(origin - s.pose.position);
+    const Vec3 d = inv.Rotate(Normalize(dir));
+    if (s.curveRadius <= 0 || s.widthM <= 0 || s.heightM <= 0) return FlatUv(o, d, s.widthM, s.heightM);
+    // The same cylinder as the window's own hit test (centred at local (0, *, R)), unbounded.
+    const float R = s.curveRadius;
+    const float a = d.x * d.x + d.z * d.z;
+    const float b = 2 * (o.x * d.x + (o.z - R) * d.z);
+    const float c = o.x * o.x + (o.z - R) * (o.z - R) - R * R;
+    const float disc = b * b - 4 * a * c;
+    if (a > 1e-8f && disc >= 0) {
+        const float sq = std::sqrt(disc);
+        for (float t : {(-b + sq) / (2 * a), (-b - sq) / (2 * a)}) {
+            if (t < 0) continue;
+            const Vec3 p = o + d * t;
+            if (p.z > R) continue;  // the half of the cylinder the picture is on
+            const float arc = std::atan2(p.x, R - p.z) * R;
+            return {Clamp01(arc / s.widthM + 0.5f), Clamp01(0.5f - p.y / s.heightM)};
+        }
+    }
+    return FlatUv(o, d, s.widthM, s.heightM);
+}
+
+}  // namespace rv

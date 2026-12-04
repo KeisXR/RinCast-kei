@@ -48,6 +48,7 @@ struct HeadsetSettings {
     bool sharpLayers = true;            // monitors as compositor layers
     float screenDistance = 1.35f;
     bool desktopInput = true;           // send pointer and click events to PC monitors
+    bool desktopLaserAutoSleep = true;  // a laser left still stops moving the PC cursor
     bool pinWindowsByDefault = false;    // newly opened desktop screens and panels follow the dock
 
     // Audio

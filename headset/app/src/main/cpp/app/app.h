@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../gfx/scene.h"
+#include "desktop_input.h"
 #include "../gfx/hand_renderer.h"
 #include "../gfx/sky.h"
 #include "../gfx/ui_renderer.h"
@@ -164,6 +165,8 @@ class App {
     nlohmann::json StreamSettingsForPc();
     void FollowDisplayRate();
     void UpdateInput(const FrameState& frame, float dt);
+    // Lets go of every PC mouse button the lasers hold down, and ends a drag on a monitor.
+    void ReleaseDesktopButtons();
     void UpdateTracking(const FrameState& frame);
     void UpdateBody(const FrameState& frame);
     void CreateVrSwapchain();
@@ -429,6 +432,11 @@ class App {
     WindowHit m_hits[2];
     WindowManager::HandRay m_rays[2];
     uint32_t m_pointerSeq = 0;
+    LaserSleep m_laserSleep[2];  // a resting laser leaves the PC's own mouse alone
+    GripTaps m_gripTaps;         // one grip tapped: back / forward
+    // A PC mouse button held by a laser: that hand keeps the mouse, across monitors and past
+    // their edges, until it lets go.
+    int m_dragHand = -1, m_dragStream = -1;
     std::mutex m_batteryMutex;  // render thread samples; tracking thread sends
     rc::BatteryPayload m_battery{};
     int64_t m_batteryAt = 0;
