@@ -80,6 +80,7 @@ class App {
     std::mutex m_firewallMutex;
     firewall::Status m_firewall;
     json FirewallJson();
+    json AdminHelperJson();
     std::atomic<bool> m_firewallChecking{false};
     int m_firewallTicks = 0;
     void CheckFirewall();

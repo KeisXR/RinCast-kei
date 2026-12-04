@@ -6,7 +6,9 @@
       powershell -ExecutionPolicy Bypass -File install.ps1 [-InstallDir <path>] [-SkipAudio] [-NoStart] [-AllowPublic]
 
   What it does:
-    1. Copies RinCast Streamer and the SteamVR driver to %ProgramFiles%\RinCast.
+    1. Copies RinCast Streamer, RinCast Helper and the SteamVR driver to %ProgramFiles%\RinCast.
+       RinCast Helper is a service that stays off until someone turns it on in RinCast
+       Streamer; if it was on, it's registered again to run the new files.
     2. Adds Windows Firewall rules so headsets can reach the streamer on Private and
        Domain networks. Public networks stay closed until someone allows them in RinCast
        Streamer (General, Networks), which a reinstall keeps. -AllowPublic allows them now.
@@ -96,10 +98,28 @@ if ($running) {
     # Windows keeps the exe locked until the process has really gone.
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
 }
+# RinCast Helper, if someone turned it on, is a service running RinCast Helper.exe from the
+# install folder, which keeps the file locked. It stops for the copy and is registered again
+# afterwards. A fresh install doesn't add it: it's off until turned on in RinCast Streamer.
+$helperService = Get-Service 'RinCastHelper' -ErrorAction SilentlyContinue
+if ($helperService) {
+    Write-Host '   RinCast Helper is stopping to update.'
+    try {
+        if ($helperService.Status -ne 'Stopped') {
+            Stop-Service -Name 'RinCastHelper' -Force
+            $helperService.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
+        }
+    } catch {
+        # Copying over a locked file would fail halfway and mix old and new files.
+        throw "RinCast Helper didn't stop, so its files can't be updated. Stop the RinCast Helper service in Services and try again. ($_)"
+    }
+    # Its agent ends with the service; the exe stays locked until it has really gone.
+    Get-Process 'RinCast Helper' -ErrorAction SilentlyContinue | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+}
 Start-Sleep -Milliseconds 500
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 if ($source.TrimEnd('\') -ine $InstallDir) {
-    foreach ($item in 'RinCast Streamer.exe', 'Uninstall RinCast.exe', 'rincast-audio-setup.exe', 'ui', 'driver', 'openxr', 'audio',
+    foreach ($item in 'RinCast Streamer.exe', 'RinCast Helper.exe', 'Uninstall RinCast.exe', 'rincast-audio-setup.exe', 'ui', 'driver', 'openxr', 'audio',
         'install.ps1', 'uninstall.ps1', 'LICENSES', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'VERSION') {
         $from = Join-Path $source $item
         if (Test-Path $from) { Copy-Item $from $InstallDir -Recurse -Force }
@@ -109,6 +129,23 @@ Set-Content -Path $sentinel -Value 'Created by the RinCast installer. uninstall.
 # A downloaded zip marks every file as coming from the internet.
 Get-ChildItem $InstallDir -Recurse -File | Unblock-File
 $exe = Join-Path $InstallDir 'RinCast Streamer.exe'
+
+# RinCast Helper was on: register it again, so the service runs the file just copied, from
+# this folder (it only lets RinCast Streamer from its own folder send it input).
+$helperExe = Join-Path $InstallDir 'RinCast Helper.exe'
+if ($helperService -and (Test-Path $helperExe)) {
+    Step 'Restarting RinCast Helper'
+    # Start-Process: a windowed program, which & wouldn't wait for.
+    $code = (Start-Process $helperExe -ArgumentList '--install' -Wait -PassThru).ExitCode
+    if ($code -eq 3) {
+        # A service runs as SYSTEM, so RinCast Helper only installs from Program Files. Don't
+        # leave the old registration behind to start an outdated file at the next boot.
+        Start-Process $helperExe -ArgumentList '--uninstall' -Wait | Out-Null
+        Warn "RinCast Helper was turned off: it only runs from Program Files, and $InstallDir isn't in it."
+    } elseif ($code -ne 0) {
+        Warn "RinCast Helper didn't start again (exit code $code). Turn it off and on in RinCast Streamer under Headsets."
+    }
+}
 
 # 2. Firewall ----------------------------------------------------------------
 Step 'Adding firewall rules'

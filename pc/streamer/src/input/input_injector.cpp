@@ -6,6 +6,8 @@
 #include <mutex>
 #include <set>
 
+#include "helper_client.h"
+
 namespace rcs::input {
 
 namespace {
@@ -25,7 +27,10 @@ bool IsExtended(unsigned short vk) {
     return false;
 }
 
-void Send(INPUT* inputs, UINT count) { SendInput(count, inputs, sizeof(INPUT)); }
+// Through RinCast Helper when it runs (it also reaches administrator windows), else directly.
+void Send(INPUT* inputs, UINT count) {
+    if (!helper::SendInputs(inputs, count)) SendInput(count, inputs, sizeof(INPUT));
+}
 
 }  // namespace
 
@@ -155,7 +160,7 @@ void WakeDisplays() {
     ins[0].mi.dwFlags = MOUSEEVENTF_MOVE;
     ins[1].mi.dx = -1;
     ins[1].mi.dwFlags = MOUSEEVENTF_MOVE;
-    SendInput(2, ins, sizeof(INPUT));
+    Send(ins, 2);
 }
 
 }  // namespace rcs::input
