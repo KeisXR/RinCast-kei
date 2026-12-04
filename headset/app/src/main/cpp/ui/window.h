@@ -43,6 +43,7 @@ struct Window {
     PointerState hands[2];
     std::function<HitZone(Vec2 canvasPx)> zoneAt;
     float roll = 0;             // radians, turned around the way it faces (the keyboard's tilt handle)
+    float chromeShow = 1;       // 0..1 animated: an unlinked window's cut-down bar shows only while pointed at
 
     // UI content (kind == Ui)
     int canvasW = 900, canvasH = 680;
@@ -104,6 +105,11 @@ class WindowManager {
         bool triggerReleased = false;
         float scroll = 0;        // thumbstick y (for UI scrolling)
         float push = 0;          // thumbstick y while dragging (distance)
+        float stickX = 0;        // thumbstick x while holding a window (its size)
+        Pose aim;                // unsmoothed, for a window held in the hand
+        bool isHand = false;     // a tracked hand: no grip, windows move by their handle
+        bool gripDown = false;
+        bool gripPressed = false;
     };
     // Handles move/resize and routes pointers to UI windows.
     // Returns per hand the hit (for laser drawing / video pointer).
@@ -120,6 +126,8 @@ class WindowManager {
     // Overlaps are settled per pixel by depth, so windows that cross look right too.
     void Draw(SceneRenderer& scene);
     bool Dragging() const { return m_drag.window != nullptr; }
+    // This hand's grip press took hold of a window, and the grip is still held.
+    bool GripGrabbed(int hand) const { return m_gripGrabbed[hand]; }
     Ui& UiContext() { return *m_ui; }
     bool ConsumeHaptic() {
         const bool h = m_hapticPending;
@@ -131,6 +139,11 @@ class WindowManager {
    private:
     void RenderChrome(Window& w, HitZone hover);
     void PurgeRemoved();
+    // Applies `mover`'s move to the rest of its linked group: the dock and every pinned window.
+    void MoveGroup(const Window& mover, const Pose& before);
+    // With controllers the grip moves a window from anywhere on it, so an unlinked window's bar
+    // is cut down to its pin and resize edges. Hands have no grip and keep the handle.
+    bool ReducedChrome(const Window& w) const { return m_controllers && w.pinnable && !w.pinned; }
 
     UiRenderer* m_r = nullptr;
     SceneRenderer* m_scene = nullptr;
@@ -150,7 +163,13 @@ class WindowManager {
         float startWidth = 1;
         float startSpan = 1;
         float angle0 = 0, roll0 = 0;  // tilting
+        bool grip = false;    // held by the grip, not the trigger
+        bool rigid = false;   // follows the controller's aim in 6DoF, at `offset` from it
+        bool group = false;   // a linked window's handle: the whole group moves with it
+        Pose offset;
     } m_drag;
+    bool m_gripGrabbed[2] = {false, false};
+    bool m_controllers = false;  // a controller is pointing (not only tracked hands)
     bool m_hapticPending = false;
     int m_hapticHand = 1;
     int m_pressHand = -1;  // the hand whose press on a UI window is still held (it owns the pointer)

@@ -431,6 +431,7 @@ void App::DisconnectNow() {
         std::lock_guard lock(m_decoderMutex);
         m_decoders.clear();
     }
+    RememberMonitors();  // (before the PC's info goes, below: it's part of the key)
     for (auto& [id, ds] : m_desktopStreams) m_windows.Remove("monitor-" + std::to_string(id));
     m_desktopStreams.clear();
     for (auto& [id, sc] : m_monitorLayers) m_xr.DestroySwapchain(sc);
@@ -443,7 +444,6 @@ void App::DisconnectNow() {
     m_vrLastActive = -1e9f;
     m_serverInfo = json::object();
     m_games.clear();
-    m_monitorsLaidOut = false;
     EnterMode(Mode::Home);
 }
 
@@ -619,9 +619,111 @@ void App::ExitVr(bool byUser) {
     EnterMode(Mode::Desktop);
 }
 
+// The Recenter button: everything back on the arc in front, and the places monitors had are
+// forgotten, so one that comes back later doesn't land on the fresh arrangement.
 void App::Recenter() {
+    m_monitorPlacements.clear();
     LayoutMonitors(true);
     LayoutHome(true);
+}
+
+// The app space moved under us: the user recentered (holding the Meta/PICO button: the runtime
+// sends XrEventDataReferenceSpaceChangePending) or XrContext made it again as another type
+// (stage <-> local floor). The head didn't move, its coordinates did: `before` is the last
+// frame's head in the old space and `after` this frame's in the new one. Carrying every window
+// by after * before^-1 keeps it where it was around the user, so the arrangement they made
+// survives instead of being laid out again. All these spaces are level, so the change is a turn
+// about the vertical and a shift: yaw only, or a tilted head would tip the windows over.
+// Two approximations: the runtime may say the space changes a little later (changeTime), and
+// the event comes for every space type that moved, not just ours. Then before and after are in
+// the same space and the windows follow the head's motion over one frame: a centimetre or two.
+void App::FollowSpaceChange(const Pose& before, const Pose& after) {
+    // Any direction fixed to the head turns with the space; use one well away from vertical.
+    const bool steep = std::fabs(before.Forward().y) > 0.7f;
+    auto yaw = [steep](const Pose& p) {
+        const Vec3 d = steep ? p.Up() : p.Forward();
+        return std::atan2(-d.x, -d.z);
+    };
+    const Quat turn = Quat::Yaw(yaw(after) - yaw(before));
+    const Pose delta{turn, after.position - turn.Rotate(before.position)};
+    // Hidden windows too (menus, keyboard, the dock), and places remembered for monitors that
+    // aren't streaming now: they're all in the old space's coordinates.
+    for (auto& w : m_windows.All()) w->pose = delta * w->pose;
+    for (auto& [key, p] : m_monitorPlacements) p.pose = delta * p.pose;
+}
+
+// What tells a monitor apart across reconnections. Not the stream id: that is its place in the
+// PC's list (primary first, then left to right), which shifts as monitors come and go. The PC's
+// own id for it (\\.\DISPLAY2 on Windows, display-<n> on a Mac) and its name are kept; the PC's
+// serverId keeps two PCs' DISPLAY1 apart. A PC that sends no monitor id has the stream id.
+std::string App::MonitorKey(const DesktopStreamInfo& d) const {
+    if (d.monitorId.empty()) return "stream-" + std::to_string(d.streamId);
+    return m_serverInfo.value("serverId", "") + "/" + d.monitorId + "/" + d.name;
+}
+
+// Before the monitor windows go away or change hands (a disconnect, a new stream list).
+void App::RememberMonitors() {
+    for (auto& [id, d] : m_desktopStreams)
+        if (const Window* w = m_windows.Find("monitor-" + std::to_string(id)))
+            m_monitorPlacements[MonitorKey(d)] = {w->pose, w->widthM, w->aspect, w->pinned};
+}
+
+// Monitors come back where they were this session; only new ones are placed: on the usual arc
+// when none comes back, else on the arc beside the others, where there's more room.
+void App::PlaceMonitors() {
+    const float distance = m_settings.screenDistance;
+    auto shape = [&](Window& w) {
+        w.curveRadius = m_settings.curvature > 0.02f ? distance / std::max(0.05f, m_settings.curvature) : 0.f;
+        w.layerBacked = m_settings.sharpLayers && (w.curveRadius == 0 || m_xr.CylinderLayers());
+    };
+    Vec3 fwd = m_head.Forward();
+    fwd.y = 0;
+    fwd = Normalize(fwd);
+    const Vec3 right{-fwd.z, 0, fwd.x};
+    float leftEdge = 1e9f, rightEdge = -1e9f;  // of those placed, in metres along the arc, right +
+    std::vector<Window*> fresh;
+    for (auto& [id, d] : m_desktopStreams) {
+        Window* w = m_windows.Find("monitor-" + std::to_string(id));
+        if (!w) continue;
+        auto it = m_monitorPlacements.find(MonitorKey(d));
+        if (it == m_monitorPlacements.end()) {
+            w->pinned = m_settings.pinWindowsByDefault;  // (the window may have shown another monitor)
+            fresh.push_back(w);
+            continue;
+        }
+        const MonitorPlacement& p = it->second;
+        w->pose = p.pose;
+        // Turned on its side since: as tall as it was wide.
+        w->widthM = (w->aspect > 1.f) == (p.aspect > 1.f) ? p.widthM : p.widthM * p.aspect;
+        w->pinned = p.pinned;
+        shape(*w);
+        const Vec3 to = w->pose.position - m_head.position;
+        const float ahead = Dot(to, fwd), across = Dot(to, right);
+        const float angle = std::atan2(across, ahead);
+        const float half = w->widthM / 2 / std::max(0.2f, std::sqrt(ahead * ahead + across * across));
+        leftEdge = std::min(leftEdge, (angle - half) * distance);
+        rightEdge = std::max(rightEdge, (angle + half) * distance);
+    }
+    if (fresh.empty()) return;
+    if (fresh.size() == m_desktopStreams.size()) {
+        LayoutMonitors(true);
+        return;
+    }
+    const float width = 1.45f * distance / 1.35f;  // as LayoutMonitors
+    const float gapM = 0.06f;
+    for (Window* w : fresh) {
+        w->widthM = w->aspect > 1.f ? width / w->aspect : width;
+        shape(*w);
+        float centre;
+        if (rightEdge <= -leftEdge) {
+            centre = rightEdge + gapM + w->widthM / 2;
+            rightEdge += gapM + w->widthM;
+        } else {
+            centre = leftEdge - gapM - w->widthM / 2;
+            leftEdge -= gapM + w->widthM;
+        }
+        w->pose = WindowManager::PlaceInFront(m_head, distance, centre / distance * 180.f / kPi, 0.05f);
+    }
 }
 
 void App::UpdateScreenShape(float previousDistance) {
@@ -1187,6 +1289,9 @@ void App::OnVideoFrame(rc::ReceivedFrame&& f) {
 
 void App::ConfigureDesktopStreams(const json& streams) {
     std::map<uint8_t, DesktopStreamInfo> next;
+    // A stream id can come back showing another monitor: each window is placed again below,
+    // from where its monitor was.
+    RememberMonitors();
     for (const auto& s : streams) {
         DesktopStreamInfo d;
         d.streamId = s.value("streamId", uint8_t(1));
@@ -1227,8 +1332,7 @@ void App::ConfigureDesktopStreams(const json& streams) {
         }
     }
     m_desktopStreams = next;
-    LayoutMonitors(!m_monitorsLaidOut);
-    m_monitorsLaidOut = true;
+    PlaceMonitors();
     ShowMonitors(m_monitorsVisible);
 }
 
@@ -1384,10 +1488,13 @@ void App::Frame() {
     g_haveFrame = true;
     const bool firstFrame = m_head.position.y == 0 && m_head.position.x == 0;
     m_head = frame.head;
+    const Pose headBefore = m_head;  // in the space before a change, for FollowSpaceChange
     if (firstFrame) LayoutHome(true);
     if (m_xr.SpaceGeneration() != m_spaceGeneration) {
         m_spaceGeneration = m_xr.SpaceGeneration();
-        Recenter();
+        // With nothing placed yet there's no arrangement to keep.
+        if (firstFrame) Recenter();
+        else FollowSpaceChange(headBefore, m_head);
     }
 
     m_input.Update(frame.predictedDisplayTime);
@@ -1642,6 +1749,14 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         r.scroll = std::fabs(in.thumbstick.y) > 0.15f ? in.thumbstick.y * m_settings.scrollSpeed : 0.f;
         r.push = in.thumbstick.y;
 
+        r.stickX = in.thumbstick.x;
+        // The grip takes hold of a window (WindowManager): the raw aim, so it follows the hand
+        // exactly, and hysteresis like the trigger's.
+        r.aim = in.aim;
+        r.isHand = in.isHand;
+        const bool gripWas = r.gripDown;
+        r.gripDown = r.valid && !in.isHand && (gripWas ? in.squeeze > 0.35f : in.squeeze > 0.65f);
+        r.gripPressed = r.gripDown && !gripWas;
         // Left menu: toggle the dock (desktop) / double-press opens the VR overlay. On the
         // desktop while SteamVR runs, a double-press opens the same small menu, with "Back to
         // VR" where it has "Back to desktop" in VR: one gesture and one menu both ways.
@@ -1665,11 +1780,13 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         }
         m_handState[h].menu = in.menu;
     }
-    // Both grips held: the keyboard, without hunting for the dock's button first.
+    // Both grips held: the keyboard, without hunting for the dock's button first. Not while a
+    // grip holds a window, or a window is being moved.
     {
         const HandInput& left = m_input.Hand(0);
         const HandInput& right = m_input.Hand(1);
-        const bool both = left.active && right.active && left.squeeze > 0.7f && right.squeeze > 0.7f;
+        const bool both = left.active && right.active && left.squeeze > 0.7f && right.squeeze > 0.7f &&
+                          !m_windows.Dragging() && !m_windows.GripGrabbed(0) && !m_windows.GripGrabbed(1);
         const float before = m_gripsHeld;
         m_gripsHeld = both ? m_gripsHeld + dt : 0.f;
         if (before < 0.5f && m_gripsHeld >= 0.5f && m_mode == Mode::Desktop) ToggleWindow("keyboard", !IsVisible("keyboard"));
@@ -1701,9 +1818,10 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         m_input.Vibrate(m_windows.HapticHand(), 0.35f, 0.025f);
 
     // ---- PC mouse from laser over a monitor ----
-    if (m_mode != Mode::Desktop || m_windows.Dragging()) return;
+    if (m_mode != Mode::Desktop) return;
     int mouseHand = -1;
-    if (m_settings.desktopInput) {
+    // While a window is moved the PC gets nothing, and a button held when its grip took hold is let go.
+    if (m_settings.desktopInput && !m_windows.Dragging()) {
         for (int h = 1; h >= 0; h--) {
             const WindowHit& hit = m_hits[h];
             if (hit.window && hit.window->kind == WindowKind::Video && hit.zone == HitZone::Content) {
