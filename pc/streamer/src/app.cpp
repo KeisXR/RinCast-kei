@@ -13,6 +13,7 @@
 
 #include "audio/audio.h"
 #include "audio/steam_devices.h"
+#include "input/helper_client.h"
 #include "rc/platform.h"
 #include "rc/project.h"
 #include "rc/protocol.h"
@@ -286,6 +287,7 @@ json App::StateJson() {
           {"addresses", m_cloud.LanAddresses()},
           {"vpnAddresses", vpnAddresses},
           {"firewall", FirewallJson()},
+          {"adminHelper", AdminHelperJson()},
           {"port", m_server.Port()}}},
     };
     if (auto session = m_server.ActiveSession()) {
@@ -313,6 +315,11 @@ void App::CheckFirewall() {
         const json after = FirewallJson();
         if (after != before) PushUi({{"type", "firewall"}, {"firewall", after}});
     });
+}
+
+json App::AdminHelperJson() {
+    const helper::Status h = helper::Query();
+    return {{"available", h.available}, {"installed", h.installed}, {"running", h.running}, {"connected", h.connected}};
 }
 
 json App::FirewallJson() {
@@ -482,6 +489,19 @@ void App::HandleUiMessage(const std::string& text) {
                 m_firewall = now;
             }
             reply({{"ok", now.otherNetworksOpen && now.publicAllowed == allowPublic}});
+        });
+    } else if (type == "setAdminHelper") {
+        // Installing or removing a service needs administrator rights: only the helper runs
+        // elevated, for as long as that takes.
+        const bool on = m.value("on", false);
+        RunAsync([=, this] {
+            const std::filesystem::path exe = helper::HelperExe();
+            std::error_code ec;
+            const int code = std::filesystem::exists(exe, ec)
+                                 ? RunElevated(exe.wstring(), on ? L"--install" : L"--uninstall", true)
+                                 : int(ERROR_FILE_NOT_FOUND);
+            RC_LOGI("RinCast Helper %s: exit code %d", on ? "install" : "uninstall", code);
+            reply({{"ok", code == 0}, {"code", code}, {"adminHelper", AdminHelperJson()}});
         });
     } else if (type == "allowUsbCable") {
         std::string adapter;

@@ -27,6 +27,7 @@ add_executable(rincast-streamer WIN32
   src/net/http.cpp
   src/session/client_session.cpp
   src/input/input_injector.cpp
+  src/input/helper_client.cpp
   src/audio/audio.cpp
   src/audio/steam_devices.cpp
   src/vr/vr_bridge_host.cpp

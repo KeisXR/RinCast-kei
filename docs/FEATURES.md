@@ -16,6 +16,7 @@ RinCast covers much of the same ground as Virtual Desktop; the tables below list
 | Wake a sleeping PC display | ✅ |
 | Hand tracking | ◐ On a screen: pinch to click, pinch and move to scroll, pinch and hold to right-click. Quest hands are visible as the runtime's animated hand mesh in home, desktop and the RinCast VR overlay. Environment settings optionally show real passthrough hands over desktop and games, and include body-tracked arms (approximate geometric masks, not camera segmentation; not tested on a headset yet). Dragging with a hand isn't possible yet. |
 | Desktop frame rate options | ✅ Auto, 30, 60 or 90 fps. |
+| Windows that run as administrator | ◐ Off by default. Turn on RinCast Helper (below) for Task Manager, installers and other elevated apps. UAC prompts and the sign-in screen already get the input, but don't show in the headset yet (the picture freezes until they close). |
 | Window/app-only streaming, cursor-follow mode | ✗ |
 
 ## VR games
@@ -73,3 +74,10 @@ RinCast covers much of the same ground as Virtual Desktop; the tables below list
 
 ## PC streamer app
 ✅ Tray app with a WebView2 UI and Mica backdrop. It shows connection state and live statistics, and has settings for video, audio and VR. It also handles trusted devices, connection approval, account sign-in and approving headset codes, and start with Windows.
+
+## RinCast Helper (administrator windows)
+RinCast Streamer runs without administrator rights, so Windows doesn't let its mouse and keyboard input reach windows that run as administrator, such as Task Manager or an installer. RinCast Helper is an optional Windows service (`RinCast Helper.exe`, service name `RinCastHelper`) that injects the headset's input there instead. It also sends input to the secure desktop (UAC prompts, Ctrl+Alt+Del, the sign-in screen), but the streamer can't capture that desktop yet, so the headset shows a frozen picture while one is open.
+
+- **Off by default.** It's installed with RinCast but not registered as a service. Turn it on (or off again) in RinCast Streamer under **Headsets**; Windows asks for administrator rights. Updating RinCast keeps it on, and uninstalling removes it.
+- **Runs as LocalSystem.** It only installs from Program Files, where only administrators can change its files, and it only accepts input from RinCast Streamer in its own folder and the signed-in user's session.
+- **The trade-off.** While it's on, any program running as the signed-in user could in principle drive administrator windows through it: those programs can get code into RinCast Streamer, which runs as the same user. In other words, UAC stops being a security boundary for that user. Only turn it on on a PC that you alone use and whose software you trust.
