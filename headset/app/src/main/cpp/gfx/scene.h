@@ -2,6 +2,7 @@
 // texture blits used to feed compositor layers.
 #pragma once
 
+#include "desktop_post.h"
 #include "gl.h"
 #include "math.h"
 #include "ui_renderer.h"
@@ -30,6 +31,7 @@ struct PanelDraw {
     bool holeFromAlpha = false;  // ... only as far as the texture covers (a UI canvas's rounded card)
     float brightness = 1;
     float crop[4] = {0, 0, 1, 1};  // external video: visible part of the decoder buffer
+    DesktopPostProcess post;       // external video: a PC monitor's picture adjustments (none by default)
 };
 
 class SceneRenderer {
@@ -48,6 +50,10 @@ class SceneRenderer {
     // crop: VideoDecoder::Crop() (null = whole texture).
     void BlitExternal(GLuint texture, int width, int height, const float* crop = nullptr, float u0 = 0, float v0 = 0,
                       float u1 = 1, float v1 = 1, const VideoFoveation* foveation = nullptr);
+    // A PC monitor's picture, whole, through its adjustments (CAS sharpening, contrast, brightness).
+    void BlitExternal(GLuint texture, int width, int height, const float* crop, const DesktopPostProcess& post);
+    // Whether the adjustments are applied (the driver built their shaders).
+    bool DesktopPostReady() const { return m_desktopPostReady; }
     bool UpscalerReady() const { return m_upscalerReady; }
     // Keeps a width x height video frame as a normal texture, gamma-encoded, then draws it to dstFbo:
     void KeepVideo(GLuint texture, const float* crop, int width, int height, const VideoFoveation* foveation = nullptr);
@@ -62,7 +68,9 @@ class SceneRenderer {
     void Blit2DAlpha(GLuint texture, int width, int height, float alpha);
 
    private:
-    Program m_panel2D, m_panelExt, m_beam, m_dot, m_blitExt, m_blit2D, m_blitExtGamma, m_gsr, m_kept, m_keptMoved;
+    Program m_panel2D, m_panelExt, m_beam, m_dot, m_blitExt, m_blit2D, m_blitExtGamma, m_gsr, m_kept, m_keptMoved,
+        m_blitExtDesktop;
+    bool m_desktopPostReady = false;
     GLuint m_motionTexture = 0;
     int m_motionWidth = 0, m_motionHeight = 0;
     bool m_upscalerReady = false;

@@ -104,7 +104,7 @@ void WindowManager::RenderCanvasTo(Window& w, GLuint fbo, int width, int height,
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
-void WindowManager::Draw(SceneRenderer& scene) {
+void WindowManager::Draw(SceneRenderer& scene, const DesktopPostProcess& videoPost) {
     for (Window* w : m_order) {
         const float s = 0.94f + 0.06f * w->appear;
         PanelDraw p;
@@ -128,6 +128,7 @@ void WindowManager::Draw(SceneRenderer& scene) {
                 p.source = PanelSource::External;
                 p.texture = w->videoTexture;
                 std::memcpy(p.crop, w->videoCrop, sizeof(p.crop));
+                p.post = videoPost;
                 scene.Panel(p);
             } else {
                 // Placeholder while the first frame arrives.

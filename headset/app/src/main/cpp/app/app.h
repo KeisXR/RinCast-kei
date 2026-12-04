@@ -223,6 +223,8 @@ class App {
     void UpdateMode(float dt);
     void EnterMode(Mode m);
     void LatchVideo(const FrameState& frame, bool late);
+    // A monitor's latest picture into its layer image, through the desktop adjustments.
+    void BlitMonitor(uint8_t id, VideoDecoder& dec);
     void RenderEyes(const FrameState& frame, float dt);
     void BuildLayers(const FrameState& frame);
     void SendHello();
@@ -322,6 +324,9 @@ class App {
     std::map<uint8_t, DesktopStreamInfo> m_desktopStreams;
     std::map<uint8_t, XrSwapchainGl> m_monitorLayers;
     std::map<uint8_t, bool> m_monitorFresh;
+    // The adjustments each monitor's layer image was last drawn with: a slider moved while the PC's
+    // picture stands still draws it again from the frame it already has.
+    std::map<uint8_t, DesktopPostProcess> m_monitorPost;
     bool m_monitorsVisible = true;
     // Where each monitor (MonitorKey) was last, for this run of the app (pinned state + session fallback).
     struct MonitorPlacement {

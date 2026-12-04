@@ -137,8 +137,9 @@ class WindowManager {
     // distance don't swap from frame to frame.
     void SortForDrawing(const Vec3& head);
     const std::vector<Window*>& DrawOrder() const { return m_order; }
-    // Overlaps are settled per pixel by depth, so windows that cross look right too.
-    void Draw(SceneRenderer& scene);
+    // Overlaps are settled per pixel by depth, so windows that cross look right too. Video windows
+    // (PC monitors) drawn here, not as layers, go through `videoPost`.
+    void Draw(SceneRenderer& scene, const DesktopPostProcess& videoPost = {});
     bool Dragging() const { return m_drag.window != nullptr; }
     // This hand's grip press took hold of a window, and the grip is still held.
     bool GripGrabbed(int hand) const { return m_gripGrabbed[hand]; }

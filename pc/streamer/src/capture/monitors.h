@@ -18,6 +18,8 @@ struct MonitorInfo {
     LUID adapterLuid{};
     double refreshHz = 60;
     int rotation = 0;           // 0/90/180/270
+    bool hdrEnabled = false;    // Windows HDR is on: the desktop is scRGB (FP16), 1.0 = 80 nits
+    float sdrWhiteNits = 80.f;  // where Windows puts SDR white in HDR mode (the "SDR content brightness")
 };
 
 std::vector<MonitorInfo> EnumerateMonitors();

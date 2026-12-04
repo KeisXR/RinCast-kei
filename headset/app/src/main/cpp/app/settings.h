@@ -6,6 +6,7 @@
 #include <map>
 #include <string>
 
+#include "gfx/desktop_post.h"
 #include "keyboard/kb_config.h"
 #include "nlohmann/json.hpp"
 
@@ -66,6 +67,9 @@ struct HeadsetSettings {
     bool desktopLaserAutoSleep = true;  // a laser left still stops moving the PC cursor
     bool pinWindowsByDefault = false;    // newly opened desktop screens and panels follow the dock
     MonitorLayouts monitorLayouts;      // which monitors are shown, and where, for each PC
+    float desktopBrightness = 1.0f;     // the PC screens' picture: 0.3 .. 1.5 (DesktopPostProcess)
+    float desktopContrast = 1.0f;       // 0.5 .. 1.5
+    float desktopSharpening = 0.35f;    // 0 (off) .. 1, contrast-adaptive
 
     // Audio
     bool streamAudio = true;
@@ -103,6 +107,10 @@ struct HeadsetSettings {
     nlohmann::json ToJson() const;
     void FromJson(const nlohmann::json& j);
     nlohmann::json StreamSettingsJson() const;  // what the PC needs
+    // The desktop picture adjustments, within their ranges.
+    DesktopPostProcess DesktopPost() const {
+        return DesktopPostProcess{desktopBrightness, desktopContrast, desktopSharpening}.Clamped();
+    }
     void SetVrScale(float scale) {              // and vrQuality to match
         vrScale = std::clamp(std::round(scale * 20.f) / 20.f, kMinVrScale, kMaxVrScale);  // 5% steps
         static const char* presets[] = {"low", "medium", "high", "ultra", "godlike"};

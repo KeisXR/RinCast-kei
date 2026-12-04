@@ -104,6 +104,9 @@ json HeadsetSettings::ToJson() const {
             {"desktopLaserAutoSleep", desktopLaserAutoSleep},
             {"pinWindowsByDefault", pinWindowsByDefault},
             {"monitorLayouts", LayoutsToJson(monitorLayouts)},
+            {"desktopBrightness", desktopBrightness},
+            {"desktopContrast", desktopContrast},
+            {"desktopSharpening", desktopSharpening},
             {"upscaling", upscaling},
             {"frameGeneration", frameGeneration},
             {"bodyTracking", bodyTracking},
@@ -181,6 +184,15 @@ void HeadsetSettings::FromJson(const json& j) {
     get("desktopLaserAutoSleep", desktopLaserAutoSleep);
     get("pinWindowsByDefault", pinWindowsByDefault);
     if (j.contains("monitorLayouts")) monitorLayouts = LayoutsFromJson(j["monitorLayouts"]);
+    get("desktopBrightness", desktopBrightness);
+    get("desktopContrast", desktopContrast);
+    get("desktopSharpening", desktopSharpening);
+    {
+        const DesktopPostProcess post = DesktopPost();
+        desktopBrightness = post.brightness;
+        desktopContrast = post.contrast;
+        desktopSharpening = post.sharpening;
+    }
     get("upscaling", upscaling);
     get("frameGeneration", frameGeneration);
     get("bodyTracking", bodyTracking);

@@ -1,6 +1,7 @@
 // RinCast Streamer entry point: single-instance Win32 shell with a tray icon
 // and a WebView2-hosted UI (pc/streamer/ui).
 #include <windows.h>
+#include <dbt.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -27,6 +28,11 @@ namespace {
 constexpr UINT WM_APP_UI = WM_APP + 1;
 constexpr UINT WM_APP_TRAY = WM_APP + 2;
 constexpr UINT WM_APP_SHOW = WM_APP + 3;
+// Timers: the 1 Hz tick, and the pause after a display change before anyone is told (Windows sends
+// several while it switches a mode, and each restart of the desktop streams costs a keyframe).
+constexpr UINT_PTR kTickTimer = 1;
+constexpr UINT_PTR kDisplayChangeTimer = 2;
+constexpr UINT kDisplayChangeDelayMs = 400;
 constexpr UINT kTrayId = 1;
 constexpr UINT kCmdOpen = 100, kCmdDisconnect = 101, kCmdQuit = 102;
 const wchar_t* kWindowClass = L"RinCastStreamerWindow";
@@ -212,7 +218,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CREATE:
             ApplyWindowStyle(hwnd);
             AddTrayIcon(hwnd);
-            SetTimer(hwnd, 1, 1000, nullptr);
+            SetTimer(hwnd, kTickTimer, 1000, nullptr);
             return 0;
         case WM_SIZE:
             ResizeWebView();
@@ -231,8 +237,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER:
+            if (wp == kDisplayChangeTimer) {
+                KillTimer(hwnd, kDisplayChangeTimer);
+                App::Get().OnDisplayChanged();
+                return 0;
+            }
             App::Get().Tick();
             return 0;
+        case WM_DISPLAYCHANGE:
+            // Resolution, rotation or a monitor plugged in or out. Restarting the timer each time
+            // waits for the last of a burst.
+            SetTimer(hwnd, kDisplayChangeTimer, kDisplayChangeDelayMs, nullptr);
+            return 0;
+        case WM_DEVICECHANGE:
+            if (wp == DBT_DEVNODES_CHANGED) SetTimer(hwnd, kDisplayChangeTimer, kDisplayChangeDelayMs, nullptr);
+            return TRUE;
         case WM_APP_UI: {
             std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lp));
             if (g_webview) g_webview->PostWebMessageAsJson(text->c_str());
@@ -293,7 +312,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp) audio::RestoreDefaults();
             return 0;
         case WM_DESTROY: {
-            KillTimer(hwnd, 1);
+            KillTimer(hwnd, kTickTimer);
+            KillTimer(hwnd, kDisplayChangeTimer);
             NOTIFYICONDATAW nid{sizeof(nid)};
             nid.hWnd = hwnd;
             nid.uID = kTrayId;

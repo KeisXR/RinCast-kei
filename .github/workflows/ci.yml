@@ -30,6 +30,8 @@ jobs:
         run: build\pc\bin\Release\rincast-core-tests.exe
       - name: Controller tests
         run: build\pc\bin\Release\rincast-controller-tests.exe
+      - name: Desktop tone map and monitor change tests
+        run: build\pc\bin\Release\streamer-desktop-tests.exe
       - name: Controller resource checks
         run: python scripts/validate-controller-resources.py
       - name: Headset passthrough geometry tests

@@ -29,6 +29,14 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
   Streamer under Headsets. It runs as LocalSystem, so while it's on any program running as you
   could drive administrator windows through it: only turn it on on a PC you alone use. See
   docs/FEATURES.md. Updates keep it on; uninstalling removes it.
+- Desktop screens follow the PC's monitors: a new resolution, a rotation, HDR switched on or
+  off, or a monitor plugged in or out restarts just the desktop streams, and each window keeps
+  its place, size, curve and pin.
+- HDR desktops are tone mapped to SDR on the PC instead of clipped: SDR content keeps Windows'
+  SDR content brightness, and HDR highlights roll off smoothly without shifting hue.
+- Brightness, contrast and sharpening for the desktop screens (Desktop settings). Sharpening is
+  contrast-adaptive and replaces the compositor's own on the screens while it is on; changes
+  show at once, even on a still desktop.
 - Battery status in SteamVR for Quest and PICO headsets, with PICO controller
   charge in 20% steps through OpenXR. Last-reported charge remains visible while
   a connected headset sleeps. Update the APK, PC streamer and driver together.

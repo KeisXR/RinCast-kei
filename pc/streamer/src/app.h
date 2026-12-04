@@ -54,6 +54,8 @@ class App {
     void OnSessionStarted(ClientSession* session);
     void OnSessionEnded(ClientSession* session, const std::string& reason);
     void OnVrStateChanged(const std::string& state, const std::string& producer, const std::string& app);
+    // The monitors' layout or a mode changed (Windows: WM_DISPLAYCHANGE, debounced in main.cpp).
+    void OnDisplayChanged();
 
     // UI bridge. The sink posts JSON to the web UI (marshalled to the UI thread).
     using UiSink = std::function<void(const std::string& json)>;

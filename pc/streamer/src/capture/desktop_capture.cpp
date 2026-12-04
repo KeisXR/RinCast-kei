@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "hdr_tonemap.h"
 #include "rc/platform.h"
 
 namespace rcs {
@@ -39,6 +40,64 @@ void DesktopCapture::Shutdown() {
     m_output.Reset();
     m_outputRtv.Reset();
     m_haveDesktop = false;
+    m_lastFrameFormat = DXGI_FORMAT_UNKNOWN;
+    m_modeChanged = false;
+    m_reportedMode = 0;
+}
+
+static int RotationDegrees(DXGI_MODE_ROTATION r) {
+    switch (r) {
+        case DXGI_MODE_ROTATION_ROTATE90: return 90;
+        case DXGI_MODE_ROTATION_ROTATE180: return 180;
+        case DXGI_MODE_ROTATION_ROTATE270: return 270;
+        default: return 0;
+    }
+}
+
+static bool Supported(DXGI_FORMAT f) { return f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_R16G16B16A16_FLOAT; }
+
+bool DesktopCapture::CreateDesktopTexture(UINT width, UINT height, DXGI_FORMAT format) {
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = width;
+    td.Height = height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = format;
+    td.SampleDesc.Count = 1;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    m_desktop.Reset();
+    m_desktopSrv.Reset();
+    m_haveDesktop = false;
+    if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_desktop))) return false;
+    m_device->CreateShaderResourceView(m_desktop.Get(), nullptr, &m_desktopSrv);
+    m_frameWidth = width;
+    m_frameHeight = height;
+    m_frameFormat = format;
+    if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        // SDR white can have moved since the stream was set up (Windows' "SDR content brightness"):
+        // ask again whenever an HDR picture starts.
+        float nits = m_monitor.sdrWhiteNits;
+        for (const auto& m : EnumerateMonitors())
+            if (m.id == m_monitor.id && m.hdrEnabled) nits = m.sdrWhiteNits;
+        m_sdrScale = hdr::SdrScale(nits);
+        RC_LOGI("Capturing %s as HDR (scRGB), SDR white at %.0f nits", m_monitor.id.c_str(), nits);
+    }
+    return true;
+}
+
+void DesktopCapture::NoteMode() {
+    // Against what the stream was set up for, and the colour format against the last frame's.
+    const bool stale = m_monitor.width > 0 && (int(m_logicalWidth) != m_monitor.width ||
+                                               int(m_logicalHeight) != m_monitor.height || m_rotation != m_monitor.rotation);
+    const bool formatChanged = m_lastFrameFormat != DXGI_FORMAT_UNKNOWN && m_lastFrameFormat != m_frameFormat;
+    const uint64_t mode = (uint64_t(m_logicalWidth) << 40) ^ (uint64_t(m_logicalHeight) << 16) ^
+                          (uint64_t(m_rotation) << 4) ^ uint64_t(m_frameFormat == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    if ((stale || formatChanged) && mode != m_reportedMode) {
+        RC_LOGI("Monitor %s changed: now %ux%u, rotated %d, %s", m_monitor.id.c_str(), m_logicalWidth, m_logicalHeight,
+                m_rotation, m_frameFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ? "HDR" : "SDR");
+        m_modeChanged = true;
+        m_reportedMode = mode;
+    }
 }
 
 bool DesktopCapture::CreateDuplication() {
@@ -61,8 +120,10 @@ bool DesktopCapture::CreateDuplication() {
     ComPtr<IDXGIOutput5> output5;
     HRESULT hr = E_FAIL;
     if (SUCCEEDED(output.As(&output5))) {
-        const DXGI_FORMAT formats[] = {DXGI_FORMAT_B8G8R8A8_UNORM};
-        hr = output5->DuplicateOutput1(m_device.Get(), 0, 1, formats, &m_dup);
+        // Both: Windows hands out the desktop as it is, FP16 scRGB while HDR is on (tone mapped
+        // in Compose), instead of its own HDR-to-SDR conversion, which clips highlights.
+        const DXGI_FORMAT formats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM};
+        hr = output5->DuplicateOutput1(m_device.Get(), 0, UINT(std::size(formats)), formats, &m_dup);
     }
     if (FAILED(hr)) {
         ComPtr<IDXGIOutput1> output1;
@@ -81,22 +142,15 @@ bool DesktopCapture::CreateDuplication() {
     // turned every frame of one away, and the monitor never showed.
     const bool sideways =
         m_dupDesc.Rotation == DXGI_MODE_ROTATION_ROTATE90 || m_dupDesc.Rotation == DXGI_MODE_ROTATION_ROTATE270;
-    m_frameWidth = sideways ? m_dupDesc.ModeDesc.Height : m_dupDesc.ModeDesc.Width;
-    m_frameHeight = sideways ? m_dupDesc.ModeDesc.Width : m_dupDesc.ModeDesc.Height;
-
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width = m_frameWidth;
-    td.Height = m_frameHeight;
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    td.SampleDesc.Count = 1;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    m_desktop.Reset();
-    m_desktopSrv.Reset();
-    if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_desktop))) return false;
-    m_device->CreateShaderResourceView(m_desktop.Get(), nullptr, &m_desktopSrv);
-    m_haveDesktop = false;
+    m_rotation = RotationDegrees(m_dupDesc.Rotation);
+    m_logicalWidth = m_dupDesc.ModeDesc.Width;
+    m_logicalHeight = m_dupDesc.ModeDesc.Height;
+    const UINT frameWidth = sideways ? m_dupDesc.ModeDesc.Height : m_dupDesc.ModeDesc.Width;
+    const UINT frameHeight = sideways ? m_dupDesc.ModeDesc.Width : m_dupDesc.ModeDesc.Height;
+    // The first frame says for sure; until then, what the mode says.
+    const DXGI_FORMAT format = Supported(m_dupDesc.ModeDesc.Format) ? m_dupDesc.ModeDesc.Format : DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (!CreateDesktopTexture(frameWidth, frameHeight, format)) return false;
+    NoteMode();
     return true;
 }
 
@@ -105,6 +159,11 @@ DesktopCapture::Result DesktopCapture::Capture(UINT timeoutMs) {
         if (!CreateDuplication()) {
             Sleep(std::max<UINT>(timeoutMs, 100));
             return Result::Lost;
+        }
+        // Windows ends a duplication when the mode changes: the new one may differ.
+        if (m_modeChanged) {
+            m_modeChanged = false;
+            return Result::ModeChanged;
         }
     }
     DXGI_OUTDUPL_FRAME_INFO info{};
@@ -126,8 +185,14 @@ DesktopCapture::Result DesktopCapture::Capture(UINT timeoutMs) {
         if (SUCCEEDED(resource.As(&frame))) {
             D3D11_TEXTURE2D_DESC fd;
             frame->GetDesc(&fd);
-            if (fd.Format == DXGI_FORMAT_B8G8R8A8_UNORM && fd.Width == m_frameWidth && fd.Height == m_frameHeight) {
+            // A mode change the duplication didn't end for (HDR switched on or off, say): take the
+            // frame as it now comes, and say so.
+            if (Supported(fd.Format) && (fd.Format != m_frameFormat || fd.Width != m_frameWidth || fd.Height != m_frameHeight)) {
+                if (CreateDesktopTexture(fd.Width, fd.Height, fd.Format)) NoteMode();
+            }
+            if (fd.Format == m_frameFormat && fd.Width == m_frameWidth && fd.Height == m_frameHeight && m_desktop) {
                 m_ctx->CopyResource(m_desktop.Get(), frame.Get());
+                m_lastFrameFormat = fd.Format;
                 if (!m_haveDesktop) RC_LOGI("Capturing %s (%ux%u)", m_monitor.id.c_str(), fd.Width, fd.Height);
                 m_haveDesktop = true;
                 changed = true;
@@ -151,8 +216,12 @@ DesktopCapture::Result DesktopCapture::Capture(UINT timeoutMs) {
         }
     }
     m_dup->ReleaseFrame();
+    if (changed && m_haveDesktop) Compose();
+    if (m_modeChanged) {
+        m_modeChanged = false;
+        return Result::ModeChanged;
+    }
     if (!changed || !m_haveDesktop) return Result::NoChange;
-    Compose();
     return Result::NewFrame;
 }
 
@@ -232,12 +301,18 @@ void DesktopCapture::Compose() {
     if (!m_haveDesktop) return;
     // Turning the frame back: a monitor rotated 90 degrees has its top-left in the frame's
     // bottom-left corner, which the quad's UVs reach turned the other way (270), and so on.
-    m_quad.Draw(m_ctx.Get(), m_desktopSrv.Get(), m_outputRtv.Get(), m_outWidth, m_outHeight, 0, 0, float(m_outWidth),
-                float(m_outHeight), QuadRenderer::Blend::Opaque, (360 - m_monitor.rotation) % 360);
+    const int uvRotation = (360 - m_rotation) % 360;
+    if (m_frameFormat == DXGI_FORMAT_R16G16B16A16_FLOAT)
+        m_quad.DrawHdrToSdr(m_ctx.Get(), m_desktopSrv.Get(), m_outputRtv.Get(), m_outWidth, m_outHeight, uvRotation,
+                            m_sdrScale);
+    else
+        m_quad.Draw(m_ctx.Get(), m_desktopSrv.Get(), m_outputRtv.Get(), m_outWidth, m_outHeight, 0, 0,
+                    float(m_outWidth), float(m_outHeight), QuadRenderer::Blend::Opaque, uvRotation);
+    // The cursor goes on top of the SDR picture, as it is.
     if (m_cursorVisible && m_cursorColor) {
         // Cursor coordinates are in logical (rotated) monitor space.
-        const float sx = float(m_outWidth) / float(m_monitor.width);
-        const float sy = float(m_outHeight) / float(m_monitor.height);
+        const float sx = float(m_outWidth) / float(std::max<UINT>(m_logicalWidth, 1));
+        const float sy = float(m_outHeight) / float(std::max<UINT>(m_logicalHeight, 1));
         const float x = float(m_cursorPos.x) * sx;
         const float y = float(m_cursorPos.y) * sy;
         const float w = float(m_cursorW) * sx;
@@ -254,8 +329,8 @@ void DesktopCapture::Recompose() { Compose(); }
 
 POINT DesktopCapture::CursorPosition() const {
     if (!m_cursorVisible) return {-1, -1};
-    const float sx = float(m_outWidth) / float(m_monitor.width);
-    const float sy = float(m_outHeight) / float(m_monitor.height);
+    const float sx = float(m_outWidth) / float(std::max<UINT>(m_logicalWidth, 1));
+    const float sy = float(m_outHeight) / float(std::max<UINT>(m_logicalHeight, 1));
     return {LONG((m_cursorPos.x + m_cursorHotspot.x) * sx), LONG((m_cursorPos.y + m_cursorHotspot.y) * sy)};
 }
 

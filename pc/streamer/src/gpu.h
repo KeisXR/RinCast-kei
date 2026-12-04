@@ -42,15 +42,25 @@ class QuadRenderer {
     void Draw(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv, UINT rtWidth,
               UINT rtHeight, float dstX, float dstY, float dstW, float dstH, Blend blend = Blend::Opaque,
               int uvRotation = 0, float uvX = 0, float uvY = 0, float uvW = 1, float uvH = 1);
+    // As Draw (opaque, over the whole target), from an scRGB (FP16, linear, 1.0 = 80 nits) HDR
+    // desktop to sRGB-encoded SDR: SDR white (sdrScale, of scRGB's 1.0) lands on 1.0 and brighter
+    // highlights roll off (capture/hdr_tonemap.h has the same math).
+    void DrawHdrToSdr(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv,
+                      UINT rtWidth, UINT rtHeight, int uvRotation, float sdrScale);
 
    private:
     struct Constants {
         float dstRect[4];  // NDC x, y, w, h
         float uvRect[4];
         float rotation[4];  // cos, sin, 0, 0
+        float hdr[4];       // 1 / sdrScale, knee, 0, 0
     };
+    void DrawWith(ID3D11PixelShader* ps, ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv,
+                  ID3D11RenderTargetView* rtv, UINT rtWidth, UINT rtHeight, float dstX, float dstY, float dstW,
+                  float dstH, Blend blend, int uvRotation, float uvX, float uvY, float uvW, float uvH, float sdrScale);
     ComPtr<ID3D11VertexShader> m_vs;
     ComPtr<ID3D11PixelShader> m_ps;
+    ComPtr<ID3D11PixelShader> m_psHdr;
     ComPtr<ID3D11Buffer> m_cb;
     ComPtr<ID3D11SamplerState> m_linear;
     ComPtr<ID3D11BlendState> m_blendAlpha;
