@@ -19,6 +19,7 @@ enum : uint16_t {
     VK_UP = 0x26, VK_RIGHT = 0x27, VK_DOWN = 0x28, VK_PRTSC = 0x2C, VK_INS = 0x2D, VK_DEL = 0x2E, VK_WIN = 0x5B,
     VK_F1 = 0x70, VK_SCRLK = 0x91, VK_MUTE = 0xAD, VK_VOLDOWN = 0xAE, VK_VOLUP = 0xAF, VK_NEXT = 0xB0, VK_PREV = 0xB1,
     VK_PLAY = 0xB3,
+    VK_IME_ON = 0x16, VK_IME_OFF = 0x1A, VK_COMMA = 0xBC, VK_MINUS = 0xBD, VK_PERIOD = 0xBE,
 };
 
 uint16_t Named(const std::string& a) {
@@ -82,6 +83,7 @@ void Keyboard::ConfChanged() {
     m_st.panel = m_conf.panel;
     m_st.etone = m_conf.tone;
     m_layoutKey.clear();
+    if (!m_conf.pcIme || !d.Language(m_st.lang).romaji) PcImeOff();
 }
 
 void Keyboard::Save() {
@@ -1039,6 +1041,34 @@ void Keyboard::ReplaceTyped(size_t n, const std::string& text) {
     TypeText(text);
 }
 
+// A character as the key that types it, for the PC's IME (Config::pcIme). Text sent as text
+// reaches the app as finished characters, past the IME, so it never gets to convert it; a key
+// press goes through it. Only the keys that sit in the same place on a Japanese and a US PC
+// keyboard: letters, digits and . , - (the IME makes them 。 、 ー). False for anything else.
+//
+// The IME is switched on first (Windows' IME-on key, which does nothing where it's on already),
+// again after a pause in typing: Windows keeps it on or off per window, and the pointer may
+// have clicked into another one since.
+bool Keyboard::TapChar(const std::string& c) {
+    if (c.size() != 1) return false;
+    const unsigned char ch = static_cast<unsigned char>(c[0]);
+    const uint16_t vk = isalnum(ch) ? uint16_t(toupper(ch)) : ch == '.' ? VK_PERIOD : ch == ',' ? VK_COMMA : ch == '-' ? VK_MINUS : 0;
+    if (!vk) return false;
+    if (!m_pcImeOn || m_now - m_pcImeT > 1.0f) Combo({VK_IME_ON});
+    m_pcImeOn = true;
+    m_pcImeT = m_now;
+    if (isupper(ch)) Combo({VK_SHIFT, vk});
+    else Combo({vk});
+    return true;
+}
+
+// Another language, or the setting turned off: the PC's IME goes back off, if we turned it on.
+void Keyboard::PcImeOff() {
+    if (!m_pcImeOn) return;
+    m_pcImeOn = false;
+    Combo({VK_IME_OFF});
+}
+
 void Keyboard::Press(const Key& k, bool quiet) {
     Data& d = Data::Get();
     const Lang& lang = d.Language(m_st.lang);
@@ -1078,7 +1108,9 @@ void Keyboard::Press(const Key& k, bool quiet) {
     if (k.ch || k.sym || k.ins) {
         const std::string c = CharFor(k);
         if (k.ch && m_st.alt >= 0) m_st.alt = -1;  // an accent was picked: back to plain letters
-        if (lang.romaji && !mods) {
+        if (lang.romaji && !mods && m_conf.pcIme) {  // the PC's IME makes the kana and the kanji
+            if (!TapChar(c)) TypeText(d.JaPunct(c));
+        } else if (lang.romaji && !mods) {
             if (k.ch && c.size() == 1 && c[0] >= 'a' && c[0] <= 'z') {
                 TypeText(c);
                 auto [n, kana] = RomajiFeed(c);
@@ -1166,6 +1198,7 @@ void Keyboard::Press(const Key& k, bool quiet) {
             m_romajiBuf.clear();
             m_units.clear();
             m_composed.clear();
+            if (!d.Language(m_st.lang).romaji) PcImeOff();
             Save();
         } else if (StartsWith(a, "lgroup:")) {
             m_st.lgroup = a.substr(7);

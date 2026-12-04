@@ -18,6 +18,12 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
 
 ### Added
 
+- Japanese romaji typing can go through the PC's IME: **Convert with the PC's IME** under
+  Desktop > Keyboard (shown when the keyboard's language is 日本語 ローマ字). The keys are
+  sent as key presses rather than as finished kana, so the PC's Japanese input composes
+  them and converts to kanji with Space and Enter as on a real keyboard. The keyboard
+  switches the PC's IME on while typing and off again for another language. Off by default.
+  Not tested on a headset yet.
 - Battery status in SteamVR for Quest and PICO headsets, with PICO controller
   charge in 20% steps through OpenXR. Last-reported charge remains visible while
   a connected headset sleeps. Update the APK, PC streamer and driver together.

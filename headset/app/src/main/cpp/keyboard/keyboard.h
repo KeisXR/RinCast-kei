@@ -7,7 +7,8 @@
 // What it types goes to the PC as key presses and text.
 //
 // Not ported: voice typing, Chinese (its input methods need their dictionaries), Japanese kanji
-// conversion (kana are typed as they are), Steam's emoticons and the Steam Controller.
+// conversion (kana are typed as they are; with Config::pcIme the romaji keys go to the PC as key
+// presses instead, for its own IME to convert), Steam's emoticons and the Steam Controller.
 #pragma once
 
 #include <functional>
@@ -134,6 +135,8 @@ class Keyboard {
     void Combo(std::initializer_list<uint16_t> keys);
     void TypeText(const std::string& s);
     void ReplaceTyped(size_t n, const std::string& text);
+    bool TapChar(const std::string& c);
+    void PcImeOff();
 
     // ---- Japanese romaji, Korean and Vietnamese
     std::pair<size_t, std::string> RomajiFeed(const std::string& c);
@@ -205,6 +208,8 @@ class Keyboard {
 
     // romaji, Korean, Vietnamese
     std::string m_romajiBuf;
+    bool m_pcImeOn = false;   // we switched the PC's IME on (Config::pcIme)
+    float m_pcImeT = -10;     // when a key last went to it
     std::vector<std::string> m_units;  // Korean jamo / Vietnamese letters of the word being composed
     std::string m_composed;            // what's on screen for them
 
