@@ -792,6 +792,9 @@ bool PageDesktop(Ui& ui, const Rect& body) {
     changed |= CheckRow(ui, c, "sharp", Tr("desktop.sharpText"), s.sharpLayers, Tr("desktop.sharpHint"));
     c.y += 8;
     changed |= CheckRow(ui, c, "desktop-input", Tr("desktop.input"), s.desktopInput, Tr("desktop.inputHint"));
+    c.y += 8;
+    changed |= CheckRow(ui, c, "laser-sleep", Tr("desktop.laserSleep"), s.desktopLaserAutoSleep,
+                        Tr("desktop.laserSleepHint"));
     l.y = c.y = std::max(l.y, c.y);
     KeyboardSettings(ui, l, c);
     contentBottom = std::max(l.y, c.y) + scroll;
@@ -1062,6 +1065,7 @@ void PageHelp(Ui& ui, const Rect& body) {
                           {"help.input2", "help.action2"},
                           {"help.input3", "help.action3"},
                           {"help.input4", "help.action4"},
+                          {"help.inputBack", "help.actionBack"},
                           {"help.input5", "help.action5"},
                           {"help.input6", "help.action6"},
                           {"help.input7", "help.action7"},

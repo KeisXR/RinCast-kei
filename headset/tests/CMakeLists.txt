@@ -4,6 +4,9 @@ add_executable(passthrough-geometry-tests passthrough_geometry_tests.cpp)
 target_compile_features(passthrough-geometry-tests PRIVATE cxx_std_20)
 enable_testing()
 add_test(NAME passthrough-geometry COMMAND passthrough-geometry-tests)
+add_executable(desktop-input-tests desktop_input_tests.cpp ../app/src/main/cpp/app/desktop_input.cpp)
+target_compile_features(desktop-input-tests PRIVATE cxx_std_20)
+add_test(NAME desktop-input COMMAND desktop-input-tests)
 
 # Optional host test of the actual OpenXR mask lifecycle. GLES headers are needed
 # by xr_context.h, but no graphics libraries or headset are used by this test.

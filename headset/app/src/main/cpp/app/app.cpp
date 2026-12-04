@@ -1802,6 +1802,19 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         m_gripsHeld = both ? m_gripsHeld + dt : 0.f;
         if (before < 0.5f && m_gripsHeld >= 0.5f && m_mode == Mode::Desktop) ToggleWindow("keyboard", !IsVisible("keyboard"));
     }
+    // X (left) or A (right) tapped on its own: the PC's back or forward button, used below.
+    // Grip stays free for grabbing screens (feat/window-free-placement).
+    bool backForwardTapped[2];
+    {
+        bool pressed[2], chorded[2], usable[2];
+        for (int h = 0; h < 2; h++) {
+            const HandInput& in = m_input.Hand(h);
+            pressed[h] = in.primary;
+            chorded[h] = in.secondary;
+            usable[h] = in.active && !in.isHand;
+        }
+        m_backForwardTaps.Update(pressed, chorded, usable, dt, backForwardTapped);
+    }
     // One-handed route to the same menu for the right hand: hold A and B.
     {
         const HandInput& right = m_input.Hand(1);
@@ -1828,40 +1841,73 @@ void App::UpdateInput(const FrameState& frame, float dt) {
     if (m_settings.haptics && uiClicked)
         m_input.Vibrate(m_windows.HapticHand(), 0.35f, 0.025f);
 
-    // ---- PC mouse from laser over a monitor ----
-    if (m_mode != Mode::Desktop) return;
-    int mouseHand = -1;
-    // While a window is moved the PC gets nothing, and a button held when its grip took hold is let go.
-    if (m_settings.desktopInput && !m_windows.Dragging()) {
-        for (int h = 1; h >= 0; h--) {
-            const WindowHit& hit = m_hits[h];
-            if (hit.window && hit.window->kind == WindowKind::Video && hit.zone == HitZone::Content) {
-                if (mouseHand < 0 || m_rays[h].triggerDown) mouseHand = h;
-            }
-        }
+    // A laser resting on the desktop lets the PC's own mouse be (desktopLaserAutoSleep). It
+    // wakes at once when it moves, a button is used, or it comes to a panel of ours.
+    for (int h = 0; h < 2; h++) {
+        const HandInput& in = m_input.Hand(h);
+        const auto& r = m_rays[h];
+        const auto& st = m_handState[h];
+        const bool input = r.triggerDown || in.squeeze > 0.4f || in.primary || in.secondary ||
+                           in.thumbstickClick || in.menu || std::fabs(in.thumbstick.x) > 0.3f ||
+                           std::fabs(in.thumbstick.y) > 0.3f;
+        const bool onPanel = m_hits[h].window && m_hits[h].window->kind == WindowKind::Ui;
+        const bool holding = h == m_dragHand || st.trigger || st.secondary || st.stickClick ||
+                             m_windows.Dragging() || m_windows.GripGrabbed(h);
+        m_laserSleep[h].Update(m_settings.desktopLaserAutoSleep && m_mode == Mode::Desktop, r.valid, r.origin, r.dir,
+                               input || onPanel, holding, dt);
     }
-    if (mouseHand < 0) {
-        // Release anything held when the ray leaves the monitors or input is disabled.
-        for (int h = 0; h < 2; h++) {
-            if (m_handState[h].trigger) m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", 0}, {"down", false}});
-            m_handState[h].trigger = false;
-        }
+
+    // ---- PC mouse from laser over a monitor ----
+    if (m_mode != Mode::Desktop || m_windows.Dragging() || !m_settings.desktopInput) {
+        ReleaseDesktopButtons();
         return;
     }
-    const WindowHit& hit = m_hits[mouseHand];
-    const int streamId = std::stoi(hit.window->id.substr(8));
+    if (m_dragHand >= 0 && !m_rays[m_dragHand].valid) ReleaseDesktopButtons();  // lost tracking
+    bool onMonitor[2], triggerDown[2];
+    for (int h = 0; h < 2; h++) {
+        const WindowHit& hit = m_hits[h];
+        onMonitor[h] = !m_laserSleep[h].Asleep() && hit.window && hit.window->kind == WindowKind::Video &&
+                       hit.zone == HitZone::Content;
+        triggerDown[h] = m_rays[h].triggerDown;
+    }
+    const int mouseHand = PickMouseHand(onMonitor, triggerDown, m_dragHand);
+    if (mouseHand < 0) {
+        // Nothing held, and no laser on a monitor.
+        ReleaseDesktopButtons();
+        return;
+    }
+    int streamId;
+    Vec2 uv;
+    if (onMonitor[mouseHand]) {
+        // A drag carries over to the monitor the laser moved onto, the button still held.
+        const WindowHit& hit = m_hits[mouseHand];
+        streamId = std::stoi(hit.window->id.substr(8));
+        uv = hit.uv;
+    } else {
+        // Held past the monitor's edge (or over its bar): the cursor stays on its edge, and
+        // scrollbars, selections and windows dragged on the PC keep following.
+        const Window* w = m_windows.Find("monitor-" + std::to_string(m_dragStream));
+        if (!w || !w->visible) {
+            ReleaseDesktopButtons();
+            return;
+        }
+        const auto& r = m_rays[mouseHand];
+        streamId = m_dragStream;
+        uv = ClampedContentUv({w->pose, w->widthM, w->HeightM(), w->curveRadius}, r.origin, r.dir);
+    }
     rc::PointerPayload p{};
     p.monitorStreamId = uint8_t(streamId);
     p.visible = 1;
-    p.u = hit.uv.x;
-    p.v = hit.uv.y;
+    p.u = uv.x;
+    p.v = uv.y;
 
     const HandInput& in = m_input.Hand(mouseHand);
     auto& st = m_handState[mouseHand];
     // Pulling a controller's trigger moves the ray a little, which the PC would take for
     // a drag: the cursor stays where the press landed until the ray has clearly moved
     // away, so a click is a click. The drag then starts from the pressed spot.
-    if (!in.isHand) {
+    if (!in.isHand && onMonitor[mouseHand]) {
+        const WindowHit& hit = m_hits[mouseHand];
         const bool down = m_rays[mouseHand].triggerDown;
         if (down && !st.trigger) {
             st.pressHeld = true;
@@ -1894,6 +1940,20 @@ void App::UpdateInput(const FrameState& frame, float dt) {
     p.inputSeq = ++m_pointerSeq;
     m_client.SendPointer(p);
 
+    // Whichever button is down now, this hand keeps the mouse until it lets go.
+    const auto keepDrag = [&] {
+        const bool held = st.trigger || st.secondary || st.stickClick;
+        m_dragHand = held ? mouseHand : -1;
+        m_dragStream = held ? streamId : -1;
+    };
+    // X (left) or A (right) tapped alone: the PC's back or forward button.
+    for (int h = 0; h < 2; h++) {
+        if (!backForwardTapped[h]) continue;
+        const int index = h == 0 ? 3 : 4;
+        m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", true}});
+        m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", false}});
+        if (m_settings.haptics) m_input.Vibrate(h, 0.25f, 0.02f);
+    }
     auto button = [&](bool now, bool& prev, int index) {
         if (now != prev) {
             m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", now}});
@@ -1907,7 +1967,7 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         if (down && !st.trigger) {
             st.pinch = Pinch::Undecided;
             st.pinchTime = 0;
-            st.pinchStartV = st.pinchLastV = hit.uv.y;
+            st.pinchStartV = st.pinchLastV = uv.y;
         }
         const auto click = [&](int index) {
             m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", true}});
@@ -1916,11 +1976,11 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         };
         if (down) {
             st.pinchTime += dt;
-            if (st.pinch == Pinch::Undecided && std::fabs(hit.uv.y - st.pinchStartV) > 0.02f) st.pinch = Pinch::Scrolling;
+            if (st.pinch == Pinch::Undecided && std::fabs(uv.y - st.pinchStartV) > 0.02f) st.pinch = Pinch::Scrolling;
             if (st.pinch == Pinch::Scrolling) {
                 // The page follows the hand, as on a touch screen.
-                m_client.SendControl({{"type", rc::msg::kMouseWheel}, {"dx", 0.f}, {"dy", (hit.uv.y - st.pinchLastV) * 24.f * m_settings.scrollSpeed}});
-                st.pinchLastV = hit.uv.y;
+                m_client.SendControl({{"type", rc::msg::kMouseWheel}, {"dx", 0.f}, {"dy", (uv.y - st.pinchLastV) * 24.f * m_settings.scrollSpeed}});
+                st.pinchLastV = uv.y;
             } else if (st.pinch == Pinch::Undecided && st.pinchTime > 0.6f) {
                 click(1);
                 st.pinch = Pinch::Done;
@@ -1929,6 +1989,7 @@ void App::UpdateInput(const FrameState& frame, float dt) {
             click(0);
         }
         st.trigger = down;
+        keepDrag();
         (void)frame;
         return;
     }
@@ -1947,6 +2008,7 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         if (!in.primary) st.chord = false;
     }
     button(in.thumbstickClick, st.stickClick, 2);
+    keepDrag();
     // Smooth scrolling: thumbstick -> wheel notches.
     const float sy = std::fabs(in.thumbstick.y) > 0.2f ? in.thumbstick.y : 0.f;
     const float sx = std::fabs(in.thumbstick.x) > 0.5f ? in.thumbstick.x : 0.f;
@@ -1955,6 +2017,23 @@ void App::UpdateInput(const FrameState& frame, float dt) {
                               {"dx", sx * dt * 8.f * m_settings.scrollSpeed},
                               {"dy", sy * dt * 12.f * m_settings.scrollSpeed}});
     (void)frame;
+}
+
+void App::ReleaseDesktopButtons() {
+    for (int h = 0; h < 2; h++) {
+        auto& st = m_handState[h];
+        const struct {
+            bool& held;
+            int index;
+        } buttons[] = {{st.trigger, 0}, {st.secondary, 1}, {st.stickClick, 2}};
+        for (const auto& b : buttons) {
+            if (b.held) m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", b.index}, {"down", false}});
+            b.held = false;
+        }
+        st.pressHeld = false;
+        st.secondaryHeld = 0;
+    }
+    m_dragHand = m_dragStream = -1;
 }
 
 static void PutHead(rc::TrackingPayload& t, const Pose& p, const Vec3& lin, const Vec3& ang) {
@@ -2803,6 +2882,11 @@ void App::RenderEyes(const FrameState& frame, float dt) {
         for (int h = 0; h < 2; h++) {
             const auto& r = m_rays[h];
             if (!r.valid) continue;
+            if (m_laserSleep[h].Asleep()) {
+                // Resting: no beam or dot, only the controller.
+                if (!m_hands.Visible(h)) m_scene.ControllerOrb(m_input.Hand(h).aim, Color(1, 1, 1, 0.65f));
+                continue;
+            }
             const WindowHit& hit = m_hits[h];
             const float len = hit.window ? hit.distance : 2.5f;
             const Vec3 end = r.origin + r.dir * len;

@@ -36,6 +36,7 @@ json HeadsetSettings::ToJson() const {
             {"curvature", curvature},
             {"sharpLayers", sharpLayers},
             {"desktopInput", desktopInput},
+            {"desktopLaserAutoSleep", desktopLaserAutoSleep},
             {"pinWindowsByDefault", pinWindowsByDefault},
             {"upscaling", upscaling},
             {"frameGeneration", frameGeneration},
@@ -111,6 +112,7 @@ void HeadsetSettings::FromJson(const json& j) {
     get("curvature", curvature);
     get("sharpLayers", sharpLayers);
     get("desktopInput", desktopInput);
+    get("desktopLaserAutoSleep", desktopLaserAutoSleep);
     get("pinWindowsByDefault", pinWindowsByDefault);
     get("upscaling", upscaling);
     get("frameGeneration", frameGeneration);
