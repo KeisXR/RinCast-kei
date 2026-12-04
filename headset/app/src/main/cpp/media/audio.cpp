@@ -157,6 +157,11 @@ void AudioPlayer::PushPacket(const uint8_t* data, size_t size) {
 
 #ifdef __ANDROID__
 
+// What "100%" on the microphone volume slider sends. The voice-communication preset has the
+// headset boost the voice itself (Quest's automatic gain), and passed through unchanged it
+// came out far too loud in games and voice chat. Half (-6 dB) is 100%; 200% is the old level.
+constexpr float kMicReference = 0.5f;
+
 bool MicCapture::Start(PacketSink sink) {
     Stop();
     m_sink = std::move(sink);
@@ -203,6 +208,8 @@ aaudio_data_callback_result_t MicCapture::Callback(AAudioStream*, void* user, vo
 }
 
 #else  // PulseAudio: asked for 48 kHz mono 16-bit, so no conversion is needed
+
+constexpr float kMicReference = 1.f;  // no voice preset boosting it here
 
 bool MicCapture::Start(PacketSink sink) {
     Stop();
@@ -273,7 +280,7 @@ void MicCapture::OnSamples(const void* audio, int32_t frames) {
     constexpr int kFrame = 480;  // 10 ms
     uint8_t packet[sizeof(rc::AudioPacketHeader) + 1000];
     while (m_pending.size() >= size_t(kFrame)) {
-        if (const float gain = m_gain; gain != 1.f)
+        if (const float gain = m_gain * kMicReference; gain != 1.f)
             for (int i = 0; i < kFrame; i++)
                 m_pending[size_t(i)] = int16_t(std::clamp(int(m_pending[size_t(i)] * gain), -32768, 32767));
         rc::AudioPacketHeader h{};
