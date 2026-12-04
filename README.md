@@ -1,5 +1,24 @@
 # RinCast
 
+> [!NOTE]
+> **This is a personal working copy of RinCast, not the official project.**
+>
+> RinCast is made by [TheReal-Flo](https://github.com/TheReal-Flo) and the RinCast contributors.
+> The official repository is **[TheReal-Flo/RinCast](https://github.com/TheReal-Flo/RinCast)**. Please go there for:
+>
+> - the latest [releases and downloads](https://github.com/TheReal-Flo/RinCast/releases)
+> - bug reports and feature requests ([Issues](https://github.com/TheReal-Flo/RinCast/issues))
+> - contributing changes ([Pull Requests](https://github.com/TheReal-Flo/RinCast/pulls))
+>
+> This copy holds KeisXR's own experiments, which may be unfinished or differ from the official
+> version. If something goes wrong with a build from this copy, please don't report it to the
+> official repository.
+>
+> これは RinCast の個人作業用リポジトリで、公式版ではありません。公式リポジトリは
+> [TheReal-Flo/RinCast](https://github.com/TheReal-Flo/RinCast) です。ダウンロード・不具合報告・
+> ご提案は公式リポジトリへお願いします。このリポジトリのビルドで起きた問題は、公式リポジトリには
+> 報告しないでください。
+
 RinCast is a free, open-source way to use your Windows PC from a Meta Quest 3 or a PICO 4.
 See and control all of your monitors in an immersive space, and play PC VR games
 through SteamVR. There's no subscription and no store purchase.
@@ -31,7 +50,7 @@ through SteamVR. There's no subscription and no store purchase.
 
 ## Quick start
 
-1. Download `RinCast-<version>-Setup.exe` and `RinCast-<version>.apk` from the [releases page](../../releases).
+1. Download `RinCast-<version>-Setup.exe` and `RinCast-<version>.apk` from the official [releases page](https://github.com/TheReal-Flo/RinCast/releases).
 2. Run `RinCast-<version>-Setup.exe`. Windows asks for administrator rights. (Without it: unpack
    `RinCast-<version>-windows-x64.zip`, right-click `install.ps1` and choose **Run with PowerShell**.)
 3. Install the app on the headset: `adb install -r RinCast-<version>.apk`, or use a sideloading tool such as SideQuest.
