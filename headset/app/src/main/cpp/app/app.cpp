@@ -799,6 +799,7 @@ void App::EnterMode(Mode m) {
     switch (m) {
         case Mode::Home:
             for (auto& w : m_windows.All()) w->visible = false;
+            for (auto& f : m_frozenHand) f = {};
             ToggleWindow("home", true);
             m_warp = 0;
             m_arrival = 0;
@@ -850,7 +851,7 @@ void App::EnterMode(Mode m) {
             if (m_settings.vrMenuHints < 3) {
                 m_settings.vrMenuHints++;
                 SaveSettings();
-                PostNotice(Tr("notice.menuHint"), "info");
+                PostNotice(Tr(m_settings.menuSwitchesMode ? "notice.menuHintSwitch" : "notice.menuHint"), "info");
             }
             break;
     }
@@ -1645,15 +1646,25 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         // Left menu: toggle the dock (desktop) / double-press opens the VR overlay. On the
         // desktop while SteamVR runs, a double-press opens the same small menu, with "Back to
         // VR" where it has "Back to desktop" in VR: one gesture and one menu both ways.
+        // With menuSwitchesMode, the double-press skips the menu and goes straight to the
+        // other side (the menu is still on A and B held).
         if (in.menu && !m_handState[h].menu) {
             int64_t now = rc::NowNs();
             const bool twice = now - m_lastMenuPressNs < 450'000'000LL;
             if (m_mode == Mode::Vr) {
-                if (twice) ToggleWindow("vr-overlay", !m_vrOverlay);
+                if (twice && m_settings.menuSwitchesMode) {
+                    ExitVr(true);
+                    now = 0;
+                } else if (twice) {
+                    ToggleWindow("vr-overlay", !m_vrOverlay);
+                }
             } else if (m_mode == Mode::Desktop) {
                 if (twice && VrRunning()) {
                     ToggleWindow("dock");  // undo the first press
-                    ToggleWindow("vr-overlay", !IsVisible("vr-overlay"));
+                    if (m_settings.menuSwitchesMode)
+                        LaunchSteamVr();
+                    else
+                        ToggleWindow("vr-overlay", !IsVisible("vr-overlay"));
                     now = 0;  // a third press starts over
                 } else {
                     ToggleWindow("dock");
@@ -1906,9 +1917,17 @@ void App::UpdateTracking(const FrameState& frame) {
     }
     HandInput predicted[2];
     m_input.Locate(target, predicted);
+    // On the desktop (or on the way back into the game), the game keeps the hands it last saw.
+    const bool freezeHands = m_settings.freezeHandsOnDesktop && (m_mode == Mode::Desktop || m_mode == Mode::LaunchingVr);
     for (int h = 0; h < 2; h++) {
         const HandInput& in = m_input.Hand(h);
         auto& c = t.controllers[h];
+        if (freezeHands && m_frozenHand[h].valid) {
+            const FrozenHand& f = m_frozenHand[h];
+            c = f.c;
+            if (f.hasBones) m_client.SendHandSkeleton(f.bones);
+            continue;
+        }
         if (!in.active) {
             // A controller held still goes to sleep after a while, and stops being tracked. Told
             // so, SteamVR took it away and games lost it (out of view) until it was moved again.
@@ -1926,6 +1945,8 @@ void App::UpdateTracking(const FrameState& frame) {
             bones.hand = uint8_t(h);
             rc::HandJointsToBones(h, joints, bones.bones);
             m_client.SendHandSkeleton(bones);
+            m_frozenHand[h].bones = bones;
+            m_frozenHand[h].bonesNs = now;
         };
         const bool playingWithHand = in.isHand && m_settings.handsInGames && m_mode == Mode::Vr && m_input.LocateHandJoints(h, target, joints);
         // Only the fingers matter here: the bones are placed relative to the palm, so a slower
@@ -2001,12 +2022,41 @@ void App::UpdateTracking(const FrameState& frame) {
     // Where each controller points, for the native controller profiles on the PC. Controllers
     // only: a tracked hand's aim comes with its joints.
     for (int h = 0; h < 2; h++) {
+        FrozenHand& f = m_frozenHand[h];
+        if (freezeHands && f.valid) {
+            if (f.hasAim) {
+                held.aim.validMask |= 1u << h;
+                held.aim.poses[h] = f.aim;
+            }
+            continue;
+        }
         if (!m_input.Hand(h).active || !predicted[h].aimValid || !(t.controllers[h].flags & rc::kCtrlPoseValid) ||
             (t.controllers[h].flags & rc::kCtrlHandTracked))
             continue;
         held.aim.validMask |= 1u << h;
         const auto& p = predicted[h].aim;
         held.aim.poses[h] = {{p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w}, {p.position.x, p.position.y, p.position.z}};
+    }
+    // What the game sees now, to hold on to once the desktop takes over. Still, and without
+    // the presses that would act (face buttons, menu, stick); fingers, trigger and grip stay
+    // as they were, so the hand keeps its shape and whatever it holds.
+    if (m_mode == Mode::Vr) {
+        for (int h = 0; h < 2; h++) {
+            FrozenHand& f = m_frozenHand[h];
+            rc::ControllerState c = t.controllers[h];
+            if (!(c.flags & rc::kCtrlPoseValid)) continue;  // keep the last hand that had a place
+            std::memset(c.linearVelocity, 0, sizeof(c.linearVelocity));
+            std::memset(c.angularVelocity, 0, sizeof(c.angularVelocity));
+            c.buttons &= rc::kBtnTrigger | rc::kBtnGrip | rc::kTouchX | rc::kTouchY | rc::kTouchA | rc::kTouchB |
+                         rc::kTouchThumbstick | rc::kTouchTrigger | rc::kTouchThumbrest;
+            c.thumbstick[0] = c.thumbstick[1] = 0;
+            f.c = c;
+            f.hasAim = held.aim.validMask & (1u << h);
+            f.aim = held.aim.poses[h];
+            // Hands are located at about 30 Hz with controllers: not every frame sends bones.
+            f.hasBones = now - f.bonesNs < 200'000'000LL;
+            f.valid = true;
+        }
     }
     // Held back only while the PC says how long poses wait there (SteamVR games); otherwise
     // sent at once, as it always was.

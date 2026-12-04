@@ -913,6 +913,8 @@ bool PageGeneral(Ui& ui, const Rect& body) {
         s.scrollSpeed = sp;
         changed = true;
     }
+    changed |= CheckRow(ui, l, "menu-switch", Tr("general.menuSwitch"), s.menuSwitchesMode, Tr("general.menuSwitchHint"));
+    changed |= CheckRow(ui, l, "freeze-hands", Tr("general.freezeHands"), s.freezeHandsOnDesktop, Tr("general.freezeHandsHint"));
     Section(ui, l, Tr("general.screenshots"));
     changed |= CheckRow(ui, l, "autosend", Tr("general.autoSaveToPc"), s.autoSendScreenshots, Tr("general.autoSaveToPcHint"));
     // SteamVR's play space; on the VR quality page there's no room. (PICO always uses the
@@ -1053,15 +1055,19 @@ void PageHelp(Ui& ui, const Rect& body) {
         const char* input;
         const char* action;
     };
-    static const Line lines[] = {{"help.input1", "help.action1"},
-                                 {"help.input2", "help.action2"},
-                                 {"help.input3", "help.action3"},
-                                 {"help.input4", "help.action4"},
-                                 {"help.input5", "help.action5"},
-                                 {"help.input6", "help.action6"},
-                                 {"help.input7", "help.action7"},
-                                 {"help.input8", "help.action8"}};
+    // With menuSwitchesMode the left menu twice switches sides, and the menu is A and B held.
+    const bool switching = app.Settings().menuSwitchesMode;
+    const Line lines[] = {{"help.input1", "help.action1"},
+                          {"help.input2", "help.action2"},
+                          {"help.input3", "help.action3"},
+                          {"help.input4", "help.action4"},
+                          {"help.input5", "help.action5"},
+                          {"help.input6", "help.action6"},
+                          {"help.input7", "help.action7"},
+                          {switching ? "help.input8Switch" : "help.input8", "help.action8"},
+                          {switching ? "help.input9" : nullptr, "help.action9"}};
     for (const Line& line : lines) {
+        if (!line.input) continue;
         ui.Divider(l.x, l.y, l.w);
         R.Text(Tr(line.action), l.x, l.y + 10, 21, kText);
         const float h = R.WrapText(Tr(line.input), {l.x + 270, l.y + 10, l.w - 270, 60}, 21, kMuted, Face::Medium, 28);
