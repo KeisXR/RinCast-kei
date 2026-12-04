@@ -61,6 +61,15 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
   and packages it for every push and pull request, and builds the streamer's shared code for
   Linux too, so a change that only compiles on Windows shows up right away.
 
+### Changed
+
+- Grab a desktop screen or panel anywhere with the grip to move and turn it freely; the
+  thumbstick sets its distance and size. The handle bar is now only on linked (pinned) screens,
+  where it moves the whole linked group.
+- The arrangement is kept when the headset recenters (holding the Meta/PICO button) and when
+  the PC reconnects: each monitor comes back where it was, and new ones go beside the others.
+  The Recenter button still resets everything to the default arc.
+
 ### Fixed
 
 - SteamVR controllers follow the interaction profiles reported by each hand instead of

@@ -32,10 +32,13 @@ Window* WindowManager::Create(const std::string& id, WindowKind kind, bool pinBy
 }
 
 void WindowManager::FollowAnchorMove(const Window& anchor, const Pose& before) {
-    if (!anchor.movementAnchor) return;
-    const Pose delta = anchor.pose * before.Inverse();
+    if (anchor.movementAnchor) MoveGroup(anchor, before);
+}
+
+void WindowManager::MoveGroup(const Window& mover, const Pose& before) {
+    const Pose delta = mover.pose * before.Inverse();
     for (auto& w : m_windows) {
-        if (w.get() == &anchor || w->removed || !w->pinnable || !w->pinned) continue;
+        if (w.get() == &mover || w->removed || !(w->movementAnchor || (w->pinnable && w->pinned))) continue;
         // Include hidden windows so showing one again doesn't break the group layout.
         w->pose = delta * w->pose;
     }
@@ -157,7 +160,7 @@ WindowHit WindowManager::Raycast(const Vec3& origin, const Vec3& dir) {
             h.zone = w.zoneAt ? w.zoneAt({h.uv.x * w.canvasW, h.uv.y * w.canvasH}) : HitZone::Content;
             if (h.zone != HitZone::None) best = h;
         }
-        if (w.showChrome && (w.movable || w.resizable)) {
+        if (w.showChrome && (w.movable || w.resizable) && w.chromeShow > 0.5f) {
             const Pose cp = w.ChromePose();
             Vec2 local;
             const float t = RayRect(origin, dir, cp, w.widthM / 2, w.ChromeHeightM() / 2, &local);
@@ -166,7 +169,7 @@ WindowHit WindowManager::Raycast(const Vec3& origin, const Vec3& dir) {
                 HitZone zone = HitZone::None;
                 const float handleHalf = std::min(0.16f, 0.12f / std::max(w.widthM, 0.3f)) + 0.06f;
                 if (w.pinnable && u >= 0.73f && u <= 0.87f) zone = HitZone::Pin;
-                else if (w.movable && std::fabs(u - 0.5f) < handleHalf) zone = HitZone::Handle;
+                else if (w.movable && !ReducedChrome(w) && std::fabs(u - 0.5f) < handleHalf) zone = HitZone::Handle;
                 else if (w.resizable && u < 0.1f) zone = HitZone::ResizeLeft;
                 else if (w.resizable && u > 0.9f) zone = HitZone::ResizeRight;
                 if (zone != HitZone::None) {
@@ -185,17 +188,60 @@ WindowHit WindowManager::Raycast(const Vec3& origin, const Vec3& dir) {
 
 void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, float time, WindowHit hits[2]) {
     PurgeRemoved();
+    m_controllers = false;
+    for (int h = 0; h < 2; h++) {
+        m_controllers = m_controllers || (hands[h].valid && !hands[h].isHand);
+        if (!hands[h].gripDown) m_gripGrabbed[h] = false;
+    }
     for (int h = 0; h < 2; h++) hits[h] = hands[h].valid ? Raycast(hands[h].origin, hands[h].dir) : WindowHit{};
 
     // Appear / disappear animations.
     for (auto& w : m_windows) w->appear = Damp(w->appear, w->visible ? 1.f : 0.f, 14.f, dt);
+    // A cut-down bar fades in while a ray is on its window or where the bar is, and lingers a
+    // moment after, so the ray can cross the gap from the window down to it.
+    for (auto& wp : m_windows) {
+        Window& w = *wp;
+        bool show = !ReducedChrome(w) || m_drag.window == &w;
+        for (int h = 0; h < 2 && !show && w.visible; h++) {
+            show = hits[h].window == &w ||
+                   (hands[h].valid && RayRect(hands[h].origin, hands[h].dir, w.ChromePose(), w.widthM / 2, w.ChromeHeightM() / 2, nullptr) > 0);
+        }
+        w.chromeShow = Damp(w.chromeShow, show ? 1.f : 0.f, show ? 14.f : 6.f, dt);
+    }
 
     // ---- dragging (move / resize) ----
     if (m_drag.window) {
         const HandRay& r = hands[m_drag.hand];
         Window& w = *m_drag.window;
-        if (!r.valid || !r.triggerDown || !w.visible) {
+        if (!r.valid || !(m_drag.grip ? r.gripDown : r.triggerDown) || !w.visible) {
             m_drag = {};
+        } else if (m_drag.rigid) {
+            // Held like an object in the hand: moving the controller moves it, turning the wrist
+            // turns it. The stick pushes it away or pulls it in along the line from the hand
+            // (farther ones faster), and sizes it about its centre.
+            const Pose before = w.pose;
+            Vec3& rel = m_drag.offset.position;
+            const float dist = Length(rel);
+            if (std::fabs(r.push) > 0.15f && dist > 1e-3f) {
+                const float to = dist + r.push * dt * 1.6f * std::max(1.f, dist * 0.6f);
+                rel = rel * (std::clamp(to, std::min(dist, 0.35f), std::max(dist, 8.f)) / dist);
+            }
+            if (w.resizable && std::fabs(r.stickX) > 0.25f)
+                w.widthM = std::clamp(w.widthM * std::exp(r.stickX * dt * 1.2f), w.minWidthM, w.maxWidthM);
+            const Pose target = r.aim * m_drag.offset;
+            // Upright however the wrist rolls; steeply up or down it takes the head's up, as in
+            // FaceTowards.
+            const Vec3 fwd = target.Forward();
+            const Vec3 up = std::fabs(fwd.y) > 0.9f ? head.orientation.Rotate({0, 1, 0}) : Vec3{0, 1, 0};
+            const Quat upright = LookRotation(fwd, up) * Quat::AxisAngle({0, 0, 1}, w.roll);
+            // Tight while it really moves, loose while it's held still, so tracking jitter doesn't
+            // shake a far window. The lag is measured as an angle from the hand.
+            const float lag = Length(target.position - w.pose.position) / std::max(Length(target.position - r.aim.position), 0.5f);
+            const float follow = 1.f - std::exp(-std::clamp(10.f + 800.f * lag, 10.f, 30.f) * dt);
+            w.pose.position = Lerp(w.pose.position, target.position, follow);
+            w.pose.orientation = Slerp(w.pose.orientation, upright, follow);
+            if (m_drag.group) MoveGroup(w, before);
+            else FollowAnchorMove(w, before);
         } else if (m_drag.zone == HitZone::Handle) {
             const Pose before = w.pose;
             m_drag.distance = std::clamp(m_drag.distance + r.push * dt * 1.6f, 0.35f, 8.f);
@@ -241,7 +287,25 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
     } else {
         for (int h = 0; h < 2; h++) {
             const WindowHit& hit = hits[h];
-            if (!hit.window || !hands[h].triggerPressed) continue;
+            if (!hit.window) continue;
+            // The grip takes hold of a window from anywhere on it (the keyboard has handles of its
+            // own). A linked window's handle moves the whole group; anywhere else, just that one.
+            if (hands[h].gripPressed && !hands[h].isHand && hit.zone != HitZone::None && hit.window->movable &&
+                !hit.window->twoHands) {
+                Window& w = *hit.window;
+                m_drag = {};
+                m_drag.window = &w;
+                m_drag.hand = h;
+                m_drag.zone = hit.zone == HitZone::Handle ? HitZone::Handle : HitZone::Content;
+                m_drag.grip = m_drag.rigid = true;
+                m_drag.group = hit.zone == HitZone::Handle && w.pinnable && w.pinned;
+                m_drag.offset = hands[h].aim.Inverse() * w.pose;
+                m_gripGrabbed[h] = true;
+                m_hapticPending = true;
+                m_hapticHand = h;
+                break;
+            }
+            if (!hands[h].triggerPressed) continue;
             if (hit.zone == HitZone::Pin && hit.window->pinnable) {
                 hit.window->pinned = !hit.window->pinned;
                 m_hapticPending = true;
@@ -262,6 +326,11 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
                 const Vec3 level = Quat::AxisAngle({0, 0, 1}, w.roll).Rotate(local);
                 m_drag.angle0 = std::atan2(level.y, level.x);
                 m_drag.roll0 = w.roll;
+                // A controller holds it as the grip does; a tracked hand sweeps it along the ray.
+                m_drag.grip = false;
+                m_drag.rigid = hit.zone == HitZone::Handle && !hands[h].isHand && !w.twoHands;
+                m_drag.group = m_drag.rigid && w.pinnable && w.pinned;
+                m_drag.offset = hands[h].aim.Inverse() * w.pose;
                 m_hapticPending = true;
                 m_hapticHand = h;
                 break;
@@ -301,9 +370,10 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
         m_pointers[w.id] = p;
         m_hapticHand = primary;
     }
-    // Releases must reach the window that captured the press even if the ray left it.
+    // Releases must reach the window that captured the press even if the ray left it, or while
+    // a window is held (a press on one, then its grip).
     for (int h = 0; h < 2; h++) {
-        if (hands[h].triggerReleased && primary != h && (m_pressHand < 0 || m_pressHand == h)) {
+        if (hands[h].triggerReleased && (primary != h || m_drag.window) && (m_pressHand < 0 || m_pressHand == h)) {
             for (auto& w : m_windows)
                 if (w->kind == WindowKind::Ui && !m_pointers.count(w->id)) {
                     PointerState p;
@@ -333,7 +403,7 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
         HitZone hover = HitZone::None;
         for (int h = 0; h < 2; h++)
             if (hits[h].window == w.get() && hits[h].zone != HitZone::Content) hover = hits[h].zone;
-        if (m_drag.window == w.get()) hover = m_drag.zone;
+        if (m_drag.window == w.get()) hover = m_drag.zone == HitZone::Content ? HitZone::None : m_drag.zone;
         if (m_chromeHover[w->id] != hover) {
             m_chromeHover[w->id] = hover;
             if (hover != HitZone::None) {

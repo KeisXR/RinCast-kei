@@ -17,7 +17,8 @@ void WindowManager::RenderChrome(Window& w, HitZone hover) {
     const float pxPerM = cw / w.widthM;
     const float handleW = std::min(cw * 0.5f, 0.16f * pxPerM);
     const bool handleHot = hover == HitZone::Handle;
-    m_r->RectFill({cw / 2.f - handleW / 2, ch / 2.f - 5, handleW, 10}, handleHot ? Color(1, 1, 1, 1) : Color(1, 1, 1, 0.7f), 2);
+    if (!ReducedChrome(w))  // (as in Raycast)
+        m_r->RectFill({cw / 2.f - handleW / 2, ch / 2.f - 5, handleW, 10}, handleHot ? Color(1, 1, 1, 1) : Color(1, 1, 1, 0.7f), 2);
     if (w.pinnable) {
         const bool hot = hover == HitZone::Pin;
         const Color pinColor = w.pinned ? Color(0.42f, 0.7f, 1.f, 1.f) : Color(1, 1, 1, hot ? 1.f : 0.55f);
@@ -43,7 +44,7 @@ void WindowManager::RenderCanvases(float dt, float time) {
         Window& w = *wp;
         if (w.appear < 0.01f && !w.visible) continue;
         if (w.canvasLayer) continue;
-        if (w.showChrome) RenderChrome(w, m_chromeHover[w.id]);
+        if (w.showChrome && w.chromeShow > 0.01f) RenderChrome(w, m_chromeHover[w.id]);
         w.canvasRedrawn = false;
         if (w.kind != WindowKind::Ui || !w.build) continue;
         const int rw = int(w.canvasW * w.rtScale), rh = int(w.canvasH * w.rtScale);
@@ -130,13 +131,13 @@ void WindowManager::Draw(SceneRenderer& scene) {
                 scene.Panel(p);
             }
         }
-        if (w->showChrome && w->chromeRt.fbo && (w->movable || w->resizable)) {
+        if (w->showChrome && w->chromeRt.fbo && (w->movable || w->resizable) && w->chromeShow > 0.01f) {
             PanelDraw c;
             c.pose = w->ChromePose();
             c.width = w->widthM * s;
             c.height = w->ChromeHeightM() * s;
             c.texture = w->chromeRt.color.id;
-            c.opacity = w->appear;
+            c.opacity = w->appear * w->chromeShow;
             scene.Panel(c);
         }
     }

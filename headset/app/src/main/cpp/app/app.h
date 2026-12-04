@@ -102,6 +102,8 @@ class App {
     void ExitVr(bool byUser = false);
     void StartScreenshotWatch();
     bool SendScreenshot(const std::string& path, const std::string& name);
+    // Puts the windows back in the default arrangement (the Recenter button). A recenter by the
+    // headset itself keeps the user's arrangement instead (FollowSpaceChange).
     void Recenter();
     // Applies the curve and distance settings to the screens where they are now.
     void UpdateScreenShape(float previousDistance);
@@ -176,6 +178,10 @@ class App {
     void ConfigureVrStream(const json& stream);
     void LayoutMonitors(bool force);
     void LayoutHome(bool force);
+    void FollowSpaceChange(const Pose& before, const Pose& after);
+    std::string MonitorKey(const DesktopStreamInfo& d) const;
+    void RememberMonitors();
+    void PlaceMonitors();
     void UpdateMode(float dt);
     void EnterMode(Mode m);
     void LatchVideo(const FrameState& frame, bool late);
@@ -279,7 +285,14 @@ class App {
     std::map<uint8_t, XrSwapchainGl> m_monitorLayers;
     std::map<uint8_t, bool> m_monitorFresh;
     bool m_monitorsVisible = true;
-    bool m_monitorsLaidOut = false;
+    // Where each monitor (MonitorKey) was last, for this run of the app: a reconnection or a
+    // new stream list puts it back there instead of laying everything out again.
+    struct MonitorPlacement {
+        Pose pose;
+        float widthM = 1, aspect = 0.5625f;
+        bool pinned = false;
+    };
+    std::map<std::string, MonitorPlacement> m_monitorPlacements;
     int m_vrEyeWidth = 0, m_vrEyeHeight = 0;
     rc::VideoCodec m_vrCodec = rc::VideoCodec::HEVC;
     // Foveated encoding: the stream's frames are squeezed (see rc::VrFoveationMetadata);
