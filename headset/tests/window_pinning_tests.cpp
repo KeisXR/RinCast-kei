@@ -136,8 +136,9 @@ int main() {
         Check(closed == 1, "holding the trigger doesn't close again");
         Check(dragEnds == 0, "a close isn't a drag");
 
-        // Dragging the handle and letting go reports the end, with where it ended up.
+        // Dragging the handle with a tracked hand (which has no grip) reports the end on release.
         mon->visible = true; mon->appear = 1;
+        r[1].isHand = true;
         r[1].triggerDown = r[1].triggerPressed = true;
         r[1].origin = mon->ChromePose().Transform({0, 0, 1});
         r[1].dir = mon->pose.Forward();
@@ -151,6 +152,26 @@ int main() {
         wm2.Update(r, {}, 0.016f, 5, h);
         Check(!wm2.Dragging() && dragEnds == 1 && endedZone == HitZone::Handle, "letting go ends the drag once");
         Check(!Near(mon->pose.position, before.position), "the drag moved it");
+
+        // Grabbing an unpinned monitor anywhere with a controller's grip also reports onDragEnd.
+        const Pose beforeGrip = mon->pose;
+        r[1].isHand = false;
+        r[1].triggerDown = r[1].triggerPressed = r[1].triggerReleased = false;
+        r[1].gripDown = r[1].gripPressed = true;
+        r[1].origin = mon->pose.Transform({0, 0, 1});
+        r[1].aim = {mon->pose.orientation, r[1].origin};
+        r[1].dir = mon->pose.Forward();
+        wm2.Update(r, {}, 0.016f, 6, h);
+        Check(wm2.Dragging(), "grip grabs an unpinned monitor");
+        r[1].gripPressed = false;
+        r[1].origin.x -= 0.25f;
+        r[1].aim.position = r[1].origin;
+        wm2.Update(r, {}, 0.016f, 7, h);
+        Check(dragEnds == 1, "no end while grip held");
+        r[1].gripDown = false;
+        wm2.Update(r, {}, 0.016f, 8, h);
+        Check(!wm2.Dragging() && dragEnds == 2, "releasing grip ends drag once and saves layout");
+        Check(!Near(mon->pose.position, beforeGrip.position), "grip drag moved it");
     }
     std::puts("Window pinning tests passed");
 }
