@@ -405,6 +405,12 @@ class App {
     struct HandState {
         bool trigger = false, secondary = false, stickClick = false;
         bool menu = false;
+        // A trigger press on a screen holds the cursor still until the ray clearly moves.
+        bool pressHeld = false;
+        int pressStream = 0;
+        float pressTime = 0;
+        Vec2 pressUv;
+        Vec3 pressPoint;
         float secondaryHeld = 0;  // B or Y, to tell a press from the A+B chord
         bool chord = false;
         // A pinch on a screen: release soon = click, move = scroll, hold still = right-click.

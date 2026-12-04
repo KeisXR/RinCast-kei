@@ -6,6 +6,9 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
 
 ### Fixed
 
+- Clicking on a desktop screen with the controller trigger no longer often drags instead:
+  the cursor stays where the press landed until the laser clearly moves or the trigger is
+  held, so selecting and dragging still start promptly.
 - Passthrough hand/arm masks reserve only the required mesh capacity and update just vertices
   when topology is unchanged. Startup failures now show the failing OpenXR call in Environment
   settings and log its result, rather than silently falling back to virtual hands.
