@@ -724,6 +724,7 @@ void KeyboardSettings(Ui& ui, Column& l, Column& c) {
     const kb::Lang& lang = data.Language(k.lang);
     picker("kblang", "kbd.language", lang.name, "lang");
     picker("kbfmt", "kbd.layout", k.fmt == "default" || !lang.reformat ? lang.native : data.FormatName(k.fmt), "fmt");
+    if (lang.romaji) changed |= CheckRow(ui, c, "kbpcime", Tr("kbd.pcIme"), k.pcIme, Tr("kbd.pcImeHint"));
     changed |= CheckRow(ui, c, "kbwords", Tr("kbd.words"), k.words);
     changed |= CheckRow(ui, c, "kbpreview", Tr("kbd.preview"), k.preview);
     c.y += 8;

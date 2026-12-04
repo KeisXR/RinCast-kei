@@ -132,6 +132,8 @@ CGKeyCode WinVkToMac(uint16_t vk) {
         case 0x11: return kVK_Control;       // VK_CONTROL
         case 0x12: return kVK_Option;        // VK_MENU / Alt
         case 0x14: return kVK_CapsLock;      // VK_CAPITAL
+        case 0x16: return kVK_JIS_Kana;      // VK_IME_ON: かな
+        case 0x1A: return kVK_JIS_Eisu;      // VK_IME_OFF: 英数
         case 0x1B: return kVK_Escape;        // VK_ESCAPE
         case 0x20: return kVK_Space;         // VK_SPACE
         case 0x25: return kVK_LeftArrow;     // VK_LEFT
