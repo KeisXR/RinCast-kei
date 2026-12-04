@@ -1,6 +1,6 @@
 <#
-  Removes RinCast: streamer, SteamVR driver registration, OpenXR runtime
-  registration, audio driver and test certificate, firewall rules and shortcuts.
+  Removes RinCast: streamer, the RinCast Helper service, SteamVR driver registration, OpenXR
+  runtime registration, audio driver and test certificate, firewall rules and shortcuts.
 
       powershell -ExecutionPolicy Bypass -File uninstall.ps1 [-KeepSettings]
 #>
@@ -46,6 +46,19 @@ if ($running) {
     $running | Stop-Process -Force
     # Windows keeps the exe locked until the process has really gone.
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+}
+
+# RinCast Helper, if it was turned on: a service that runs as SYSTEM and keeps its exe locked.
+# Its own --uninstall stops and removes it; sc.exe does it when the exe is already gone.
+if (Get-Service 'RinCastHelper' -ErrorAction SilentlyContinue) {
+    $helperExe = Join-Path $installDir 'RinCast Helper.exe'
+    $code = if (Test-Path $helperExe) { (Start-Process $helperExe -ArgumentList '--uninstall' -Wait -PassThru).ExitCode } else { -1 }
+    if ($code -ne 0) {
+        Stop-Service 'RinCastHelper' -Force -ErrorAction SilentlyContinue
+        sc.exe delete RinCastHelper | Out-Null
+    }
+    # Its agent ends with the service; the exe stays locked until it has really gone.
+    Get-Process 'RinCast Helper' -ErrorAction SilentlyContinue | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
 }
 # Windows' default audio devices, if the streamer had switched them to the headset's when it
 # was closed. It keeps them in the desktop user's profile, so only when that's this account.

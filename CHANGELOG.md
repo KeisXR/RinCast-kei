@@ -24,6 +24,11 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
   them and converts to kanji with Space and Enter as on a real keyboard. The keyboard
   switches the PC's IME on while typing and off again for another language. Off by default.
   Not tested on a headset yet.
+- RinCast Helper, an optional service that lets the headset control windows that run as
+  administrator, such as Task Manager and installers. Off by default; turn it on in RinCast
+  Streamer under Headsets. It runs as LocalSystem, so while it's on any program running as you
+  could drive administrator windows through it: only turn it on on a PC you alone use. See
+  docs/FEATURES.md. Updates keep it on; uninstalling removes it.
 - Battery status in SteamVR for Quest and PICO headsets, with PICO controller
   charge in 20% steps through OpenXR. Last-reported charge remains visible while
   a connected headset sleeps. Update the APK, PC streamer and driver together.
