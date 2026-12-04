@@ -60,6 +60,8 @@ struct HeadsetSettings {
     // Controls
     bool haptics = true;
     float scrollSpeed = 1.0f;
+    bool menuSwitchesMode = true;       // left menu twice: straight between the game and the desktop
+    bool freezeHandsOnDesktop = true;   // the game's hands stay where they were while on the desktop
     bool showStats = false;
     float uiScale = 1.0f;               // window size: 1, 1.25 or 1.5
     bool highContrast = false;

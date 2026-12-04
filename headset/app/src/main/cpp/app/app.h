@@ -338,6 +338,18 @@ class App {
     // Each controller's last tracked pose, kept for SteamVR while it sleeps (UpdateTracking).
     rc::Pose m_controllerPose[2] = {};
     bool m_haveControllerPose[2] = {false, false};
+    // Each hand as the game last saw it in VR, sent again unchanged while on the desktop
+    // (freezeHandsOnDesktop): the avatar's hands stay put instead of following the pointer.
+    struct FrozenHand {
+        bool valid = false;
+        rc::ControllerState c{};
+        bool hasAim = false;
+        rc::Pose aim{};
+        bool hasBones = false;
+        rc::HandSkeletonPayload bones{};
+        int64_t bonesNs = 0;  // when those bones were last sent
+    };
+    FrozenHand m_frozenHand[2];
     int m_flowDisplays = 0, m_flowShown = 0, m_flowLate = 0;
     uint32_t m_flowDecodedStart = 0;
     double m_flowDecodeMaxMs = 0;
