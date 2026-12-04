@@ -32,6 +32,7 @@ struct Window {
     bool showChrome = true;     // handle bar under the window
     bool pinnable = false;
     bool pinned = false;        // follows the desktop menu bar; still independently movable
+    bool closable = false;      // a close (hide) button on the handle bar (WindowManager::onClose)
     bool movementAnchor = false; // the desktop menu bar
     bool layerBacked = false;   // content shown by a compositor layer (hole punched)
     bool canvasLayer = false;   // UI drawn by the app into a compositor layer of its own, not the eye images
@@ -87,6 +88,19 @@ class WindowManager {
     Window* Find(const std::string& id);
     void Remove(const std::string& id);
     std::vector<std::unique_ptr<Window>>& All() { return m_windows; }
+
+    // What a point on a window's handle bar is, from its left (u = 0) to its right edge (u = 1).
+    // The close button sits on the left, mirroring the pin on the right; both stay clear of the
+    // resize corners and the handle in the middle.
+    static constexpr float kCloseLeft = 0.13f, kCloseRight = 0.27f;
+    static constexpr float kPinLeft = 0.73f, kPinRight = 0.87f;
+    static HitZone ChromeZoneAt(const Window& w, float u);
+
+    // Called from Update() when the close button is pressed; the window stays where it is (the
+    // owner decides whether to hide or remove it).
+    std::function<void(Window&)> onClose;
+    // Called from Update() when a move, resize or tilt of a window ends (the trigger let go).
+    std::function<void(Window&, HitZone)> onDragEnd;
 
     // Places a window in front of the head at `distance`, offset in head-yaw space.
     static Pose PlaceInFront(const Pose& head, float distance, float yawOffsetDeg = 0, float heightOffset = 0,

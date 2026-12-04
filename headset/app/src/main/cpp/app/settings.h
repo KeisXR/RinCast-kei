@@ -3,12 +3,27 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <string>
 
 #include "keyboard/kb_config.h"
 #include "nlohmann/json.hpp"
 
 namespace rv {
+
+// One PC monitor as the user left it: shown or hidden, and where it was, relative to the dock
+// (dockPose.Inverse() * monitorPose), so the arrangement comes back around the dock wherever
+// the dock is placed next time (see monitor_layout.h).
+struct MonitorLayout {
+    bool visible = true;
+    bool hasLayout = false;   // position, orientation, widthM and curveRadius are set
+    float widthM = 0;
+    float curveRadius = 0;
+    float position[3] = {0, 0, 0};
+    float orientation[4] = {0, 0, 0, 1};  // x, y, z, w
+};
+// Per PC (its server id), per monitor id.
+using MonitorLayouts = std::map<std::string, std::map<std::string, MonitorLayout>>;
 
 // Of the panel's pixels per eye (Headset::FullResolution). 150% reaches Virtual Desktop's highest.
 inline constexpr float kMinVrScale = 0.4f, kMaxVrScale = 1.5f;
@@ -49,6 +64,7 @@ struct HeadsetSettings {
     float screenDistance = 1.35f;
     bool desktopInput = true;           // send pointer and click events to PC monitors
     bool pinWindowsByDefault = false;    // newly opened desktop screens and panels follow the dock
+    MonitorLayouts monitorLayouts;      // which monitors are shown, and where, for each PC
 
     // Audio
     bool streamAudio = true;

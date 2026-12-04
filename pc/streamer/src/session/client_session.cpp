@@ -804,9 +804,18 @@ void ClientSession::StartDesktop(const json& m) {
     StopDesktop();
     const Settings pc = SettingsStore::Get().Snapshot();
     std::vector<MonitorInfo> monitors = EnumerateMonitors();
+    // "monitors": the ids to stream. Left out, all of them. An empty list streams none: the
+    // headset hid every monitor (it sends desktop.stop for that, but an empty list must not
+    // turn into "all").
     std::vector<std::string> wanted;
-    if (m.contains("monitors") && m["monitors"].is_array())
-        for (const auto& id : m["monitors"]) wanted.push_back(id.get<std::string>());
+    const bool listed = m.contains("monitors") && m["monitors"].is_array();
+    if (listed)
+        for (const auto& id : m["monitors"])
+            if (id.is_string()) wanted.push_back(id.get<std::string>());
+    if (listed && wanted.empty()) {
+        SendControl({{"type", rc::msg::kStreamConfig}, {"kind", "desktop"}, {"streams", json::array()}});
+        return;
+    }
 
     ClientCaps caps;
     ClientStreamSettings st;
@@ -821,7 +830,17 @@ void ClientSession::StartDesktop(const json& m) {
     std::vector<const MonitorInfo*> selected;
     for (const auto& mon : monitors)
         if (wanted.empty() || std::find(wanted.begin(), wanted.end(), mon.id) != wanted.end()) selected.push_back(&mon);
-    if (selected.empty()) return;
+    // None of the ids asked for is here any more (monitors were replugged and renamed since the
+    // headset's list): all of them, rather than a desktop that never starts.
+    if (selected.empty() && !wanted.empty()) {
+        RC_LOGI("Desktop: none of the %zu monitor(s) asked for is connected; streaming all", wanted.size());
+        for (const auto& mon : monitors) selected.push_back(&mon);
+    }
+    if (selected.empty()) {
+        // Nothing to stream: say so, so the headset doesn't keep windows for streams that stopped.
+        SendControl({{"type", rc::msg::kStreamConfig}, {"kind", "desktop"}, {"streams", json::array()}});
+        return;
+    }
 
     float fps = st.desktopFps > 0 ? float(st.desktopFps) : (pc.desktopFps > 0 ? float(pc.desktopFps) : st.refreshRate);
     fps = std::clamp(fps, 30.f, 120.f);

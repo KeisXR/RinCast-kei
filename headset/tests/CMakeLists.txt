@@ -5,6 +5,16 @@ target_compile_features(passthrough-geometry-tests PRIVATE cxx_std_20)
 enable_testing()
 add_test(NAME passthrough-geometry COMMAND passthrough-geometry-tests)
 
+# Per-PC monitor layouts: settings round trip and the pose math. No graphics headers needed.
+add_executable(monitor-layout-tests monitor_layout_tests.cpp ../app/src/main/cpp/app/settings.cpp)
+target_compile_features(monitor-layout-tests PRIVATE cxx_std_20)
+target_include_directories(monitor-layout-tests PRIVATE ../app/src/main/cpp ../../shared/include ../../third_party)
+target_compile_definitions(monitor-layout-tests PRIVATE NOMINMAX)
+if(MSVC)
+  target_compile_options(monitor-layout-tests PRIVATE /utf-8)
+endif()
+add_test(NAME monitor-layout COMMAND monitor-layout-tests)
+
 # Optional host test of the actual OpenXR mask lifecycle. GLES headers are needed
 # by xr_context.h, but no graphics libraries or headset are used by this test.
 set(RINCAST_GLES_HEADERS "" CACHE PATH "Directory containing EGL/, GLES2/, GLES3/ and KHR/ headers")

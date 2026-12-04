@@ -95,6 +95,19 @@ void MouseWheel(float dx, float dy) {
 }
 
 void Key(unsigned short vk, bool down) {
+    // Windows ignores an injected Win+L (the secure attention keys can't be sent): lock it the
+    // way it allows instead, for the headset's "Lock PC" shortcut.
+    if (vk == 'L' && down) {
+        bool win;
+        {
+            std::lock_guard lock(g_mutex);
+            win = g_keysDown.count(VK_LWIN) || g_keysDown.count(VK_RWIN);
+        }
+        if (win) {
+            LockWorkStation();
+            return;
+        }
+    }
     INPUT in{};
     in.type = INPUT_KEYBOARD;
     in.ki.wVk = vk;
