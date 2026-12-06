@@ -41,6 +41,7 @@ void MicDenoiser::Reset() {
     m_dry.assign(size_t(kDelayFrames) * kFrame, 0.f);
     m_mix = 0;
     m_primed = false;
+    m_flowing = false;
 }
 
 void MicDenoiser::ProcessFrame(const float* in, float* out, float target) {

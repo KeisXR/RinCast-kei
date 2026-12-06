@@ -274,6 +274,8 @@ const Entry kEn[] = {
     {"general.readAloud", "Read aloud"},
     {"general.readAloudHint", "Speaks what you point at. Needs a text-to-speech voice on the headset"},
     {"general.perfOverlay", "Performance overlay"},
+    {"general.statsSticks", "Both sticks for the performance overlay"},
+    {"general.statsSticksHint", "Press both thumbsticks in and hold a moment to show or hide it, in a game too"},
     {"general.language", "Language"},
     {"language.auto", "Auto"},
 
@@ -649,6 +651,8 @@ const Entry kZhCN[] = {
     {"general.readAloud", "朗读"},
     {"general.readAloudHint", "朗读指向的内容,需要头显安装语音合成引擎"},
     {"general.perfOverlay", "性能悬浮窗"},
+    {"general.statsSticks", "按下双摇杆显示性能悬浮窗"},
+    {"general.statsSticksHint", "同时按住左右摇杆片刻即可显示或隐藏,游戏中也可用"},
     {"general.language", "语言"},
     {"language.auto", "自动"},
 
@@ -1006,6 +1010,8 @@ const Entry kZhTW[] = {
     {"general.readAloud", "朗讀"},
     {"general.readAloudHint", "朗讀指向的內容，需要頭戴裝置安裝語音合成引擎"},
     {"general.perfOverlay", "效能浮動視窗"},
+    {"general.statsSticks", "按下雙搖桿顯示效能浮動視窗"},
+    {"general.statsSticksHint", "同時按住左右搖桿片刻即可顯示或隱藏，遊戲中也可用"},
     {"general.language", "語言"},
     {"language.auto", "自動"},
 
@@ -1361,6 +1367,8 @@ const Entry kDe[] = {
     {"general.readAloud", "Vorlesen"},
     {"general.readAloudHint", "Spricht vor, worauf du zeigst. Braucht eine Text-zu-Sprache-Stimme am Headset"},
     {"general.perfOverlay", "Performance-Overlay"},
+    {"general.statsSticks", "Beide Sticks: Performance-Overlay"},
+    {"general.statsSticksHint", "Beide Thumbsticks kurz gedrückt halten, um es ein- oder auszublenden, auch im Spiel"},
     {"general.language", "Sprache"},
     {"language.auto", "Automatisch"},
 
@@ -1717,6 +1725,8 @@ const Entry kEs[] = {
     {"general.readAloud", "Leer en voz alta"},
     {"general.readAloudHint", "Lee lo que señalas. Necesita una voz de texto a voz en el casco"},
     {"general.perfOverlay", "Superposición de rendimiento"},
+    {"general.statsSticks", "Ambos sticks: superposición de rendimiento"},
+    {"general.statsSticksHint", "Mantén pulsados los dos joysticks un momento para mostrarla u ocultarla, también en un juego"},
     {"general.language", "Idioma"},
     {"language.auto", "Automático"},
 
@@ -2073,6 +2083,8 @@ const Entry kFr[] = {
     {"general.readAloud", "Lire à voix haute"},
     {"general.readAloudHint", "Lit ce que vous pointez. Nécessite une voix de synthèse sur le casque"},
     {"general.perfOverlay", "Superposition de performances"},
+    {"general.statsSticks", "Deux sticks : superposition de performances"},
+    {"general.statsSticksHint", "Maintenez les deux joysticks enfoncés un instant pour l'afficher ou la masquer, même en jeu"},
     {"general.language", "Langue"},
     {"language.auto", "Automatique"},
 
@@ -2429,6 +2441,8 @@ const Entry kJa[] = {
     {"general.readAloud", "読み上げ"},
     {"general.readAloudHint", "指した先を読み上げます。ヘッドセットに音声合成エンジンが必要です"},
     {"general.perfOverlay", "パフォーマンス オーバーレイ"},
+    {"general.statsSticks", "左右スティック同時押しでパフォーマンス表示"},
+    {"general.statsSticksHint", "左右のスティックを同時に少し長押しすると、オーバーレイを表示/非表示にします。ゲーム中も使えます"},
     {"general.language", "言語"},
     {"language.auto", "自動"},
 

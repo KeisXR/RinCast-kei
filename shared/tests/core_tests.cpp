@@ -15,10 +15,15 @@
 #include "rc/discovery.h"
 #include "rc/hand_skeleton.h"
 #include "rc/handshake.h"
+#include "rc/mic_dsp.h"
 #include "rc/motion_field.h"
 #include "rc/music.h"
 #include "rc/platform.h"
 #include "rc/video_transport.h"
+#include "opus.h"
+#ifdef RC_TEST_RNNOISE
+#include "rnnoise.h"
+#endif
 
 using namespace rc;
 
@@ -204,6 +209,543 @@ static void TestAudio() {
     CHECK(jb.TargetMs() == 40);
     CHECK(jb.Pop(o.data(), 480) == 0);  // priming again, to the new target
 }
+
+static void TestAudioEncoderConfig() {
+    // Low-delay voice (CELT): 96 kbps, max complexity, no FEC/loss hint.
+    {
+        AudioEncoderConfig cfg;
+        cfg.channels = 1;
+        cfg.bitrate = 96000;
+        cfg.lowDelay = true;
+        cfg.voice = true;
+        cfg.complexity = 10;
+        cfg.packetLossPerc = 0;
+        cfg.inbandFec = true;  // ignored for low delay
+        AudioEncoder enc;
+        CHECK(enc.Init(cfg));
+        CHECK(enc.Init(cfg));  // re-init releases the previous encoder
+        CHECK(enc.Channels() == 1);
+        AudioDecoder dec;
+        CHECK(dec.Init(48000, 1));
+        int16_t pcm[480];
+        int16_t out[5760];
+        uint8_t packet[1500];
+        for (int k = 0; k < 20; k++) {
+            for (int i = 0; i < 480; i++) pcm[i] = int16_t(6000 * std::sin(6.2831853 * 220.0 * (k * 480 + i) / 48000));
+            const int n = enc.Encode(pcm, 480, packet, sizeof(packet));
+            CHECK(n > 0);
+            CHECK(!opus_packet_has_lbrr(packet, n));
+            CHECK(dec.Decode(packet, n, out, 5760) == 480);
+        }
+    }
+    // VoIP (SILK/hybrid) with in-band FEC: a lost frame is recovered from the next packet.
+    {
+        AudioEncoderConfig cfg;
+        cfg.channels = 1;
+        cfg.bitrate = 32000;
+        cfg.lowDelay = false;
+        cfg.voice = true;
+        cfg.complexity = 10;
+        cfg.inbandFec = true;
+        cfg.packetLossPerc = 10;
+        AudioEncoder enc;
+        CHECK(enc.Init(cfg));
+        AudioDecoder dec;
+        CHECK(dec.Init(48000, 1));
+        int16_t pcm[960];
+        int16_t out[5760];
+        std::vector<std::vector<uint8_t>> packets;
+        bool anyLbrr = false;
+        std::mt19937 rng(7);
+        std::normal_distribution<double> noise(0, 300);
+        for (int k = 0; k < 50; k++) {
+            for (int i = 0; i < 960; i++) {
+                const double t = (k * 960 + i) / 48000.0;
+                // Voiced-ish: harmonics of 150 Hz plus breath noise.
+                pcm[i] = int16_t(3000 * std::sin(6.2831853 * 150 * t) + 1500 * std::sin(6.2831853 * 300 * t) +
+                                 800 * std::sin(6.2831853 * 450 * t) + noise(rng));
+            }
+            uint8_t buf[1500];
+            const int n = enc.Encode(pcm, 960, buf, sizeof(buf));
+            CHECK(n > 0);
+            if (n > 0) {
+                packets.emplace_back(buf, buf + n);
+                if (k > 2 && opus_packet_has_lbrr(buf, n)) anyLbrr = true;
+            }
+        }
+        CHECK(anyLbrr);
+        for (size_t k = 0; k < packets.size(); k++) {
+            if (k == 30) {  // lost: conceal it from packet 31's FEC
+                CHECK(dec.DecodeFec(packets[k + 1].data(), int(packets[k + 1].size()), out, 960) == 960);
+                continue;
+            }
+            CHECK(dec.Decode(packets[k].data(), int(packets[k].size()), out, 5760) == 960);
+        }
+    }
+    // Legacy Init still works for both modes.
+    AudioEncoder legacy;
+    CHECK(legacy.Init(48000, 2, 128000, true));
+    CHECK(legacy.Init(48000, 1, 64000, false));
+}
+
+// Largest |x[i] - x[i-1]| over one channel of interleaved audio.
+static int MaxJump(const std::vector<int16_t>& x, int channels, int ch = 0, size_t from = 0) {
+    int worst = 0;
+    for (size_t i = from + 1; i * channels + ch < x.size(); i++)
+        worst = std::max(worst, std::abs(int(x[i * channels + ch]) - int(x[(i - 1) * channels + ch])));
+    return worst;
+}
+
+static void TestJitterBufferSmooth() {
+    constexpr double kHz = 440, kAmp = 8000;
+    const int slope = int(kAmp * 6.2831853 * kHz / 48000) + 1;  // natural max step of the sine: ~461
+    // Bit-exact passthrough while the fill level stays near target.
+    {
+        JitterBuffer jb;
+        jb.Configure(2, 48000, 20, 100);
+        std::vector<int16_t> in, out;
+        int64_t t = 0;
+        auto push = [&](int frames) {
+            std::vector<int16_t> b(size_t(frames) * 2);
+            for (int i = 0; i < frames; i++, t++) {
+                const int16_t s = int16_t(std::lround(kAmp * std::sin(6.2831853 * kHz * double(t) / 48000)));
+                b[2 * i] = s;
+                b[2 * i + 1] = int16_t(-s);
+                in.push_back(s);
+            }
+            jb.Push(b.data(), frames);
+        };
+        push(480);
+        push(480);
+        std::vector<int16_t> o(480 * 2);
+        for (int k = 0; k < 50; k++) {
+            CHECK(jb.Pop(o.data(), 480) == 480);
+            for (int i = 0; i < 480; i++) {
+                out.push_back(o[2 * i]);
+                CHECK(o[2 * i + 1] == int16_t(-o[2 * i]) || o[2 * i] == -32768);
+            }
+            push(480);
+        }
+        bool exact = true;
+        for (size_t i = 64; i < out.size(); i++) exact &= out[i] == in[i];
+        CHECK(exact);
+        // The start fades in instead of jumping straight to full level.
+        CHECK(std::abs(out[0]) <= int(kAmp / 32));
+    }
+    // Producer 0.4% fast, then 0.4% slow: the fractional resampler absorbs it with no
+    // skipped/repeated samples, so the 440 Hz sine never jumps more than its own slope.
+    {
+        JitterBuffer jb;
+        jb.Configure(1, 48000, 40, 200);
+        const int target = 1920;
+        int64_t t = 0;
+        auto push = [&](int frames) {
+            std::vector<int16_t> b(static_cast<size_t>(frames));
+            for (int i = 0; i < frames; i++, t++)
+                b[i] = int16_t(std::lround(kAmp * std::sin(6.2831853 * kHz * double(t) / 48000)));
+            jb.Push(b.data(), frames);
+        };
+        for (int k = 0; k < 4; k++) push(480);
+        std::vector<int16_t> out;
+        std::vector<int16_t> o(480);
+        int realTotal = 0, pops = 0;
+        int maxFill = 0, minFill = 1 << 30;
+        for (int k = 0; k < 3000; k++) {
+            realTotal += jb.Pop(o.data(), 480);
+            pops++;
+            out.insert(out.end(), o.begin(), o.end());
+            push(482);
+            if (k > 500) maxFill = std::max(maxFill, jb.BufferedFrames());
+        }
+        CHECK(realTotal == pops * 480);                  // never ran dry
+        CHECK(maxFill < target * 7 / 4);                 // drift was corrected, no overflow drop
+        CHECK(maxFill > target * 5 / 4);                 // ...by the resampler above the deadband
+        for (int k = 0; k < 6000; k++) {
+            realTotal += jb.Pop(o.data(), 480);
+            pops++;
+            out.insert(out.end(), o.begin(), o.end());
+            push(478);
+            if (k > 3000) minFill = std::min(minFill, jb.BufferedFrames());
+        }
+        CHECK(realTotal == pops * 480);
+        CHECK(minFill > target / 4);
+        CHECK(minFill < target * 3 / 4);
+        CHECK(jb.TargetMs() == 40);
+        // Resampling at up to +0.5% steepens the sine by that much, plus int16 rounding.
+        // Dropping or repeating a sample (the old approach) gives up to ~2x slope.
+        const int jump = MaxJump(out, 1, 0, 64);
+        CHECK(jump <= slope * 1.006 + 2);
+        if (jump > slope * 1.006 + 2) std::printf("  jitter drift max jump %d (slope %d)\n", jump, slope);
+    }
+    // Underrun fades out, resume fades in, and an overflow drop crossfades the splice.
+    {
+        JitterBuffer jb;
+        jb.Configure(1, 48000, 20, 100);
+        int64_t t = 0;
+        auto push = [&](int frames) {
+            std::vector<int16_t> b(static_cast<size_t>(frames));
+            for (int i = 0; i < frames; i++, t++)
+                b[i] = int16_t(std::lround(kAmp * std::sin(6.2831853 * kHz * double(t) / 48000)));
+            jb.Push(b.data(), frames);
+        };
+        std::vector<int16_t> out, o(480);
+        auto pop = [&](int frames) {
+            o.resize(size_t(frames));
+            const int real = jb.Pop(o.data(), frames);
+            out.insert(out.end(), o.begin(), o.end());
+            return real;
+        };
+        push(960);
+        for (int k = 0; k < 3; k++) pop(480);  // runs dry inside the 3rd pop
+        // The tail decays to silence within 64 frames of the underrun, then stays silent.
+        size_t lastNonZero = 0;
+        for (size_t i = 0; i < out.size(); i++)
+            if (out[i] != 0) lastNonZero = i;
+        CHECK(lastNonZero < 961 + 64);
+        CHECK(lastNonZero > 900);
+        const int fadeStep = int(kAmp / 64) + 4;  // a 64-frame gain ramp adds at most amp/64 per step
+        CHECK(MaxJump(out, 1) <= slope + fadeStep);
+        CHECK(jb.TargetMs() == 40);
+        // Resume: fade in from zero.
+        const size_t resumeAt = out.size();
+        push(1920);
+        CHECK(pop(480) == 480);
+        CHECK(std::abs(out[resumeAt]) <= int(kAmp / 32));
+        CHECK(MaxJump(out, 1, 0, resumeAt - 1) <= slope + fadeStep);
+        // Overflow: max is 100 ms = 4800 frames. The 8th push crosses it and drops the
+        // oldest audio back to the 40 ms target, splicing mid-buffer.
+        const size_t spliceAt = out.size();
+        for (int k = 0; k < 8; k++) push(480);
+        CHECK(jb.BufferedFrames() == 1920);
+        for (int k = 0; k < 4; k++) CHECK(pop(480) == 480);
+        // Two phases of one sine blended over 64 frames: at most slope + 2*amp/65 per step,
+        // far from the ~2*amp a hard splice can produce.
+        CHECK(MaxJump(out, 1, 0, spliceAt - 1) <= slope + int(2 * kAmp / 65) + 4);
+    }
+}
+
+// Amplitude of a `hz` tone in x[from..] and the RMS of what is left after removing it.
+static void FitTone(const std::vector<int16_t>& x, double rate, double hz, size_t from, double& amp, double& residual) {
+    double sc = 0, cc = 0, ss = 0, sx = 0, cx = 0;
+    for (size_t i = from; i < x.size(); i++) {
+        const double s = std::sin(6.283185307179586 * hz * double(i) / rate), c = std::cos(6.283185307179586 * hz * double(i) / rate);
+        ss += s * s;
+        cc += c * c;
+        sc += s * c;
+        sx += s * x[i];
+        cx += c * x[i];
+    }
+    const double det = ss * cc - sc * sc;
+    const double a = (sx * cc - cx * sc) / det, b = (cx * ss - sx * sc) / det;
+    amp = std::sqrt(a * a + b * b);
+    double r = 0;
+    for (size_t i = from; i < x.size(); i++) {
+        const double e = x[i] - a * std::sin(6.283185307179586 * hz * double(i) / rate) - b * std::cos(6.283185307179586 * hz * double(i) / rate);
+        r += e * e;
+    }
+    residual = std::sqrt(r / double(x.size() - from));
+}
+
+static void TestMicPreprocessor() {
+    // DC offset is removed by the 80 Hz high-pass.
+    {
+        MicPreprocessor mp;
+        mp.Reset(48000);
+        std::vector<int16_t> x(48000, 5000);
+        mp.Process(x.data(), int(x.size()), 1.0f);
+        int worst = 0;
+        for (size_t i = 43200; i < x.size(); i++) worst = std::max(worst, std::abs(int(x[i])));
+        CHECK(worst < 20);
+    }
+    // 1 kHz passes at unity; 30 Hz rumble is cut.
+    for (double hz : {1000.0, 30.0}) {
+        MicPreprocessor mp;
+        mp.Reset(48000);
+        std::vector<int16_t> x(48000);
+        for (size_t i = 0; i < x.size(); i++) x[i] = int16_t(std::lround(10000 * std::sin(6.283185307179586 * hz * double(i) / 48000)));
+        mp.Process(x.data(), int(x.size()), 1.0f);
+        double amp, residual;
+        FitTone(x, 48000, hz, 24000, amp, residual);
+        if (hz == 1000.0) {
+            CHECK(amp > 9800 && amp < 10200);
+            CHECK(residual < 50);
+        } else {
+            CHECK(amp < 1500);  // 2nd order at 80 Hz: ~-17 dB at 30 Hz
+        }
+    }
+    // Gain changes glide (~10 ms) instead of stepping.
+    {
+        MicPreprocessor mp;
+        mp.Reset(48000);
+        std::vector<int16_t> x(48000);
+        for (size_t i = 0; i < x.size(); i++) x[i] = int16_t(std::lround(10000 * std::sin(6.283185307179586 * 1000 * double(i) / 48000)));
+        mp.Process(x.data(), 24000, 1.0f);
+        mp.Process(x.data() + 24000, 24000, 0.0f);  // mute
+        CHECK(MaxJump(x, 1, 0, 1000) <= 1320);       // never steeper than the tone itself (~1309)
+        int early = 0, late = 0;
+        for (size_t i = 24000; i < 24048; i++) early = std::max(early, std::abs(int(x[i])));
+        for (size_t i = 24000 + 4800; i < x.size(); i++) late = std::max(late, std::abs(int(x[i])));
+        CHECK(early > 5000);  // still audible 1 ms after the mute: no click
+        CHECK(late < 10);     // gone after 100 ms
+        CHECK(mp.CurrentGain() < 1e-3);
+    }
+    // A 2x hot signal is soft-limited below full scale instead of clipping or wrapping.
+    {
+        MicPreprocessor mp;
+        mp.Reset(48000);
+        std::vector<int16_t> x(48000);
+        for (size_t i = 0; i < x.size(); i++) x[i] = int16_t(std::lround(30000 * std::sin(6.283185307179586 * 500 * double(i) / 48000)));
+        mp.Process(x.data(), int(x.size()), 2.0f);
+        int peak = 0;
+        for (size_t i = 4800; i < x.size(); i++) peak = std::max(peak, std::abs(int(x[i])));
+        CHECK(peak > int(0.9 * 32768));
+        CHECK(peak <= int(0.995 * 32768) + 1);
+        CHECK(MaxJump(x, 1, 0, 4800) < 6000);  // no wrap-around (+/-65535 steps)
+        // Monotonic transfer: the limiter preserves sign and order.
+        CHECK(MicPreprocessor::SoftLimit(0.5) == 0.5);
+        CHECK(MicPreprocessor::SoftLimit(2.0) > MicPreprocessor::SoftLimit(1.0));
+        CHECK(MicPreprocessor::SoftLimit(-2.0) == -MicPreprocessor::SoftLimit(2.0));
+        CHECK(MicPreprocessor::SoftLimit(100.0) <= 0.995);
+    }
+}
+
+static void TestMicResampler() {
+    // 16 kHz mono int16 -> 48 kHz.
+    {
+        MicResampler rs;
+        rs.Configure(16000, 1, false, 48000);
+        std::vector<int16_t> in(16000), out;
+        for (size_t i = 0; i < in.size(); i++) in[i] = int16_t(std::lround(16000 * std::sin(6.283185307179586 * 1000 * double(i) / 16000)));
+        for (size_t i = 0; i < in.size(); i += 160) rs.Process(in.data() + i, 160, out);  // 10 ms chunks
+        CHECK(std::abs(int(out.size()) - 48000) <= 6);
+        double amp, residual;
+        FitTone(out, 48000, 1000, 4800, amp, residual);
+        CHECK(amp > 15200 && amp < 16400);
+        CHECK(residual < 300);
+    }
+    // 44.1 kHz stereo float -> 48 kHz mono.
+    {
+        MicResampler rs;
+        rs.Configure(44100, 2, true, 48000);
+        std::vector<float> in(44100 * 2);
+        for (size_t i = 0; i < 44100; i++) in[2 * i] = in[2 * i + 1] = float(0.5 * std::sin(6.283185307179586 * 1000 * double(i) / 44100));
+        std::vector<int16_t> out;
+        for (size_t i = 0; i < 44100; i += 441) rs.Process(in.data() + i * 2, 441, out);
+        CHECK(std::abs(int(out.size()) - 48000) <= 6);
+        double amp, residual;
+        FitTone(out, 48000, 1000, 4800, amp, residual);
+        CHECK(amp > 0.95 * 16384 && amp < 1.03 * 16384);
+        CHECK(residual < 300);
+    }
+    // 48 kHz -> 16 kHz: a 15 kHz tone (above the new Nyquist) is attenuated, not aliased at full level.
+    {
+        MicResampler rs;
+        rs.Configure(48000, 1, false, 16000);
+        std::vector<int16_t> in(48000), out;
+        for (size_t i = 0; i < in.size(); i++) in[i] = int16_t(std::lround(16000 * std::sin(6.283185307179586 * 15000 * double(i) / 48000)));
+        rs.Process(in.data(), int(in.size()), out);
+        CHECK(std::abs(int(out.size()) - 16000) <= 4);
+        double rms = 0;
+        for (size_t i = 1600; i < out.size(); i++) rms += double(out[i]) * out[i];
+        rms = std::sqrt(rms / double(out.size() - 1600));
+        CHECK(rms < 0.25 * 16000 / std::sqrt(2.0));
+    }
+    // Same rate, mono int16: bit-exact passthrough.
+    {
+        MicResampler rs;
+        rs.Configure(48000, 1, false, 48000);
+        const int16_t in[5] = {1, -2, 3, 32767, -32768};
+        std::vector<int16_t> out;
+        rs.Process(in, 5, out);
+        CHECK(out.size() == 5 && std::memcmp(out.data(), in, sizeof(in)) == 0);
+    }
+}
+
+static void TestSpscRing() {
+    SpscRing<int> ring(6);  // rounds up to 8
+    CHECK(ring.Capacity() == 8);
+    int buf[16];
+    int next = 0, expect = 0;
+    auto write = [&](int n) {
+        int src[16];
+        for (int i = 0; i < n; i++) src[i] = next++;
+        return ring.Write(src, size_t(n));
+    };
+    CHECK(write(5) == 5);
+    CHECK(ring.Read(buf, 3) == 3);
+    for (int i = 0; i < 3; i++) CHECK(buf[i] == expect++);
+    CHECK(write(5) == 5);  // wraps around the end
+    CHECK(ring.Available() == 7);
+    CHECK(ring.Read(buf, 16) == 7);
+    bool ok = true;
+    for (int i = 0; i < 7; i++) ok &= buf[i] == expect++;
+    CHECK(ok);
+    CHECK(ring.Dropped() == 0);
+    // Overflow: only what fits is written; the rest is counted.
+    CHECK(write(10) == 8);
+    CHECK(ring.Dropped() == 2);
+    CHECK(ring.Read(buf, 16) == 8);
+    ok = true;
+    for (int i = 0; i < 8; i++) ok &= buf[i] == expect++;
+    CHECK(ok);
+    ring.Clear();
+    CHECK(ring.Available() == 0 && ring.Dropped() == 0);
+
+    // Two threads: values arrive strictly increasing; read + dropped == written.
+    SpscRing<int> r2(1024);
+    constexpr int kTotal = 2'000'000;
+    std::atomic<bool> done{false};
+    std::thread producer([&] {
+        int src[100];
+        for (int v = 0; v < kTotal;) {
+            const int n = std::min(100, kTotal - v);
+            for (int i = 0; i < n; i++) src[i] = v + i;
+            r2.Write(src, size_t(n));
+            v += n;
+        }
+        done = true;
+    });
+    size_t got = 0;
+    int last = -1;
+    bool increasing = true;
+    int dst[256];
+    for (;;) {
+        const bool finished = done.load();
+        const size_t n = r2.Read(dst, 256);
+        for (size_t i = 0; i < n; i++) {
+            increasing &= dst[i] > last;
+            last = dst[i];
+        }
+        got += n;
+        if (finished && n == 0) break;
+    }
+    producer.join();
+    CHECK(increasing);
+    CHECK(got + r2.Dropped() == size_t(kTotal));
+}
+
+static void TestAudioReorder() {
+    const uint8_t payload[3] = {1, 2, 3};
+    std::vector<ReorderedAudioPacket> ready;
+    auto seqs = [&] {
+        std::vector<int64_t> s;  // PLC as negative
+        for (const auto& p : ready) s.push_back(p.isPlc ? -int64_t(p.sequence) : int64_t(p.sequence));
+        ready.clear();
+        return s;
+    };
+    using V = std::vector<int64_t>;
+    // In order: each packet comes out immediately.
+    {
+        AudioReorderBuffer rb;
+        for (uint32_t s = 100; s < 105; s++) {
+            rb.Push(s, 480, payload, 3, ready);
+            CHECK(ready.size() == 1 && ready[0].sequence == s && !ready[0].isPlc && ready[0].opus.size() == 3);
+            ready.clear();
+        }
+    }
+    // One packet late (11 before 10): held, then both in order, no PLC.
+    {
+        AudioReorderBuffer rb;
+        rb.Push(9, 480, payload, 3, ready);
+        rb.Push(11, 480, payload, 3, ready);
+        rb.Push(10, 480, payload, 3, ready);
+        rb.Push(12, 480, payload, 3, ready);
+        CHECK(seqs() == V({9, 10, 11, 12}));
+    }
+    // Two reorders in a row (pairs swapped twice) with the default depth, and a packet
+    // two slots late with depth 3: all recovered without PLC.
+    {
+        AudioReorderBuffer rb;
+        for (uint32_t s : {1u, 3u, 2u, 5u, 4u, 6u}) rb.Push(s, 480, payload, 3, ready);
+        CHECK(seqs() == V({1, 2, 3, 4, 5, 6}));
+        AudioReorderBuffer deep(3);
+        for (uint32_t s : {1u, 3u, 4u, 2u, 5u}) deep.Push(s, 480, payload, 3, ready);
+        CHECK(seqs() == V({1, 2, 3, 4, 5}));
+    }
+    // A real loss: once the hold span is full, the gap is concealed and play continues.
+    {
+        AudioReorderBuffer rb;
+        rb.Push(1, 960, payload, 3, ready);
+        rb.Push(3, 960, payload, 3, ready);  // 2 missing, hold
+        CHECK(seqs() == V({1}));
+        rb.Push(4, 960, payload, 3, ready);  // span reached: PLC 2, then 3, 4
+        CHECK(ready.size() == 3 && ready[0].isPlc && ready[0].frameSamples == 960);
+        CHECK(seqs() == V({-2, 3, 4}));
+        rb.Push(2, 960, payload, 3, ready);  // too late now: dropped
+        CHECK(seqs().empty());
+    }
+    // Duplicates (of played and of held packets) are suppressed.
+    {
+        AudioReorderBuffer rb;
+        rb.Push(5, 480, payload, 3, ready);
+        rb.Push(5, 480, payload, 3, ready);
+        rb.Push(7, 480, payload, 3, ready);
+        rb.Push(7, 480, payload, 3, ready);
+        rb.Push(6, 480, payload, 3, ready);
+        rb.Push(6, 480, payload, 3, ready);
+        CHECK(seqs() == V({5, 6, 7}));
+        CHECK(rb.HeldCount() == 0);
+    }
+    // Stream restart (sequence jumps far back or forward) resyncs instead of stalling.
+    {
+        AudioReorderBuffer rb;
+        rb.Push(10000, 480, payload, 3, ready);
+        rb.Push(10002, 480, payload, 3, ready);  // held
+        rb.Push(0, 480, payload, 3, ready);      // sender restarted
+        rb.Push(1, 480, payload, 3, ready);
+        CHECK(seqs() == V({10000, 0, 1}));
+        CHECK(rb.HeldCount() == 0);
+        rb.Push(5000, 480, payload, 3, ready);  // far forward
+        rb.Push(5001, 480, payload, 3, ready);
+        CHECK(seqs() == V({5000, 5001}));
+        // Sequence wrap-around is just "next".
+        AudioReorderBuffer wrap;
+        wrap.Push(0xFFFFFFFFu, 480, payload, 3, ready);
+        wrap.Push(1, 480, payload, 3, ready);
+        wrap.Push(0, 480, payload, 3, ready);
+        CHECK(seqs() == V({0xFFFFFFFFll, 0, 1}));
+        rb.Reset();
+        rb.Push(42, 480, payload, 3, ready);
+        CHECK(seqs() == V({42}));
+    }
+    // A long burst of loss: PLC is capped, then playback skips to what is held.
+    {
+        AudioReorderBuffer rb(2, 5);
+        rb.Push(0, 480, payload, 3, ready);
+        rb.Push(20, 480, payload, 3, ready);
+        const V s = seqs();
+        int plc = 0;
+        for (int64_t v : s) plc += v < 0 ? 1 : 0;
+        CHECK(plc == 5);
+        CHECK(!s.empty() && s.back() == 20);
+        CHECK(rb.NextSequence() == 21);
+    }
+}
+
+#ifdef RC_TEST_RNNOISE
+static void TestRnnoise() {
+    DenoiseState* st = rnnoise_create(nullptr);
+    CHECK(st != nullptr);
+    if (!st) return;
+    CHECK(rnnoise_get_frame_size() == 480);
+    float in[480], out[480];
+    std::mt19937 rng(3);
+    std::normal_distribution<float> noise(0, 2000);
+    double inE = 0, outE = 0;
+    for (int f = 0; f < 200; f++) {
+        for (float& v : in) v = noise(rng);
+        const float vad = rnnoise_process_frame(st, out, in);
+        CHECK(vad >= 0.f && vad <= 1.f);
+        if (f >= 100)
+            for (int i = 0; i < 480; i++) {
+                inE += double(in[i]) * in[i];
+                outE += double(out[i]) * out[i];
+            }
+    }
+    CHECK(outE < 0.5 * inE);  // stationary white noise is suppressed
+    rnnoise_destroy(st);
+}
+#endif
 
 // Reordering: parity first must not lose the frame's flags; pacing spreads a frame out.
 static void TestVideoReassemblyOrder() {
@@ -738,6 +1280,15 @@ int main() {
     TestDiscovery();
     TestSubnetHosts();
     TestAudio();
+    TestAudioEncoderConfig();
+    TestJitterBufferSmooth();
+    TestMicPreprocessor();
+    TestMicResampler();
+    TestSpscRing();
+    TestAudioReorder();
+#ifdef RC_TEST_RNNOISE
+    TestRnnoise();
+#endif
     TestIdentity();
     TestVideoReassemblyOrder();
     TestPacing();

@@ -142,6 +142,7 @@ if ($Skip -notcontains 'pc') {
         'OpenVR.txt'           = 'third_party\openvr\LICENSE'
         'OpenXR.txt'           = 'third_party\openxr\LICENSE'
         'Opus.txt'             = 'third_party\opus\COPYING'
+        'RNNoise.txt'          = 'third_party\rnnoise\COPYING'
         'WebView2.txt'         = 'third_party\webview2\LICENSE.txt'
         'SimpleAudioSample.txt' = 'pc\audio-driver\LICENSE.ms-pl'
     }

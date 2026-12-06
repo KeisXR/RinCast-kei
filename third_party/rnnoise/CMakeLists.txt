@@ -1,5 +1,7 @@
 # RNNoise 0.2 (BSD-3-Clause) as a static library. Not linked into rincast-core:
-# the ~5 MB of model weights belong only in the PC streamer (and opt-in tests).
+# the built-in model weights belong only in the PC streamer (and opt-in tests),
+# not in the headset APK. Use: add_subdirectory(.../third_party/rnnoise) and
+# target_link_libraries(<target> PRIVATE rnnoise).
 #
 # Portable build: no x86 run-time CPU detection (its opus_select_arch() would
 # collide with libopus). x86-64 uses the SSE2 kernels (baseline on every x64

@@ -89,6 +89,7 @@ static int MicTest(audio::DeviceSet set) {
     const UINT rate = inf->nSamplesPerSec, ch = inf->nChannels;
 
     MicPlayer player;
+    player.SetNoiseSuppression(false);  // RNNoise treats a pure sine as steady noise
     if (!player.Start(names.micFeed, names.mic)) return 4;
     rc::AudioEncoder enc;
     enc.Init(48000, 1, 48000, true);

@@ -1024,6 +1024,7 @@ bool PageGeneral(Ui& ui, const Rect& body) {
     }
     changed |= CheckRow(ui, l, "menu-switch", Tr("general.menuSwitch"), s.menuSwitchesMode, Tr("general.menuSwitchHint"));
     changed |= CheckRow(ui, l, "freeze-hands", Tr("general.freezeHands"), s.freezeHandsOnDesktop, Tr("general.freezeHandsHint"));
+    changed |= CheckRow(ui, l, "stats-sticks", Tr("general.statsSticks"), s.statsSticks, Tr("general.statsSticksHint"));
     Section(ui, l, Tr("general.screenshots"));
     changed |= CheckRow(ui, l, "autosend", Tr("general.autoSaveToPc"), s.autoSendScreenshots, Tr("general.autoSaveToPcHint"));
     // SteamVR's play space; on the VR quality page there's no room. (PICO always uses the
@@ -1688,11 +1689,7 @@ void BuildVrOverlay(Ui& ui, const Rect& r) {
         else app.LaunchSteamVr();
     }
     if (b.Add(ui, "recenter", Tr("btn.recenter"))) app.Recenter();
-    if (b.Add(ui, "stats", app.Settings().showStats ? Tr("vrOverlay.hidePerf") : Tr("vrOverlay.showPerf"))) {
-        app.Settings().showStats = !app.Settings().showStats;
-        app.SaveSettings();
-        app.ToggleWindow("stats", app.Settings().showStats);
-    }
+    if (b.Add(ui, "stats", app.Settings().showStats ? Tr("vrOverlay.hidePerf") : Tr("vrOverlay.showPerf"))) app.ToggleStats();
     const bool armed = ui.Time() - g_disconnectArmed < 4.f;
     const Rect dis{r.Right() - pad - 180, r.y + 88, 180, 54};
     if (ui.Button("disconnect", dis, armed ? Tr("btn.pressAgain") : Tr("btn.disconnect"), nullptr, armed ? ButtonStyle::Danger : ButtonStyle::Secondary)) {

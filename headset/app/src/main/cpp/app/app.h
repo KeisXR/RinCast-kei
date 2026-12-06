@@ -138,6 +138,8 @@ class App {
     void ApplyAccessibility();
     void ToggleWindow(const std::string& id, bool show);
     void ToggleWindow(const std::string& id) { ToggleWindow(id, !IsVisible(id)); }
+    // The performance overlay on or off, remembered (Settings().showStats).
+    void ToggleStats();
     bool IsVisible(const std::string& id);
     // All monitors at once (the dock's Desktop button). Which ones are shown among them stays
     // as chosen (SetMonitorShown).
@@ -402,6 +404,7 @@ class App {
     bool m_requestedStorage = false;  // asked for the storage permission this session
     float m_abHeld = 0;
     float m_gripsHeld = 0;  // both grips, for the keyboard
+    float m_sticksHeld = 0;  // both thumbsticks held in, for the performance overlay
     std::string m_spokenProblem;
     Vec3 m_smoothDir[2];
     void ReconnectTick();

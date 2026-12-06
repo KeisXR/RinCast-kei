@@ -42,6 +42,7 @@ class MicDenoiser {
     std::vector<float> m_dry;      // kDelayFrames frames of input, oldest first
     float m_mix = 0;               // 0 = untouched, 1 = denoised
     bool m_primed = false;         // m_mix holds a real value (false after Reset)
+    bool m_flowing = false;        // handing back processed audio (not the initial silence)
 };
 
 }  // namespace rcs

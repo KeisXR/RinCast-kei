@@ -30,7 +30,7 @@ bool AudioEncoder::Init(const AudioEncoderConfig& cfg) {
     }
     opus_encoder_ctl(m_enc, OPUS_SET_BITRATE(cfg.bitrate));
     opus_encoder_ctl(m_enc, OPUS_SET_COMPLEXITY(std::clamp(cfg.complexity, 0, 10)));
-    opus_encoder_ctl(m_enc, OPUS_SET_SIGNAL(cfg.voice ? OPUS_SIGNAL_VOICE : OPUS_SIGNAL_AUTO));
+    opus_encoder_ctl(m_enc, OPUS_SET_SIGNAL(cfg.voice ? OPUS_SIGNAL_VOICE : OPUS_AUTO));
     opus_encoder_ctl(m_enc, OPUS_SET_INBAND_FEC(cfg.inbandFec && !cfg.lowDelay ? 1 : 0));
     opus_encoder_ctl(m_enc, OPUS_SET_PACKET_LOSS_PERC(std::clamp(cfg.packetLossPerc, 0, 100)));
     return true;

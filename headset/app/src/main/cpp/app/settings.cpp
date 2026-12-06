@@ -133,6 +133,7 @@ json HeadsetSettings::ToJson() const {
             {"menuSwitchesMode", menuSwitchesMode},
             {"freezeHandsOnDesktop", freezeHandsOnDesktop},
             {"showStats", showStats},
+            {"statsSticks", statsSticks},
             {"uiScale", uiScale},
             {"highContrast", highContrast},
             {"uiSounds", uiSounds},
@@ -235,6 +236,7 @@ void HeadsetSettings::FromJson(const json& j) {
     get("menuSwitchesMode", menuSwitchesMode);
     get("freezeHandsOnDesktop", freezeHandsOnDesktop);
     get("showStats", showStats);
+    get("statsSticks", statsSticks);
     get("uiScale", uiScale);
     get("highContrast", highContrast);
     get("uiSounds", uiSounds);

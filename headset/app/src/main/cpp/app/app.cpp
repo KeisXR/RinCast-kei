@@ -1037,6 +1037,12 @@ void App::ToggleWindow(const std::string& id, bool show) {
     if (id == "vr-overlay") m_vrOverlay = show && m_mode == Mode::Vr;
 }
 
+void App::ToggleStats() {
+    m_settings.showStats = !m_settings.showStats;
+    SaveSettings();
+    ToggleWindow("stats", m_settings.showStats && m_mode != Mode::Home);
+}
+
 void App::ShowMonitors(bool show) {
     m_monitorsVisible = show;
     for (auto& [slot, ds] : m_desktopStreams)
@@ -1505,6 +1511,8 @@ void App::EnterMode(Mode m) {
             break;
         case Mode::Vr:
             for (auto& w : m_windows.All()) w->visible = false;
+            // The performance overlay stays if it's on: it's in a game that it's wanted most.
+            if (m_settings.showStats) ToggleWindow("stats", true);
             // Free bandwidth for the game.
             m_client.SendControl({{"type", rc::msg::kStopDesktop}});
             for (const auto& c : m_companionSlots)
@@ -2957,6 +2965,22 @@ void App::UpdateInput(const FrameState& frame, float dt) {
             } else {
                 screens::ToggleMenu(*this);
             }
+        }
+    }
+
+    // Both thumbsticks held in: the performance overlay on or off, in a game too (which sees the
+    // clicks as well; holding them a moment keeps a quick press in a game from toggling it).
+    {
+        const HandInput& left = m_input.Hand(0);
+        const HandInput& right = m_input.Hand(1);
+        const bool both = m_settings.statsSticks && left.active && right.active && !left.isHand && !right.isHand &&
+                          left.thumbstickClick && right.thumbstickClick;
+        const float before = m_sticksHeld;
+        m_sticksHeld = both ? m_sticksHeld + dt : 0.f;
+        if (before < 0.4f && m_sticksHeld >= 0.4f && (m_mode == Mode::Vr || m_mode == Mode::Desktop)) {
+            ToggleStats();
+            if (m_settings.haptics)
+                for (int h = 0; h < 2; h++) m_input.Vibrate(h, 0.3f, 0.03f);
         }
     }
 

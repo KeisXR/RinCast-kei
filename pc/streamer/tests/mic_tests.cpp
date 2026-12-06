@@ -84,13 +84,37 @@ static void TestNoiseIsAttenuated() {
     Check(db > 6, "steady white noise drops by more than 6 dB");
 }
 
+// Something RNNoise takes for a voice: harmonics of a wandering 100-200 Hz pitch, swelling
+// three times a second, over a little noise.
+static std::vector<int16_t> Voice(int samples) {
+    std::vector<int16_t> out(samples);
+    uint32_t seed = 1;
+    auto rnd = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return double((seed >> 8) & 0xffff) / 32768.0 - 1.0;
+    };
+    const double pi = 3.14159265358979;
+    double phase = 0, f0 = 140;
+    for (int i = 0; i < samples; i++) {
+        f0 = std::clamp(f0 + rnd() * 2, 100.0, 200.0);
+        phase += f0 / 48000.0;
+        double v = 0;
+        for (int k = 1; k * f0 < 4000; k++) v += std::sin(2 * pi * k * phase) / k;
+        const double swell = 0.5 + 0.5 * std::sin(2 * pi * 3.0 * i / 48000.0);
+        out[i] = int16_t(std::clamp(6000 * v * swell + 300 * rnd(), -32768.0, 32767.0));
+    }
+    return out;
+}
+
 // The untouched signal must line up with RNNoise's output, or the on/off crossfade would
-// blend two copies of the voice 10-20 ms apart. RNNoise only scales each frequency bin by a
-// real gain, so its output still correlates best with the input at its own delay.
+// blend two copies of the voice 10-20 ms apart. RNNoise scales each frequency bin by a real
+// gain, so a voice it keeps correlates best with the input at its delay (its DC filter
+// may shift that by a sample).
 static void TestDryLinesUpWithWet() {
-    const auto in = Noise(kFrame * 200, 12000, 777);
+    const auto in = Voice(48000 * 3);
     const auto on = Run(in, kFrame, [](size_t) { return true; });
-    const size_t from = kFrame * 50;
+    const size_t from = 48000;
+    const double keptDb = 20 * std::log10(Rms(on, from) / Rms(in, from));
     int best = -1;
     double bestCorr = 0;
     for (int lag = 0; lag <= 3 * kFrame; lag++) {
@@ -98,8 +122,9 @@ static void TestDryLinesUpWithWet() {
         for (size_t i = from; i < on.size(); i++) c += double(on[i]) * in[i - lag];
         if (best < 0 || c > bestCorr) best = lag, bestCorr = c;
     }
-    std::printf("RNNoise delay: %d samples (dry path: %d)\n", best, kDelay);
-    Check(best == kDelay, "the dry path is delayed exactly as much as RNNoise's output");
+    std::printf("voice: %.1f dB through, RNNoise delay %d samples (dry path: %d)\n", keptDb, best, kDelay);
+    Check(keptDb > -3, "a voice comes through");
+    Check(std::abs(best - kDelay) <= 2, "the dry path is delayed as much as RNNoise's output");
 }
 
 // Switching on and off while audio flows: every sample lies between the always-on and the
@@ -133,12 +158,12 @@ static void TestLiveToggle() {
 static void TestOddSizes() {
     const auto in = Noise(kFrame * 60, 8000, 5);
     const auto off = Run(in, 300, [](size_t) { return false; });
-    // 300-sample calls: the first frame completes in the second call, so 300 + (600 - 480)
-    // samples of silence lead; after that the stream is the input, delayed.
-    size_t lead = 0;
-    while (lead < off.size() && off[lead] == 0) lead++;
-    bool same = lead > size_t(kDelay);
-    for (size_t i = lead; i < off.size() && same; i++) same = off[i] == in[i - (lead - kDelay) - kDelay];
+    // 300-sample calls: output starts once 300 + 479 processed samples wait, which is in
+    // the 4th call (1200 in, 960 processed). The first three calls are silence, and after
+    // that it is the input, delayed like whole frames are, without a hole.
+    const size_t lead = 3 * 300 + kDelay;
+    bool same = true;
+    for (size_t i = 0; i < off.size(); i++) same &= off[i] == (i < lead ? 0 : in[i - lead]);
     Check(same, "calls of any size come out as one continuous stream");
 }
 

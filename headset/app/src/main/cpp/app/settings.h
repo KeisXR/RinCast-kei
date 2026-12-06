@@ -97,6 +97,7 @@ struct HeadsetSettings {
     bool menuSwitchesMode = true;       // left menu twice: straight between the game and the desktop
     bool freezeHandsOnDesktop = true;   // the game's hands stay where they were while on the desktop
     bool showStats = false;
+    bool statsSticks = true;            // both thumbsticks held in: the performance overlay on or off
     float uiScale = 1.0f;               // window size: 1, 1.25 or 1.5
     bool highContrast = false;
     bool uiSounds = true;
