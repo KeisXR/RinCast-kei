@@ -125,7 +125,8 @@ if ($Skip -notcontains 'pc') {
     }
     New-Item -ItemType Directory -Force $stage | Out-Null
     $bin = Join-Path $build "pc\bin\$Config"
-    $items = @('RinCast Streamer.exe', 'rincast-audio-setup.exe', 'ui', 'driver')
+    # RinCast Helper is in every package but stays off until it's turned on in RinCast Streamer.
+    $items = @('RinCast Streamer.exe', 'RinCast Helper.exe', 'rincast-audio-setup.exe', 'ui', 'driver')
     # Only when asked for: an older build folder may still hold a runtime from before.
     if ($OpenXR -and (Test-Path "$bin\openxr")) { $items += 'openxr' }
     foreach ($item in $items) { Copy-Replacing (Join-Path $bin $item) $stage }
@@ -141,6 +142,7 @@ if ($Skip -notcontains 'pc') {
         'OpenVR.txt'           = 'third_party\openvr\LICENSE'
         'OpenXR.txt'           = 'third_party\openxr\LICENSE'
         'Opus.txt'             = 'third_party\opus\COPYING'
+        'RNNoise.txt'          = 'third_party\rnnoise\COPYING'
         'WebView2.txt'         = 'third_party\webview2\LICENSE.txt'
         'SimpleAudioSample.txt' = 'pc\audio-driver\LICENSE.ms-pl'
     }
@@ -240,6 +242,7 @@ if ($Skip -notcontains 'server') {
 if ($Package) {
     Step "Release package $version"
     if (-not (Test-Path "$stage\RinCast Streamer.exe")) { throw "$stage has no streamer. Don't skip pc when packaging." }
+    if (-not (Test-Path "$stage\RinCast Helper.exe")) { throw "$stage has no RinCast Helper.exe. Build pc again." }
 
     $cer = @(Get-ChildItem $stage -Recurse -File -Filter '*.cer')
     if ($cer) { throw "Refusing to package a test certificate: $($cer.FullName -join ', ')" }

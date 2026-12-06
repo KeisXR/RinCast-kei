@@ -192,6 +192,7 @@ function commitSetting(el) {
     }
     if (state) state.settings = r.settings;
     renderDependents();
+    renderAdminHelper();
     renderAudio();
     drawSpark();
   });
@@ -630,6 +631,7 @@ function renderDependents() {
   setOff($("#twoPassRow"), !tunable);
   setOff($("#playOnPcRow"), !state.settings.streamAudio);
   setOff($("#micRow"), state.settings.audioDevices === "system");
+  setOff($("#micNsRow"), state.settings.audioDevices === "system" || !state.settings.micPassthrough);
 }
 
 // Steam's devices come with Steam, under Valve's terms: the user accepts those here
@@ -761,6 +763,42 @@ function renderFirewall() {
   $("#publicNote").textContent = fw.publicUnguarded ? t("general.publicNoteUnguarded") : t("general.publicNoteOpen");
 }
 $("#allowPublic").addEventListener("change", (e) => choosePublicNetworks(e.target.checked));
+
+// RinCast Helper is a Windows service with system rights, so turning it on asks
+// first and says what that means. Turning it off doesn't need convincing.
+async function chooseAdminHelper(on) {
+  if (on) {
+    const yes = await confirmAction(t("confirm.adminHelper.title"), t("confirm.adminHelper.text"), t("misc.turnOnHelper"));
+    if (!yes) {
+      renderAdminHelper();
+      return;
+    }
+  }
+  toast(t("toast.acceptPrompt"));
+  const r = await request({ type: "setAdminHelper", on }, 90000);
+  if (r.adminHelper && state) state.system.adminHelper = r.adminHelper;
+  if (r.ok) toast(t(on ? "toast.adminHelperOn" : "toast.adminHelperOff"));
+  else if (r.code === 3) showError(t("err.adminHelperFolder"));
+  else if (r.code === -1) showError(t("err.adminHelperCancelled"));
+  else if (r.code === undefined) showError(r.error || t("err.noResponse"));
+  else showError(t("err.adminHelper", { code: r.code }));
+  renderAdminHelper();
+  await request({ type: "getState" });
+  renderAdminHelper();
+}
+
+function renderAdminHelper() {
+  const h = state.system.adminHelper || {};
+  const row = $("#adminHelperRow");
+  row.hidden = !h.available;
+  if (!h.available) return;
+  $("#adminHelper").checked = !!h.installed;
+  // Without mouse and keyboard it has nothing to do, but it can always be turned off.
+  setOff(row, !state.settings.desktopInput && !h.installed);
+  $("#adminHelperNote").textContent = !h.installed ? t("devices.adminHelperHint")
+    : h.running ? t("devices.adminHelperOn") : t("devices.adminHelperStopped");
+}
+$("#adminHelper").addEventListener("change", (e) => chooseAdminHelper(e.target.checked));
 
 async function registerDriver() {
   const r = await request({ type: "registerSteamVrDriver" });
@@ -931,6 +969,7 @@ function renderAll() {
   renderHome();
   renderStatus();
   renderFirewall();
+  renderAdminHelper();
   renderDependents();
   renderAudio();
   renderVr();
@@ -952,12 +991,12 @@ function mock(msg) {
   const audio = { speaker: false, microphone: false, microphoneFeed: false, steam: { speaker: !(demo === "problem"), microphone: !(demo === "problem") }, active: demo === "problem" ? {} : { speaker: "steam", microphone: "steam" } };
   const base = mock.base ||= {
     type: "state", version: "1.0.0", downloadUrl: "https://rincast.com/#download", downloadSite: "rincast.com",
-    settings: { pcName: "Studio PC", codec: "auto", tenBit: false, vrBitrateMbps: 200, desktopBitrateMbps: 40, adaptiveBitrate: true, fecPercent: 5, foveatedEncoding: true, adaptiveQuantization: true, twoPassEncoding: false, desktopMaxHeight: 0, streamAudio: true, playOnPcToo: false, micPassthrough: true, switchDefaultAudio: true, audioDevices: "auto", autoRegisterSteamVrDriver: true, requireApproval: true, desktopInput: true, startWithWindows: true, preventSleep: true, cloudUrl: "https://rincast.com", allowRemote: true,
+    settings: { pcName: "Studio PC", codec: "auto", tenBit: false, vrBitrateMbps: 200, desktopBitrateMbps: 40, adaptiveBitrate: true, fecPercent: 5, foveatedEncoding: true, adaptiveQuantization: true, twoPassEncoding: false, desktopMaxHeight: 0, streamAudio: true, playOnPcToo: false, micPassthrough: true, micNoiseSuppression: true, switchDefaultAudio: true, audioDevices: "auto", autoRegisterSteamVrDriver: true, requireApproval: true, desktopInput: true, startWithWindows: true, preventSleep: true, cloudUrl: "https://rincast.com", allowRemote: true,
       trustedDevices: none ? [] : [{ id: "q3", name: "Quest 3", model: "Meta Quest 3", lastSeen: Date.now() / 1000 }] },
     cloud: demo === "signedout" || demo === "firstrun" ? { signedIn: false } : { signedIn: true, userName: "Sam", email: "sam@example.com", status: demo === "problem" ? "error" : "online", error: demo === "problem" ? "The server didn't answer." : "", allowRemote: true },
     system: { gpu: demo === "problem" ? "Microsoft Basic Display Adapter" : "NVIDIA GeForce RTX 5070 Ti", port: 38711, addresses: ["192.168.1.20"], vpnAddresses: demo === "vpn" ? [{ name: "Tailscale", address: "100.101.102.103" }] : [], firewall: { otherNetworksOpen: demo !== "problem", publicInUse: demo === "public", publicAllowed: false, publicUnguarded: false }, encoder: demo === "problem" ? {} : { backend: "nvenc", h264: true, hevc: true, av1: true, hevc10: true },
       steamvr: { installed: true, running: false, driverRegistered: demo !== "problem" }, openxr: { rincastAvailable: false, rincastActive: false, steamvrActive: true },
-      audioDriver: audio },
+      audioDriver: audio, adminHelper: { available: true, installed: false, running: false, connected: false } },
     session: demo === "connected" || demo === "lowbandwidth" ? { deviceName: "Quest 3", model: "Meta Quest 3", address: "192.168.1.42", remote: demo === "lowbandwidth", connectedSeconds: 1460, rttMs: demo === "lowbandwidth" ? 42.6 : 3.4, vrState: "running", vrApp: "Half-Life: Alyx",
       headsetBitrateMbps: 0, headsetCodec: "auto", vr: { fps: demo === "lowbandwidth" ? 45 : 90, encodeMs: 3.1, mbps: demo === "lowbandwidth" ? 7 : 182, codec: "HEVC", eyeWidth: 1536, eyeHeight: 1632, refreshRate: 90, latencyMs: demo === "lowbandwidth" ? 96 : 38 }, desktop: [],
       client: { latencyStages: demo === "lowbandwidth" ? { uplink: 21.3, game: 12.1, encoderWait: 0.7, encode: 4.4, downlink: 41.8, decode: 4.6, nextFrame: 3.1, compositor: 8 } : { uplink: 1.7, game: 11.4, encoderWait: 0.6, encode: 4.1, downlink: 5.3, decode: 4.2, nextFrame: 2.9, compositor: 7.8 } } } : null,
@@ -966,6 +1005,7 @@ function mock(msg) {
   };
   setTimeout(() => {
     if (msg.type === "getState") receive({ ...base, requestId: msg.requestId });
+    else if (msg.type === "setAdminHelper") { Object.assign(base.system.adminHelper, { installed: msg.on, running: msg.on, connected: msg.on }); receive({ type: "reply", requestId: msg.requestId, ok: true, code: 0, adminHelper: base.system.adminHelper }); }
     else if (msg.type === "setSettings") { Object.assign(base.settings, msg.settings); receive({ type: "reply", requestId: msg.requestId, ok: true, settings: base.settings }); }
     else if (msg.requestId) receive({ type: "reply", requestId: msg.requestId, ok: true, settings: base.settings });
   }, 30);

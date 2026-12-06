@@ -1,6 +1,8 @@
 #include "rc/socket.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstring>
 
 #include "rc/platform.h"
@@ -615,6 +617,58 @@ int UdpSocket::RecvFrom(void* buffer, size_t capacity, NetAddress& from, int tim
     }
     if (!FromSockaddr(reinterpret_cast<sockaddr*>(&addr), from)) return 0;
     return int(n);
+}
+
+int UdpSocket::RecvBatch(uint8_t* buffers, size_t stride, size_t* sizes, NetAddress* from, int maxCount,
+                         int timeoutMs) {
+    if (!IsOpen()) return -1;
+    const int count = std::min(maxCount, kMaxBatch);
+    if (count <= 0) return 0;
+#ifdef __linux__  // Linux and Android
+    pollfd pfd{};
+    pfd.fd = m_socket;
+    pfd.events = POLLIN;
+    const int r = poll(&pfd, 1, timeoutMs);
+    if (r == 0) return 0;
+    if (r < 0) return -1;
+    mmsghdr msgs[kMaxBatch];
+    iovec iov[kMaxBatch];
+    sockaddr_storage addrs[kMaxBatch];
+    for (int i = 0; i < count; i++) {
+        iov[i].iov_base = buffers + size_t(i) * stride;
+        iov[i].iov_len = stride;
+        msgs[i] = {};
+        msgs[i].msg_hdr.msg_name = &addrs[i];
+        msgs[i].msg_hdr.msg_namelen = sizeof(addrs[i]);
+        msgs[i].msg_hdr.msg_iov = &iov[i];
+        msgs[i].msg_hdr.msg_iovlen = 1;
+    }
+    const int got = recvmmsg(m_socket, msgs, unsigned(count), MSG_DONTWAIT, nullptr);
+    if (got < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+        return IsOpen() ? 0 : -1;
+    }
+    int out = 0;
+    for (int i = 0; i < got; i++) {
+        NetAddress a;
+        if (!FromSockaddr(reinterpret_cast<sockaddr*>(&addrs[i]), a)) continue;
+        const size_t n = msgs[i].msg_len;
+        if (out != i) std::memmove(buffers + size_t(out) * stride, buffers + size_t(i) * stride, n);
+        sizes[out] = n;
+        from[out] = a;
+        out++;
+    }
+    return out;
+#else
+    int out = 0;
+    for (; out < count; out++) {
+        const int n = RecvFrom(buffers + size_t(out) * stride, stride, from[out], out == 0 ? timeoutMs : 0);
+        if (n < 0) return out ? out : -1;
+        if (n == 0) break;  // nothing (more) queued
+        sizes[out] = size_t(n);
+    }
+    return out;
+#endif
 }
 
 uint16_t UdpSocket::LocalPort() const {

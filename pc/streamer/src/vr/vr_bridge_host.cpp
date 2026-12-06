@@ -281,16 +281,35 @@ void VrBridgeHost::Recenter() {
 }
 
 void VrBridgeHost::ShiftVsync(int64_t shiftNs) {
+    // Don't let an in-flight shift fight a CatchUpVr slip.
+    if (m_pendingSlipNs.load() > 0) return;
     const double s = std::clamp(double(shiftNs), -10e6, 10e6);
-    // Proportional for the offset, integral for the drift; settles in a few seconds.
+    // Proportional for the offset, gentle integral for real PC-vs-headset crystal drift
+    // (capped at +/-300 ppm = +/-0.3 ms/s so a one-time phase step or margin change cannot
+    // wind up the integrator and drive frames across a latch during slip blind windows).
     m_pendingShiftNs.fetch_add(0.5 * s);
-    m_driftNsPerS = std::clamp(m_driftNsPerS.load() + 0.2 * s, -2e6, 2e6);
+    double prev = m_driftNsPerS.load();
+    double next;
+    do {
+        next = std::clamp(prev + 0.04 * s, -300'000.0, 300'000.0);
+    } while (!m_driftNsPerS.compare_exchange_weak(prev, next));
 }
 
 void VrBridgeHost::SlipVsync(int64_t slipNs) {
     if (slipNs <= 0) return;
+    m_pendingShiftNs.store(0);
     // A few frames at most: more than that waiting is no longer a matter of timing.
-    m_pendingSlipNs = std::min(m_pendingSlipNs.load() + double(slipNs), 50e6);
+    double prev = m_pendingSlipNs.load();
+    double next;
+    do {
+        next = std::min(prev + double(slipNs), 50e6);
+    } while (!m_pendingSlipNs.compare_exchange_weak(prev, next));
+}
+
+void VrBridgeHost::ResetPhase() {
+    m_pendingShiftNs.store(0);
+    m_pendingSlipNs.store(0);
+    m_driftNsPerS.store(0);
 }
 
 bool VrBridgeHost::PoseWaitNs(int64_t atNs, int64_t& waitNs, int64_t& periodNs) const {

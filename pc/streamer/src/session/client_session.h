@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../capture/monitors.h"
+#include "../input/clipboard_sync.h"
 #include "../net/stream_server.h"
 #include "../util.h"
 #include "rc/connection.h"
@@ -55,6 +56,7 @@ struct ClientStreamSettings {
     bool adaptiveBitrate = true;
     bool streamAudio = true;
     bool micPassthrough = true;
+    bool micNoiseSuppression = true;  // headsets before it was a setting: on
 };
 
 class ClientSession : public std::enable_shared_from_this<ClientSession> {
@@ -93,6 +95,7 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
                        const std::string& error = {});
     void OnSettingsChanged();  // PC-side settings changed in the UI
     void OnMonitorsChanged();
+    void OnPhysicalMouseActivity();
 
     rc::VideoCodec ChooseCodec(bool forVr) const;
     ClientCaps Caps();
@@ -108,6 +111,9 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     void SendMonitors();
     void StartDesktop(const json& m);
     void StopDesktop();
+    // Stops the desktop streams and starts them again for the same request: every monitor if
+    // that's what the headset asked for, otherwise those of `keep`.
+    void RestartDesktop(const std::vector<std::string>& keep);
     void StartVr();
     void StopVr();
     void RestartVr();
@@ -131,6 +137,10 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     // "Let headsets use the mouse and keyboard": checked on every input event, so not a
     // settings snapshot each time.
     std::atomic<bool> m_inputAllowed{true};
+    std::atomic<bool> m_desktopActive{false};
+    std::atomic<uint32_t> m_mouseButtonsMask{0};
+    std::atomic<int64_t> m_physicalMouseUntilNs{0};
+    std::atomic<int64_t> m_lastPhysicalMouseSentNs{0};
     void ApplyInputSetting(bool announce);
 
     // Control work happens off the network thread.
@@ -144,9 +154,13 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     ClientStreamSettings m_settings;
     std::vector<MonitorInfo> m_monitors;
     std::map<uint8_t, std::unique_ptr<DesktopStream>> m_desktop;  // by stream id
+    bool m_desktopAll = false;  // the headset asked for every monitor (one plugged in joins)
     std::unique_ptr<VrStream> m_vr;
     std::unique_ptr<AudioStreamer> m_audio;
     std::unique_ptr<MicPlayer> m_mic;
+    // What m_audio and m_mic were started for (worker thread only): settings that leave it
+    // alone, like noise suppression, apply without restarting them.
+    std::wstring m_audioConfig;
     std::string m_vrState = "idle";
     std::string m_vrProducer;
     std::string m_vrApp;
@@ -170,6 +184,9 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     uint64_t m_shotCap = 0, m_shotWritten = 0;
     void ResetShot();
     uint32_t m_lastMouseMonitor = 0;
+    int m_monitorRechecks = 0;  // worker thread: more looks at the monitors after a change
+    ClipboardSyncState m_clipboard;
+    int64_t m_lastClipboardPollNs = 0;
 };
 
 }  // namespace rcs

@@ -339,6 +339,29 @@ void CloseStreamer() {
     CloseHandle(snap);
 }
 
+// RinCast Helper, if someone turned it on in RinCast Streamer: a service that runs as SYSTEM
+// from the install folder and keeps its exe locked while it runs.
+void RemoveHelperService() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return;
+    SC_HANDLE svc = OpenServiceW(scm, L"RinCastHelper", SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
+    if (!svc) {
+        CloseServiceHandle(scm);
+        return;
+    }
+    SERVICE_STATUS s{};
+    if (QueryServiceStatus(svc, &s) && s.dwCurrentState != SERVICE_STOPPED) {
+        ControlService(svc, SERVICE_CONTROL_STOP, &s);
+        // Its agent ends with it, so once it's stopped the files can go.
+        for (const ULONGLONG until = GetTickCount64() + 15'000;
+             QueryServiceStatus(svc, &s) && s.dwCurrentState != SERVICE_STOPPED && GetTickCount64() < until;)
+            Sleep(200);
+    }
+    DeleteService(svc);  // if it didn't stop, Windows removes it once it does
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+}
+
 // The rules install.ps1 adds (group "RinCast") and the one the streamer adds itself.
 void RemoveFirewallRules() {
     INetFwPolicy2* policy = nullptr;
@@ -404,6 +427,7 @@ int Uninstall(const Options& o, const Progress& p, std::wstring& /*error*/, std:
 
     p.step(L"Closing RinCast Streamer");
     CloseStreamer();
+    RemoveHelperService();
     // Windows' default audio devices, if the streamer had switched them to the headset's. They
     // are kept in the desktop user's profile, so only when that's this account.
     const fs::path streamer = dir / L"RinCast Streamer.exe";

@@ -12,7 +12,9 @@
 #include <mutex>
 #include <vector>
 
+#include "audio_mixer.h"
 #include "rc/audio_codec.h"
+#include "rc/mic_dsp.h"
 
 namespace rv {
 
@@ -21,12 +23,34 @@ class AudioPlayer {
     ~AudioPlayer() { Stop(); }
     bool Start();
     void Stop();
-    // AudioPacketHeader + Opus payload from the network thread.
-    void PushPacket(const uint8_t* data, size_t size);
-    void SetVolume(float v) { m_volume = v; }
+    bool Running() const {
+#ifdef __ANDROID__
+        return m_stream != nullptr;
+#else
+        return m_running;
+#endif
+    }
+    // AudioPacketHeader + Opus payload from the network thread (channel 0 = primary, 1..3 = companions).
+    void PushPacket(const uint8_t* data, size_t size) { PushPacket(0, data, size); }
+    void PushPacket(int channel, const uint8_t* data, size_t size);
+    void SetVolume(float v) { SetChannelVolume(0, v); }
+    void SetChannelVolume(int channel, float v);
+    void SetChannelMuted(int channel, bool muted);
+    void ResetChannel(int channel);
     int BufferedMs();
 
    private:
+    struct Channel {
+        rc::AudioDecoder decoder;
+        rc::JitterBuffer jitter;
+        std::atomic<float> volume{1.f};
+        std::atomic<bool> muted{false};
+        bool active = false;
+        bool initialized = false;
+        uint32_t lastSeq = 0;
+        std::mutex mutex;
+    };
+    void Mix(int16_t* out, int32_t frames);
 #ifdef __ANDROID__
     static aaudio_data_callback_result_t Callback(AAudioStream*, void* user, void* audio, int32_t frames);
     static void ErrorCallback(AAudioStream*, void* user, aaudio_result_t error);
@@ -37,12 +61,8 @@ class AudioPlayer {
     std::thread m_thread;
     std::atomic<bool> m_running{false};
 #endif
-    rc::AudioDecoder m_decoder;
-    rc::JitterBuffer m_jitter;
-    std::atomic<float> m_volume{1.f};
+    Channel m_channels[kMaxAudioChannels];
     std::atomic<bool> m_restart{false};
-    uint32_t m_lastSeq = 0;
-    std::mutex m_mutex;
 };
 
 class MicCapture {
@@ -51,33 +71,45 @@ class MicCapture {
     ~MicCapture() { Stop(); }
     bool Start(PacketSink sink);
     void Stop();
-    bool Running() const { return m_stream != nullptr; }
+    bool Running() const { return m_running.load(); }
+    // Muting fades to silence and keeps sending (tiny) packets, so the PC's jitter buffer
+    // never runs dry and grows its latency each time.
     void SetMuted(bool m) { m_muted = m; }
-    void SetGain(float g) { m_gain = g; }  // the microphone volume setting, 0 .. 2
+    // The microphone volume setting, 0 .. 2; 1 is kMicReference (audio.cpp) of what the microphone gives.
+    void SetGain(float g) { m_gain = g; }
 
    private:
-    // Converts what the microphone delivers to 48 kHz mono and sends it in 10 ms packets.
-    void OnSamples(const void* audio, int32_t frames);
+    static constexpr int kFrame = 480;  // 10 ms at 48 kHz
+    bool InitEncoder();
+    // Cleans up, encodes and sends every whole 10 ms frame waiting in m_pending.
+    void ProcessAndSend();
+    void Run();  // the encode thread
 #ifdef __ANDROID__
+    bool OpenStream();
+    void CloseStream();
+    // Real-time thread: only mixes down to mono float into m_ring. No locks, allocation,
+    // encoding or network here.
     static aaudio_data_callback_result_t Callback(AAudioStream*, void* user, void* audio, int32_t frames);
+    static void ErrorCallback(AAudioStream*, void* user, aaudio_result_t error);
     AAudioStream* m_stream = nullptr;
+    rc::SpscRing<float> m_ring{16384};
+    std::atomic<bool> m_restart{false};  // the input device went away; reopen on the encode thread
 #else
-    void Run();
     void* m_stream = nullptr;  // pa_simple
+#endif
     std::thread m_thread;
     std::atomic<bool> m_running{false};
-#endif
     rc::AudioEncoder m_encoder;
+    rc::MicResampler m_resampler;
+    rc::MicPreprocessor m_preproc;
     PacketSink m_sink;
-    std::vector<int16_t> m_pending;
+    std::vector<int16_t> m_pending;  // 48 kHz mono, waiting for a whole frame
     uint32_t m_seq = 0;
     // What the microphone actually delivers (Android may not grant the 48 kHz mono we
     // ask for); converted to 48 kHz mono before encoding.
     int m_rate = 48000;
     int m_channels = 1;
     bool m_float = false;
-    double m_resamplePos = 0;
-    int16_t m_prevSample = 0;
     std::atomic<bool> m_muted{false};
     std::atomic<float> m_gain{1.f};
 };

@@ -19,6 +19,7 @@ enum : uint16_t {
     VK_UP = 0x26, VK_RIGHT = 0x27, VK_DOWN = 0x28, VK_PRTSC = 0x2C, VK_INS = 0x2D, VK_DEL = 0x2E, VK_WIN = 0x5B,
     VK_F1 = 0x70, VK_SCRLK = 0x91, VK_MUTE = 0xAD, VK_VOLDOWN = 0xAE, VK_VOLUP = 0xAF, VK_NEXT = 0xB0, VK_PREV = 0xB1,
     VK_PLAY = 0xB3,
+    VK_IME_ON = 0x16, VK_IME_OFF = 0x1A, VK_COMMA = 0xBC, VK_MINUS = 0xBD, VK_PERIOD = 0xBE,
 };
 
 uint16_t Named(const std::string& a) {
@@ -82,6 +83,8 @@ void Keyboard::ConfChanged() {
     m_st.panel = m_conf.panel;
     m_st.etone = m_conf.tone;
     m_layoutKey.clear();
+    if (!m_conf.pcIme || !d.Language(m_st.lang).romaji) PcImeOff();
+    m_clicks.SetOpen(m_visible && m_conf.sound != "off");
 }
 
 void Keyboard::Save() {
@@ -744,6 +747,10 @@ void Keyboard::Input(const PointerState* hands, float now) {
                 int dir = 0;
                 if (std::hypot(dx, dy) >= std::max(it.W(), it.H()) * 0.22f) dir = std::fabs(dx) > std::fabs(dy) ? (dx < 0 ? 1 : 3) : (dy < 0 ? 2 : 4);
                 if (dir >= int(it.k.flick.size())) dir = 0;
+                if (dir != s.flickDir) {
+                    Haptic(sl, 0.12f, 0.010f);
+                    SoundHover();
+                }
                 s.flickDir = dir;
             } else if (s.swipe) {  // swiping: follow the ray
                 Swipe& sw = *s.swipe;
@@ -751,10 +758,19 @@ void Keyboard::Input(const PointerState* hands, float now) {
                 const Pt last = sw.trail.back();  // a steadied copy for drawing: no hand-shake zigzag
                 sw.trail.push_back({last.x + (p.pos.x - last.x) * 0.45f, last.y + (p.pos.y - last.y) * 0.45f});
                 sw.trailT.push_back(now);
-                if (h >= 0 && m_items[h].k.ch && std::find(sw.keys.begin(), sw.keys.end(), h) == sw.keys.end()) sw.keys.push_back(h);
+                if (h >= 0 && m_items[h].k.ch && std::find(sw.keys.begin(), sw.keys.end(), h) == sw.keys.end()) {
+                    sw.keys.push_back(h);
+                    Haptic(sl, 0.06f, 0.008f);
+                    SoundHover();
+                }
                 s.hover = h;
             } else {
+                const int prevHover = s.hover;
                 s.hover = h;
+                if (h >= 0 && h != prevHover && !(m_items[h].k.ghost && m_wordList.empty())) {
+                    Haptic(sl, 0.08f, 0.008f);
+                    SoundHover();
+                }
             }
         }
         if (!p.hovering && s.held < 0 && !s.swipe) s.hover = -1;
@@ -772,10 +788,14 @@ void Keyboard::Pressed(int sl, int h, float now) {
         if (m_slots[o].swipe && !m_slots[o].swipe->held) m_repeat.reset();
         else Release(o, now);
     }
-    if (h < 0) return;
+    if (h < 0 || h >= int(m_items.size())) return;
     const Key k = m_items[h].k;
+    if (k.ghost && m_wordList.empty()) return;
     s.hover = s.held = h;
     s.pressedUntil = now + 0.09f;
+    const bool big = k.act == "space" || k.act == "enter" || k.act == "back" || k.act == "tab" ||
+                     (!k.bar && !k.pick && k.w >= 1.5f);
+    Haptic(sl, big ? 0.36f : 0.28f, big ? 0.024f : 0.018f);
     if (k.isFlick) {  // nothing types yet: where the ray goes before letting go picks the kana
         s.flick = h;
         s.flickDir = 0;
@@ -852,7 +872,9 @@ void Keyboard::Timers(float now) {
         if (sw) sw->held = true;  // held still on one letter: that's repeating, not a swipe
         const Slot& s = m_slots[r->slot];
         if (s.held == r->item && s.hover == r->item && r->item < int(m_items.size())) {
+            const int repeatSlot = r->slot;
             const Key k = m_items[r->item].k;
+            bool repeated = true;
             if (!r->fn.empty()) {
                 const uint16_t vk = uint16_t(std::stoi(r->fn));
                 m_out.key(vk, true);
@@ -870,6 +892,8 @@ void Keyboard::Timers(float now) {
                     Tap(VK_BACK, false, false);
                     TypeText(alt);
                     Sound(false);
+                } else {
+                    repeated = false;
                 }
                 m_repeat.reset();
                 r = nullptr;
@@ -885,6 +909,7 @@ void Keyboard::Timers(float now) {
             } else {
                 Press(k);
             }
+            if (repeated) Haptic(repeatSlot, 0.14f, 0.010f);
             if (m_repeat && r && r->next <= now) r->next = now + 0.05f;
         } else {
             m_repeat.reset();
@@ -1011,6 +1036,14 @@ void Keyboard::Sound(bool big) {
     if (m_conf.sound != "off") m_clicks.Play(m_conf.sound, big);
 }
 
+void Keyboard::SoundHover() {
+    if (m_conf.sound != "off") m_clicks.PlayHover();
+}
+
+void Keyboard::Haptic(int hand, float amplitude, float durationS) const {
+    if (m_out.haptic && (hand == 0 || hand == 1)) m_out.haptic(hand, amplitude, durationS);
+}
+
 void Keyboard::Tap(uint16_t vk, bool withMods, bool withShift) {
     std::vector<uint16_t> mods;
     if (withMods) {
@@ -1037,6 +1070,34 @@ void Keyboard::TypeText(const std::string& s) {
 void Keyboard::ReplaceTyped(size_t n, const std::string& text) {
     for (size_t i = 0; i < n; i++) Tap(VK_BACK, false, false);
     TypeText(text);
+}
+
+// A character as the key that types it, for the PC's IME (Config::pcIme). Text sent as text
+// reaches the app as finished characters, past the IME, so it never gets to convert it; a key
+// press goes through it. Only the keys that sit in the same place on a Japanese and a US PC
+// keyboard: letters, digits and . , - (the IME makes them 。 、 ー). False for anything else.
+//
+// The IME is switched on first (Windows' IME-on key, which does nothing where it's on already),
+// again after a pause in typing: Windows keeps it on or off per window, and the pointer may
+// have clicked into another one since.
+bool Keyboard::TapChar(const std::string& c) {
+    if (c.size() != 1) return false;
+    const unsigned char ch = static_cast<unsigned char>(c[0]);
+    const uint16_t vk = isalnum(ch) ? uint16_t(toupper(ch)) : ch == '.' ? VK_PERIOD : ch == ',' ? VK_COMMA : ch == '-' ? VK_MINUS : 0;
+    if (!vk) return false;
+    if (!m_pcImeOn || m_now - m_pcImeT > 1.0f) Combo({VK_IME_ON});
+    m_pcImeOn = true;
+    m_pcImeT = m_now;
+    if (isupper(ch)) Combo({VK_SHIFT, vk});
+    else Combo({vk});
+    return true;
+}
+
+// Another language, or the setting turned off: the PC's IME goes back off, if we turned it on.
+void Keyboard::PcImeOff() {
+    if (!m_pcImeOn) return;
+    m_pcImeOn = false;
+    Combo({VK_IME_OFF});
 }
 
 void Keyboard::Press(const Key& k, bool quiet) {
@@ -1078,7 +1139,9 @@ void Keyboard::Press(const Key& k, bool quiet) {
     if (k.ch || k.sym || k.ins) {
         const std::string c = CharFor(k);
         if (k.ch && m_st.alt >= 0) m_st.alt = -1;  // an accent was picked: back to plain letters
-        if (lang.romaji && !mods) {
+        if (lang.romaji && !mods && m_conf.pcIme) {  // the PC's IME makes the kana and the kanji
+            if (!TapChar(c)) TypeText(d.JaPunct(c));
+        } else if (lang.romaji && !mods) {
             if (k.ch && c.size() == 1 && c[0] >= 'a' && c[0] <= 'z') {
                 TypeText(c);
                 auto [n, kana] = RomajiFeed(c);
@@ -1166,6 +1229,7 @@ void Keyboard::Press(const Key& k, bool quiet) {
             m_romajiBuf.clear();
             m_units.clear();
             m_composed.clear();
+            if (!d.Language(m_st.lang).romaji) PcImeOff();
             Save();
         } else if (StartsWith(a, "lgroup:")) {
             m_st.lgroup = a.substr(7);
@@ -1186,7 +1250,7 @@ void Keyboard::Press(const Key& k, bool quiet) {
             m_st.page = "abc";
         } else if (a == "undo" || a == "cut" || a == "copy" || a == "paste" || a == "selall") {
             const uint16_t letter = a == "undo" ? 'Z' : a == "cut" ? 'X' : a == "copy" ? 'C' : a == "paste" ? 'V' : 'A';
-            Combo({VK_CTRL, letter});
+            Combo({m_macMode ? VK_WIN : VK_CTRL, letter});
         } else if (a == "etone") {  // skin tone: none, then light to dark
             m_st.etone = m_st.etone < 4 ? m_st.etone + 1 : -1;
             Save();

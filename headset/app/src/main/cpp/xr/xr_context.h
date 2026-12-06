@@ -106,8 +106,15 @@ class XrContext {
     bool UpdatePassthroughMask(const std::vector<XrVector3f>& vertices, const std::vector<uint32_t>& indices, XrTime time);
     bool PassthroughMaskActive() const { return m_maskActive; }
     const std::string& PassthroughMaskError() const { return m_maskError; }
-    // The lowest CPU and GPU levels the headset scales up from as needed (see the .cpp).
-    void SetPerformanceLevels();
+    // The lowest CPU and GPU levels the headset scales up from as needed (see the .cpp):
+    // sustained low, or sustained high while `highPerformance` (a VR stream, where decode and
+    // compositor wake-up latency matter more than heat). Remembered until the session runs, and
+    // asked of the runtime only when it changes, so calling it every frame costs nothing.
+    void SetPerformanceLevels(bool highPerformance = false);
+    // Tells the runtime (XR_KHR_android_thread_settings) that `tid` is one of the app's worker
+    // threads, so it schedules it like the render thread's helpers. A no-op off Android or
+    // before the session runs. Call from the thread that runs the session (the GL thread).
+    void RegisterWorkerThread(int32_t tid);
     bool PassthroughActive() const { return m_passthroughActive; }
 
     XrInstance Instance() const { return m_instance; }
@@ -171,6 +178,11 @@ class XrContext {
     bool m_layerSettings = false;
     bool m_handTracking = false;
     bool m_velocitiesFromPoses = false;
+    bool m_highPerformance = false;  // asked for by SetPerformanceLevels
+    int m_perfApplied = -1;          // what the runtime was last told: -1 nothing yet, 0 low, 1 high
+    // Worker thread IDs registered before the session became READY are applied once it does.
+    std::mutex m_workerThreadsMutex;
+    std::vector<int32_t> m_workerThreads;
 
     XrPassthroughFB m_passthrough = XR_NULL_HANDLE;
     XrPassthroughLayerFB m_passthroughLayer = XR_NULL_HANDLE;

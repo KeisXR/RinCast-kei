@@ -1,20 +1,23 @@
 // RinCast headset application.
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
-#include <atomic>
-#include <thread>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "../gfx/scene.h"
+#include "desktop_input.h"
+#include "multi_host.h"
 #include "../gfx/hand_renderer.h"
 #include "../gfx/sky.h"
 #include "../gfx/ui_renderer.h"
@@ -40,7 +43,14 @@ namespace rv {
 
 enum class Mode { Home, Connecting, Desktop, LaunchingVr, Vr };
 
+// The panel that opens just above the dock, one at a time.
+enum class DockPopup { None, Audio, Shortcuts, Monitors };
+
 struct MonitorInfo {
+    int hostIndex = kPrimaryHost;
+    std::string hostKey;
+    std::string hostName;
+    HostOs hostOs = HostOs::Unknown;
     std::string id;
     std::string name;
     int index = 0;
@@ -49,7 +59,12 @@ struct MonitorInfo {
 };
 
 struct DesktopStreamInfo {
+    int hostIndex = kPrimaryHost;
+    uint16_t slot = 0;
     uint8_t streamId = 0;
+    std::string hostKey;
+    std::string hostName;
+    HostOs hostOs = HostOs::Unknown;
     std::string monitorId;
     std::string name;
     int width = 0, height = 0;
@@ -102,9 +117,11 @@ class App {
     void ExitVr(bool byUser = false);
     void StartScreenshotWatch();
     bool SendScreenshot(const std::string& path, const std::string& name);
+    // Puts the windows back in the default arrangement (the Recenter button). A recenter by the
+    // headset itself keeps the user's arrangement instead (FollowSpaceChange).
     void Recenter();
     // Applies the curve and distance settings to the screens where they are now.
-    void UpdateScreenShape(float previousDistance);
+    void UpdateScreenShape(float previousDistance, float previousCurvature);
     // Why the last connection failed, until retried or dismissed. While the connection is
     // being retried by itself, Reconnecting() is true.
     const std::string& ConnectionProblem() const { return m_problem; }
@@ -121,10 +138,67 @@ class App {
     void ApplyAccessibility();
     void ToggleWindow(const std::string& id, bool show);
     void ToggleWindow(const std::string& id) { ToggleWindow(id, !IsVisible(id)); }
+    // The performance overlay on or off, remembered (Settings().showStats).
+    void ToggleStats();
     bool IsVisible(const std::string& id);
+    // All monitors at once (the dock's Desktop button). Which ones are shown among them stays
+    // as chosen (SetMonitorShown).
     void ShowMonitors(bool show);
     bool MonitorsVisible() const { return m_monitorsVisible; }
+    // One monitor of a connected host: a hidden one isn't streamed at all, which saves the
+    // bandwidth and the headset's decoder. Remembered per host.
+    bool MonitorShown(const std::string& hostKey, const std::string& monitorId);
+    bool MonitorShown(const std::string& monitorId) { return MonitorShown(PcKey(), monitorId); }
+    void SetMonitorShown(const std::string& hostKey, const std::string& monitorId, bool shown);
+    void SetMonitorShown(const std::string& monitorId, bool shown) { SetMonitorShown(PcKey(), monitorId, shown); }
+    bool MonitorStreaming(const std::string& hostKey, const std::string& monitorId) const;
+    bool MonitorStreaming(const std::string& monitorId) const;
+    void ShowAllMonitors();
+    // Smoothly brings one monitor (or its magnetically linked cluster) right in front of the gaze.
+    void RecenterWindow(Window& w);
+    void RecenterMonitor(const std::string& hostKey, const std::string& monitorId);
+    // Forgets where connected hosts' monitors were put and arranges them as at first.
+    void ResetMonitorLayout();
+    // Companion hosts (e.g. a Mac shown alongside the primary Windows PC in Desktop mode).
+    struct HostSummary {
+        int hostIndex = kPrimaryHost;
+        std::string hostKey;
+        std::string serverId;
+        std::string name;
+        HostOs os = HostOs::Unknown;
+        StreamClient::State state = StreamClient::State::Idle;
+        std::string statusText;
+        std::string problem;
+        double rttMs = 0;
+        bool audioMuted = false;
+        std::vector<MonitorInfo> monitors;
+    };
+    void ConnectCompanionLan(const DiscoveredPc& pc, bool autoAdded = false);
+    void ConnectCompanionCloud(const CloudPc& pc);
+    void DisconnectCompanion(int hostIndex, bool forget = true);
+    bool IsHostConnectedOrConnecting(const std::string& serverId) const;
+    bool HasCompanions() const;
+    std::vector<HostSummary> ConnectedHosts();
+    int FocusedHost() const { return m_focusedHost; }
+    void SetFocusedHost(int hostIndex);
+    void CycleFocusedHost();
+    HostOs FocusedHostOs() const { return HostOsOf(m_focusedHost); }
+    std::string FocusedHostName() const { return HostNameOf(m_focusedHost); }
+    HostOs HostOsOf(int hostIndex) const;
+    std::string HostNameOf(int hostIndex) const;
+    bool HostAudioMuted(int hostIndex) const;
+    void SetHostAudioMuted(int hostIndex, bool muted);
+    std::string HostKey(int hostIndex) const;
+    // The panel above the dock: opening one closes the other; the same button closes it.
+    // anchorX: where on the dock's canvas the button that opened it is (its centre, in px).
+    DockPopup CurrentDockPopup() const { return m_dockPopup; }
+    void ToggleDockPopup(DockPopup popup, float anchorX);
+    bool MicMuted() const { return m_micMuted; }
+    void SetMicMuted(bool muted);
     void SendKey(uint16_t vk, bool down);
+    // Presses the keys in order and lets them go in reverse: modifiers first, e.g. {VK_CONTROL, 'C'}.
+    void SendKeyChord(std::initializer_list<uint16_t> vks) { SendKeyChord(vks.begin(), vks.size()); }
+    void SendKeyChord(const uint16_t* vks, size_t count);
     void SendText(const std::string& text);
     void PostNotice(const std::string& text, const std::string& level = "info", const std::string& action = {});
     void DismissNotice();
@@ -135,7 +209,7 @@ class App {
     std::vector<GameInfo>& Games() { return m_games; }
     void RequestGames();
     void RequestGameImage(GameInfo& g);
-    const std::vector<MonitorInfo>& Monitors() const { return m_monitors; }
+    std::vector<MonitorInfo> Monitors() const;
     std::string VrStateText() const;
     bool VrRunning() const { return m_vrState == "running"; }
     const std::deque<Notice>& Notices() const { return m_notices; }
@@ -157,13 +231,41 @@ class App {
     const Texture& EnvironmentThumbnail(const std::string& key);
 
    private:
+    struct CompanionHost {
+        int hostIndex = 1;
+        std::string serverId;
+        std::string name;
+        std::string addressHint;
+        std::string os;
+        StreamClient client;
+        std::mutex netMutex;
+        std::vector<json> controlQueue;
+        json serverInfo = json::object();
+        json serverStats = json::object();
+        std::vector<MonitorInfo> monitors;
+        bool initialized = false;
+        bool wasConnected = false;
+        bool desktopStartPending = false;
+        bool desktopStreamsDirty = false;
+        bool autoAdded = false;
+        bool lastIsCloud = false;
+        DiscoveredPc lastLan;
+        CloudPc lastCloud;
+        float retryUntil = 0, lastRetry = 0;
+        std::string problem;
+        bool audioMuted = false;
+    };
+
     void Init();
     void Shutdown();
     void HandleAndroidEvents();
     void Frame();
     nlohmann::json StreamSettingsForPc();
+    nlohmann::json CompanionSettingsForPc(const CompanionHost& c) const;
     void FollowDisplayRate();
     void UpdateInput(const FrameState& frame, float dt);
+    // Lets go of every PC mouse button the lasers hold down, and ends a drag on a monitor.
+    void ReleaseDesktopButtons();
     void UpdateTracking(const FrameState& frame);
     void UpdateBody(const FrameState& frame);
     void CreateVrSwapchain();
@@ -171,14 +273,44 @@ class App {
     void GenerateFrame(const FrameState& frame);
     void ProcessNetwork();
     void HandleControl(const json& m);
-    void OnVideoFrame(rc::ReceivedFrame&& frame);
-    void ConfigureDesktopStreams(const json& streams);
+    void HandleCompanionControl(CompanionHost& c, const json& m);
+    void OnVideoFrame(int hostIndex, rc::ReceivedFrame&& frame);
+    void ConfigureDesktopStreams(int hostIndex, const json& streams);
     void ConfigureVrStream(const json& stream);
+    // force: the dock goes in front of the user and every monitor around it, where it was saved
+    // for this PC or in its default place. Otherwise only monitors not placed yet are placed.
     void LayoutMonitors(bool force);
+    // The monitors' place relative to the dock, kept for each host (and saved with the settings).
+    void CaptureMonitorLayouts(bool save);
+    void OnWindowDragEnd(Window& w);
+    void OnWindowClose(Window& w);
+    void OnPhysicalMouseActivity();
+    // Asks a host for the monitors that are shown, or stops its desktop when none is.
+    void StartDesktopStreams(int hostIndex = kPrimaryHost);
+    void TickCompanions(float dt);
+    void DisconnectAllCompanions(bool forget);
+    void SaveCompanionEntry(const SavedCompanion& entry);
+    void ClearCompanionStreams(int hostIndex);
+    void OnClipboardReceived(int fromHost, const std::string& text);
+    void UpdateAudioChannels();
+    CompanionHost* FindCompanion(int hostIndex);
+    const CompanionHost* FindCompanion(int hostIndex) const;
+    StreamClient* HostClient(int hostIndex);
+    const StreamClient* HostClient(int hostIndex) const;
+    void UpdateDockPopup();
+    std::string PcKey() const;
+    std::map<std::string, MonitorLayout>& SavedMonitors() { return m_settings.monitorLayouts[PcKey()]; }
+    Window* MonitorWindow(const std::string& hostKey, const std::string& monitorId);
     void LayoutHome(bool force);
+    void FollowSpaceChange(const Pose& before, const Pose& after);
+    std::string MonitorKey(const DesktopStreamInfo& d) const;
+    void RememberMonitors();
+    void PlaceMonitors();
     void UpdateMode(float dt);
     void EnterMode(Mode m);
     void LatchVideo(const FrameState& frame, bool late);
+    // A monitor's latest picture into its layer image, through the desktop adjustments.
+    void BlitMonitor(uint16_t slot, VideoDecoder& dec);
     void RenderEyes(const FrameState& frame, float dt);
     void BuildLayers(const FrameState& frame);
     void SendHello();
@@ -211,6 +343,8 @@ class App {
     Discovery m_discovery;
     Cloud m_cloud;
     StreamClient m_client;
+    rc::crypto::IdentitySeed m_identitySeed{};
+    std::array<std::unique_ptr<CompanionHost>, kMaxCompanions> m_companionSlots;
     AudioPlayer m_audio;
     MusicPlayer m_music;
     kb::Keyboard m_keyboard;
@@ -270,16 +404,40 @@ class App {
     bool m_requestedStorage = false;  // asked for the storage permission this session
     float m_abHeld = 0;
     float m_gripsHeld = 0;  // both grips, for the keyboard
+    float m_sticksHeld = 0;  // both thumbsticks held in, for the performance overlay
     std::string m_spokenProblem;
     Vec3 m_smoothDir[2];
     void ReconnectTick();
     std::mutex m_decoderMutex;
-    std::map<uint8_t, std::shared_ptr<VideoDecoder>> m_decoders;
-    std::map<uint8_t, DesktopStreamInfo> m_desktopStreams;
-    std::map<uint8_t, XrSwapchainGl> m_monitorLayers;
-    std::map<uint8_t, bool> m_monitorFresh;
+    std::map<uint16_t, std::shared_ptr<VideoDecoder>> m_decoders;
+    std::map<uint16_t, DesktopStreamInfo> m_desktopStreams;
+    std::map<uint16_t, XrSwapchainGl> m_monitorLayers;
+    std::map<uint16_t, bool> m_monitorFresh;
+    // The adjustments each monitor's layer image was last drawn with: a slider moved while the PC's
+    // picture stands still draws it again from the frame it already has.
+    std::map<uint16_t, DesktopPostProcess> m_monitorPost;
     bool m_monitorsVisible = true;
+    // Where each monitor (MonitorKey) was last, for this run of the app (pinned state + session fallback).
+    struct MonitorPlacement {
+        Pose pose;
+        float widthM = 1, aspect = 0.5625f;
+        float curveRadius = 0;  // a linked cluster's radius scales with it (WindowManager::MoveCluster)
+        bool pinned = false;
+    };
+    std::map<std::string, MonitorPlacement> m_monitorPlacements;
     bool m_monitorsLaidOut = false;
+    std::set<std::string> m_placedMonitors;  // hostKey + "/" + monitorId placed this session
+    bool m_desktopStartPending = false;      // waiting for the PC's monitor list to choose from
+    bool m_desktopStreamsDirty = false;      // which monitors are shown changed: ask the PC next frame
+    int m_focusedHost = kPrimaryHost;
+    bool m_primaryAudioMuted = false;
+    std::string m_lastClipboardText;
+    int m_lastClipboardHost = -1;
+    float m_autoCompanionUntil = 0;
+    float m_lastAutoCompanionCheck = 0;
+    DockPopup m_dockPopup = DockPopup::None;
+    float m_dockPopupAnchor = 0;             // px on the dock's canvas
+    bool m_micMuted = false;                 // the dock's mute: the microphone stays open, nothing is sent
     int m_vrEyeWidth = 0, m_vrEyeHeight = 0;
     rc::VideoCodec m_vrCodec = rc::VideoCodec::HEVC;
     // Foveated encoding: the stream's frames are squeezed (see rc::VrFoveationMetadata);
@@ -338,6 +496,18 @@ class App {
     // Each controller's last tracked pose, kept for SteamVR while it sleeps (UpdateTracking).
     rc::Pose m_controllerPose[2] = {};
     bool m_haveControllerPose[2] = {false, false};
+    // Each hand as the game last saw it in VR, sent again unchanged while on the desktop
+    // (freezeHandsOnDesktop): the avatar's hands stay put instead of following the pointer.
+    struct FrozenHand {
+        bool valid = false;
+        rc::ControllerState c{};
+        bool hasAim = false;
+        rc::Pose aim{};
+        bool hasBones = false;
+        rc::HandSkeletonPayload bones{};
+        int64_t bonesNs = 0;  // when those bones were last sent
+    };
+    FrozenHand m_frozenHand[2];
     int m_flowDisplays = 0, m_flowShown = 0, m_flowLate = 0;
     uint32_t m_flowDecodedStart = 0;
     double m_flowDecodeMaxMs = 0;
@@ -355,20 +525,26 @@ class App {
     std::deque<std::pair<int64_t, float>> m_arrivalSpread;  // when measured; ns later than the average arrival
     void CatchUpVr(VideoDecoder& decoder, int waiting, const FrameState& frame);
     // The PC moves its frame timing later when asked ("slipNs"), and what it moves, SteamVR's
-    // vsync, is what paces the game. An OpenXR game keeps its own time. Off unless turned on
-    // (debug.rincast.slip): measured on a Quest 3, a picture waiting gave lower latency.
+    // vsync, is what paces the game. An OpenXR game keeps its own time. On unless turned off
+    // (debug.rincast.slip 0): with no picture kept waiting, each frame is shown a whole display
+    // period sooner once arrivals are steady enough (SteerVrTiming).
     bool PcSlips() const {
         return m_debugSlip && m_serverInfo.value("vrPhaseSlip", false) && m_vrProducer == "steamvr";
     }
-    int64_t m_behindSinceNs = 0;    // pictures have been waiting since: the 150 ms being looked at
+    int64_t m_behindSinceNs = 0;    // pictures have been waiting since: the 100 ms being looked at
     int m_behindLeast = 0;          // the fewest waiting in that time
     int m_behindLatches = 0, m_behindOver = 0;  // displays in that time, and those with more waiting than wanted
-    int64_t m_slipUntilNs = 0;      // the PC is moving its frames later until then
+    int64_t m_slipUntilNs = 0;          // the PC is moving its frames later until then
+    int64_t m_slipCooldownUntilNs = 0;  // post-slip settle grace so SteerVrTiming re-centers before another 1-frame slip
+    int64_t m_lastSlipEndNs = 0;        // when the most recent slip ended (to ignore smeared pose reports)
     int m_slipFrom = 0;             // how many waited when it was asked to
     int m_slipLeast = 0;            // the fewest waiting since
     int64_t m_slipRetryNs = 0;      // asking didn't help: not again before
     std::deque<int64_t> m_slips;    // when it was asked with no picture meant to wait, lately
     int64_t m_queueKeptUntilNs = 0;  // pictures waited again right after running out: one stays until then
+    // m_queueWanted just went from 1 to 0: the picture that was meant to wait is let run out
+    // once, and that slip isn't a late frame (it doesn't count towards m_slips).
+    bool m_queueDrainPending = false;
     // For the log: how long before the late latch each frame was decoded, how many newer
     // pictures waited when each was taken (0, 1, 2 or more), and how often the PC was asked.
     std::vector<float> m_flowSlackMs;
@@ -405,6 +581,13 @@ class App {
     struct HandState {
         bool trigger = false, secondary = false, stickClick = false;
         bool menu = false;
+        bool detachSecondary = false;  // edge detector for B/Y one-hand cluster detach while gripping
+        // A trigger press on a screen holds the cursor still until the ray clearly moves.
+        bool pressHeld = false;
+        int pressStream = 0;
+        float pressTime = 0;
+        Vec2 pressUv;
+        Vec3 pressPoint;
         float secondaryHeld = 0;  // B or Y, to tell a press from the A+B chord
         bool chord = false;
         // A pinch on a screen: release soon = click, move = scroll, hold still = right-click.
@@ -417,6 +600,12 @@ class App {
     WindowHit m_hits[2];
     WindowManager::HandRay m_rays[2];
     uint32_t m_pointerSeq = 0;
+    LaserSleep m_laserSleep[2];  // a resting laser leaves the PC's own mouse alone
+    ButtonTaps m_backForwardTaps;  // X (left) / A (right) tap: back / forward
+    // A PC mouse button held by a laser: that hand keeps the mouse, across monitors of that host
+    // and past their edges, until it lets go.
+    int m_dragHand = -1, m_dragSlot = -1;
+    int m_buttonHost[2] = {kPrimaryHost, kPrimaryHost};
     std::mutex m_batteryMutex;  // render thread samples; tracking thread sends
     rc::BatteryPayload m_battery{};
     int64_t m_batteryAt = 0;
@@ -433,7 +622,7 @@ class App {
     float m_lastDebugPoll = 0;
     std::string m_debugUi, m_debugTab, m_debugPc;
     float m_debugPreLatchMs = 0;    // debug.rincast.prelatch_ms
-    bool m_debugSlip = false;       // debug.rincast.slip
+    bool m_debugSlip = true;        // debug.rincast.slip
     bool m_debugPoseHold = true;    // debug.rincast.pose_hold
     std::set<std::string> m_placed;  // windows that have been positioned at least once
     int64_t m_statsWindowStart = 0;
@@ -443,6 +632,15 @@ class App {
     double m_stageSum[kStageCount] = {};
     uint32_t m_stageFrames[kStageCount] = {};
     void AddStages(const double (&ms)[kStageCount]);
+    // Periodic polling with nothing to do with this frame's picture (battery over JNI, debug
+    // properties, the USB network). During a clear VR frame it runs after xrEndFrame, so the
+    // time the headset measures from waking the app to the frame being handed in stays short.
+    void PollBattery();
+    bool m_deferHousekeeping = false;  // this frame's polling waits until after EndFrame
+    // The headset's CPU/GPU levels: higher while a game is shown (XrContext::SetPerformanceLevels).
+    // -1: not applied to the running session yet.
+    void ApplyPerformanceLevels();
+    int m_perfApplied = -1;
 
     // Layers built each frame (storage must outlive EndFrame)
     std::vector<XrCompositionLayerQuad> m_quadLayers;

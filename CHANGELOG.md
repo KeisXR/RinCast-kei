@@ -6,12 +6,37 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
 
 ### Fixed
 
+- Clicking on a desktop screen with the controller trigger no longer often drags instead:
+  the cursor stays where the press landed until the laser clearly moves or the trigger is
+  held, so selecting and dragging still start promptly.
 - Passthrough hand/arm masks reserve only the required mesh capacity and update just vertices
   when topology is unchanged. Startup failures now show the failing OpenXR call in Environment
   settings and log its result, rather than silently falling back to virtual hands.
+- The headset microphone was far too loud by default on Android headsets: their voice preset
+  already boosts it, and RinCast passed that on unchanged. 100% now sends half that level
+  (-6 dB); 200% gives the old level.
 
 ### Added
 
+- Japanese romaji typing can go through the PC's IME: **Convert with the PC's IME** under
+  Desktop > Keyboard (shown when the keyboard's language is 日本語 ローマ字). The keys are
+  sent as key presses rather than as finished kana, so the PC's Japanese input composes
+  them and converts to kanji with Space and Enter as on a real keyboard. The keyboard
+  switches the PC's IME on while typing and off again for another language. Off by default.
+  Not tested on a headset yet.
+- RinCast Helper, an optional service that lets the headset control windows that run as
+  administrator, such as Task Manager and installers. Off by default; turn it on in RinCast
+  Streamer under Headsets. It runs as LocalSystem, so while it's on any program running as you
+  could drive administrator windows through it: only turn it on on a PC you alone use. See
+  docs/FEATURES.md. Updates keep it on; uninstalling removes it.
+- Desktop screens follow the PC's monitors: a new resolution, a rotation, HDR switched on or
+  off, or a monitor plugged in or out restarts just the desktop streams, and each window keeps
+  its place, size, curve and pin.
+- HDR desktops are tone mapped to SDR on the PC instead of clipped: SDR content keeps Windows'
+  SDR content brightness, and HDR highlights roll off smoothly without shifting hue.
+- Brightness, contrast and sharpening for the desktop screens (Desktop settings). Sharpening is
+  contrast-adaptive and replaces the compositor's own on the screens while it is on; changes
+  show at once, even on a still desktop.
 - Battery status in SteamVR for Quest and PICO headsets, with PICO controller
   charge in 20% steps through OpenXR. Last-reported charge remains visible while
   a connected headset sleeps. Update the APK, PC streamer and driver together.
@@ -43,6 +68,15 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
   Intel Macs) next to the Windows package, with its checksum in `SHA256SUMS.txt`. CI builds
   and packages it for every push and pull request, and builds the streamer's shared code for
   Linux too, so a change that only compiles on Windows shows up right away.
+
+### Changed
+
+- Grab a desktop screen or panel anywhere with the grip to move and turn it freely; the
+  thumbstick sets its distance and size. The handle bar is now only on linked (pinned) screens,
+  where it moves the whole linked group.
+- The arrangement is kept when the headset recenters (holding the Meta/PICO button) and when
+  the PC reconnects: each monitor comes back where it was, and new ones go beside the others.
+  The Recenter button still resets everything to the default arc.
 
 ### Fixed
 

@@ -4,6 +4,45 @@ add_executable(passthrough-geometry-tests passthrough_geometry_tests.cpp)
 target_compile_features(passthrough-geometry-tests PRIVATE cxx_std_20)
 enable_testing()
 add_test(NAME passthrough-geometry COMMAND passthrough-geometry-tests)
+add_executable(desktop-input-tests desktop_input_tests.cpp ../app/src/main/cpp/app/desktop_input.cpp)
+target_compile_features(desktop-input-tests PRIVATE cxx_std_20)
+add_test(NAME desktop-input COMMAND desktop-input-tests)
+
+# Per-PC monitor layouts: settings round trip and the pose math. No graphics headers needed.
+add_executable(monitor-layout-tests monitor_layout_tests.cpp ../app/src/main/cpp/app/settings.cpp)
+target_compile_features(monitor-layout-tests PRIVATE cxx_std_20)
+target_include_directories(monitor-layout-tests PRIVATE ../app/src/main/cpp ../../shared/include ../../third_party)
+target_compile_definitions(monitor-layout-tests PRIVATE NOMINMAX)
+if(MSVC)
+  target_compile_options(monitor-layout-tests PRIVATE /utf-8)
+endif()
+add_test(NAME monitor-layout COMMAND monitor-layout-tests)
+
+# The desktop picture adjustments' reference math and their settings: no graphics headers needed.
+add_executable(desktop-post-tests desktop_post_tests.cpp ../app/src/main/cpp/app/settings.cpp)
+target_compile_features(desktop-post-tests PRIVATE cxx_std_20)
+target_include_directories(desktop-post-tests PRIVATE ../app/src/main/cpp ../../shared/include ../../third_party)
+target_compile_definitions(desktop-post-tests PRIVATE NOMINMAX)
+add_test(NAME desktop-post COMMAND desktop-post-tests)
+
+add_executable(multi-host-tests multi_host_tests.cpp ../app/src/main/cpp/app/settings.cpp)
+target_compile_features(multi-host-tests PRIVATE cxx_std_20)
+target_include_directories(multi-host-tests PRIVATE ../app/src/main/cpp ../../shared/include ../../third_party)
+target_compile_definitions(multi-host-tests PRIVATE NOMINMAX)
+if(MSVC)
+  target_compile_options(multi-host-tests PRIVATE /utf-8)
+endif()
+add_test(NAME multi-host COMMAND multi-host-tests)
+
+# Microphone settings: noise suppression's round trip and what the PC is told.
+add_executable(mic-settings-tests mic_settings_tests.cpp ../app/src/main/cpp/app/settings.cpp)
+target_compile_features(mic-settings-tests PRIVATE cxx_std_20)
+target_include_directories(mic-settings-tests PRIVATE ../app/src/main/cpp ../../shared/include ../../third_party)
+target_compile_definitions(mic-settings-tests PRIVATE NOMINMAX)
+if(MSVC)
+  target_compile_options(mic-settings-tests PRIVATE /utf-8)
+endif()
+add_test(NAME mic-settings COMMAND mic-settings-tests)
 
 # Optional host test of the actual OpenXR mask lifecycle. GLES headers are needed
 # by xr_context.h, but no graphics libraries or headset are used by this test.
@@ -22,4 +61,11 @@ if(RINCAST_GLES_HEADERS)
     ${RINCAST_GLES_HEADERS} ../app/src/main/cpp ../../shared/include ../../third_party)
   target_compile_definitions(window-pinning-tests PRIVATE NOMINMAX)
   add_test(NAME window-pinning COMMAND window-pinning-tests)
+  add_executable(screen-snap-tests screen_snap_tests.cpp
+    ../app/src/main/cpp/ui/window.cpp)
+  target_compile_features(screen-snap-tests PRIVATE cxx_std_20)
+  target_include_directories(screen-snap-tests PRIVATE
+    ${RINCAST_GLES_HEADERS} ../app/src/main/cpp ../../shared/include ../../third_party)
+  target_compile_definitions(screen-snap-tests PRIVATE NOMINMAX)
+  add_test(NAME screen-snap COMMAND screen-snap-tests)
 endif()

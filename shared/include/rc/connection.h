@@ -65,6 +65,9 @@ class Connection {
     void SendDisconnect();
 
     size_t MaxPayload() const { return m_maxDatagram - sizeof(PacketHeader) - kMacSize; }
+    // Full LAN-sized datagrams: the same network or a USB cable. Internet and VPN paths
+    // use smaller ones (kMaxDatagramWan) and have shallow queues on the way.
+    bool IsLanPath() const { return m_maxDatagram >= kMaxDatagramLan; }
     uint32_t SessionId() const { return m_sessionId; }
     NetAddress Remote() const;
     void SetRemote(const NetAddress& addr);
@@ -93,10 +96,16 @@ class Connection {
     void SendAck();
     bool CheckReplay(uint64_t seq);
     void HandlePong(const PongPayload& pong);
+    void StoreRemote(const NetAddress& addr);  // writers hold m_remoteMutex
 
     UdpSocket* m_socket;
+    // The peer's address is read for every datagram sent and received but changes rarely
+    // (roaming, path switch): a seqlock over atomic words, so the per-packet read never
+    // takes a lock and never races. m_remoteMutex only serializes writers.
+    static constexpr size_t kRemoteWords = (sizeof(NetAddress) + 7) / 8;
     mutable std::mutex m_remoteMutex;
-    NetAddress m_remote;
+    std::atomic<uint32_t> m_remoteSeq{0};
+    std::atomic<uint64_t> m_remoteWords[kRemoteWords] = {};
     const uint32_t m_sessionId;
     const bool m_isServer;
     const size_t m_maxDatagram;
@@ -139,6 +148,14 @@ class Connection {
     std::atomic<bool> m_hasClockOffset{false};
     std::atomic<bool> m_peerDisconnected{false};
 
+    // Per-packet counters are atomics (every video datagram touches them); the mutex
+    // only guards the RTT fields of m_stats, written once per pong.
+    std::atomic<uint64_t> m_bytesSent{0};
+    std::atomic<uint64_t> m_bytesReceived{0};
+    std::atomic<uint64_t> m_packetsSent{0};
+    std::atomic<uint64_t> m_packetsReceived{0};
+    std::atomic<uint64_t> m_packetsRejected{0};
+    std::atomic<uint64_t> m_controlRetransmits{0};
     mutable std::mutex m_statsMutex;
     ConnectionStats m_stats;
 };

@@ -19,6 +19,7 @@ struct Config {
     std::string hold = "repeat";      // repeat | shift
     std::string sound = "deep";       // deep (Original) | light | off
     bool tips = true, preview = true, words = false, swipe = false, curved = true, panel = true;
+    bool pcIme = false;               // Japanese romaji: the keys go to the PC's IME, which makes the kana and kanji
     float scale = 0.6f;               // set by the resize corner
     int tone = -1;
     std::vector<std::string> recent, fav;
@@ -27,7 +28,7 @@ struct Config {
         return {{"layout", layout}, {"lang", lang}, {"fmt", fmt}, {"theme", theme}, {"backdrop", backdrop}, {"bar", bar},
                 {"bottom", bottom}, {"hold", hold}, {"sound", sound}, {"tips", tips}, {"preview", preview}, {"words", words},
                 {"swipe", swipe}, {"curved", curved}, {"panel", panel}, {"scale", scale}, {"tone", tone}, {"recent", recent},
-                {"fav", fav}};
+                {"fav", fav}, {"pcIme", pcIme}};
     }
     void FromJson(const nlohmann::json& j) {
         if (!j.is_object()) return;
@@ -58,6 +59,7 @@ struct Config {
         get("tone", tone);
         get("recent", recent);
         get("fav", fav);
+        get("pcIme", pcIme);
     }
 };
 

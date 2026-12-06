@@ -1,6 +1,7 @@
 #include "audio.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #ifndef __ANDROID__
@@ -17,8 +18,19 @@ namespace rv {
 
 bool AudioPlayer::Start() {
     Stop();
-    if (!m_decoder.Init(rc::kAudioSampleRate, 2)) return false;
-    m_jitter.Configure(2, rc::kAudioSampleRate, 30, 150);
+    for (int ch = 0; ch < kMaxAudioChannels; ++ch) {
+        std::lock_guard lock(m_channels[ch].mutex);
+        if (!m_channels[ch].decoder.Init(rc::kAudioSampleRate, 2)) {
+            if (ch == 0) return false;
+            m_channels[ch].initialized = false;
+            m_channels[ch].active = false;
+            continue;
+        }
+        m_channels[ch].jitter.Configure(2, rc::kAudioSampleRate, 30, 150);
+        m_channels[ch].initialized = true;
+        m_channels[ch].active = (ch == 0);
+        m_channels[ch].lastSeq = 0;
+    }
     AAudioStreamBuilder* b = nullptr;
     AAudio_createStreamBuilder(&b);
     AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
@@ -53,11 +65,7 @@ void AudioPlayer::Stop() {
 
 aaudio_data_callback_result_t AudioPlayer::Callback(AAudioStream*, void* user, void* audio, int32_t frames) {
     auto* self = static_cast<AudioPlayer*>(user);
-    auto* out = static_cast<int16_t*>(audio);
-    self->m_jitter.Pop(out, frames);
-    const float v = self->m_volume;
-    if (v < 0.999f)
-        for (int i = 0; i < frames * 2; i++) out[i] = int16_t(out[i] * v);
+    self->Mix(static_cast<int16_t*>(audio), frames);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
@@ -91,8 +99,19 @@ pa_simple* OpenPulse(pa_stream_direction_t direction, int channels, const char* 
 
 bool AudioPlayer::Start() {
     Stop();
-    if (!m_decoder.Init(rc::kAudioSampleRate, 2)) return false;
-    m_jitter.Configure(2, rc::kAudioSampleRate, 30, 150);
+    for (int ch = 0; ch < kMaxAudioChannels; ++ch) {
+        std::lock_guard lock(m_channels[ch].mutex);
+        if (!m_channels[ch].decoder.Init(rc::kAudioSampleRate, 2)) {
+            if (ch == 0) return false;
+            m_channels[ch].initialized = false;
+            m_channels[ch].active = false;
+            continue;
+        }
+        m_channels[ch].jitter.Configure(2, rc::kAudioSampleRate, 30, 150);
+        m_channels[ch].initialized = true;
+        m_channels[ch].active = (ch == 0);
+        m_channels[ch].lastSeq = 0;
+    }
     m_stream = OpenPulse(PA_STREAM_PLAYBACK, 2, "PC audio", 20);
     if (!m_stream) return false;
     m_running = true;
@@ -113,10 +132,7 @@ void AudioPlayer::Run() {
     constexpr int kFrames = 480;  // 10 ms
     int16_t out[kFrames * 2];
     while (m_running) {
-        m_jitter.Pop(out, kFrames);
-        const float v = m_volume;
-        if (v < 0.999f)
-            for (int i = 0; i < kFrames * 2; i++) out[i] = int16_t(out[i] * v);
+        Mix(out, kFrames);
         int error = 0;
         if (pa_simple_write(static_cast<pa_simple*>(m_stream), out, sizeof(out), &error) < 0) {
             RC_LOGW("PulseAudio: playback stopped: %s", pa_strerror(error));
@@ -128,39 +144,112 @@ void AudioPlayer::Run() {
 
 #endif
 
-int AudioPlayer::BufferedMs() { return m_jitter.BufferedFrames() * 1000 / int(rc::kAudioSampleRate); }
+void AudioPlayer::Mix(int16_t* out, int32_t frames) {
+    constexpr int32_t kChunk = 256;
+    int16_t scratch[kChunk * 2];
+    int32_t done = 0;
+    while (done < frames) {
+        const int32_t n = std::min<int32_t>(kChunk, frames - done);
+        int16_t* dst = out + done * 2;
+        {
+            std::lock_guard lock(m_channels[0].mutex);
+            if (m_channels[0].active && m_channels[0].initialized) {
+                m_channels[0].jitter.Pop(dst, n);
+                const float g0 = m_channels[0].muted ? 0.f : m_channels[0].volume.load();
+                ScaleStereoPcm16(dst, n, g0);
+            } else {
+                std::memset(dst, 0, size_t(n) * 2 * sizeof(int16_t));
+            }
+        }
+        for (int ch = 1; ch < kMaxAudioChannels; ++ch) {
+            std::lock_guard lock(m_channels[ch].mutex);
+            if (!m_channels[ch].active || !m_channels[ch].initialized) continue;
+            // Always drain the companion jitter buffer so muting doesn't build latency.
+            m_channels[ch].jitter.Pop(scratch, n);
+            const float g = m_channels[ch].muted ? 0.f : m_channels[ch].volume.load();
+            MixStereoPcm16(dst, scratch, n, g);
+        }
+        done += n;
+    }
+}
 
-void AudioPlayer::PushPacket(const uint8_t* data, size_t size) {
+void AudioPlayer::SetChannelVolume(int channel, float v) {
+    if (channel < 0 || channel >= kMaxAudioChannels) return;
+    m_channels[channel].volume = std::clamp(v, 0.f, 1.f);
+}
+
+void AudioPlayer::SetChannelMuted(int channel, bool muted) {
+    if (channel < 0 || channel >= kMaxAudioChannels) return;
+    m_channels[channel].muted = muted;
+}
+
+void AudioPlayer::ResetChannel(int channel) {
+    if (channel < 0 || channel >= kMaxAudioChannels) return;
+    std::lock_guard lock(m_channels[channel].mutex);
+    m_channels[channel].active = false;
+    m_channels[channel].lastSeq = 0;
+    m_channels[channel].jitter.Clear();
+}
+
+int AudioPlayer::BufferedMs() {
+    std::lock_guard lock(m_channels[0].mutex);
+    return m_channels[0].jitter.BufferedFrames() * 1000 / int(rc::kAudioSampleRate);
+}
+
+void AudioPlayer::PushPacket(int channel, const uint8_t* data, size_t size) {
+    if (channel < 0 || channel >= kMaxAudioChannels) return;
     if (m_restart.exchange(false)) Start();  // device change (e.g. headphones plugged in)
     if (size < sizeof(rc::AudioPacketHeader)) return;
     rc::AudioPacketHeader h;
     std::memcpy(&h, data, sizeof(h));
     int16_t pcm[5760 * 2];
-    std::lock_guard lock(m_mutex);
+    Channel& c = m_channels[channel];
+    std::lock_guard lock(c.mutex);
+    if (!c.initialized) return;
+    c.active = true;
     // Too late (a newer packet was already played): playing it now would scramble the
     // sound. A big jump back means the PC restarted its stream.
-    const int32_t ahead = int32_t(h.sequence - m_lastSeq);
-    if (m_lastSeq && ahead <= 0 && ahead > -500) return;
-    if (m_lastSeq && h.sequence > m_lastSeq + 1 && h.sequence - m_lastSeq < 5) {
+    const int32_t ahead = int32_t(h.sequence - c.lastSeq);
+    if (c.lastSeq && ahead <= 0 && ahead > -500) return;
+    if (c.lastSeq && h.sequence > c.lastSeq + 1 && h.sequence - c.lastSeq < 5) {
         // Packet loss concealment for short gaps.
-        for (uint32_t s = m_lastSeq + 1; s < h.sequence; s++) {
-            const int n = m_decoder.Decode(nullptr, 0, pcm, h.frameSamples);
-            if (n > 0) m_jitter.Push(pcm, n);
+        for (uint32_t s = c.lastSeq + 1; s < h.sequence; s++) {
+            const int n = c.decoder.Decode(nullptr, 0, pcm, h.frameSamples);
+            if (n > 0) c.jitter.Push(pcm, n);
         }
     }
-    m_lastSeq = h.sequence;
-    const int n = m_decoder.Decode(data + sizeof(h), int(size - sizeof(h)), pcm, 5760);
-    if (n > 0) m_jitter.Push(pcm, n);
+    c.lastSeq = h.sequence;
+    const int n = c.decoder.Decode(data + sizeof(h), int(size - sizeof(h)), pcm, 5760);
+    if (n > 0) c.jitter.Push(pcm, n);
 }
 
 // ---------------------------------------------------------------------------
 
 #ifdef __ANDROID__
 
+// What "100%" on the microphone volume slider sends. The voice-communication preset has the
+// headset boost the voice itself (Quest's automatic gain), and passed through unchanged it
+// came out far too loud in games and voice chat. Half (-6 dB) is 100%; 200% is the old level.
+constexpr float kMicReference = 0.5f;
+
 bool MicCapture::Start(PacketSink sink) {
     Stop();
     m_sink = std::move(sink);
-    if (!m_encoder.Init(rc::kAudioSampleRate, 1, 48000, true)) return false;
+    if (!InitEncoder() || !OpenStream()) return false;
+    m_running = true;
+    m_thread = std::thread([this] { Run(); });
+    return true;
+}
+
+void MicCapture::Stop() {
+    m_running = false;
+    if (m_thread.joinable()) m_thread.join();
+    CloseStream();
+    m_restart = false;
+    m_pending.clear();
+}
+
+bool MicCapture::OpenStream() {
     AAudioStreamBuilder* b = nullptr;
     AAudio_createStreamBuilder(&b);
     AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
@@ -170,6 +259,7 @@ bool MicCapture::Start(PacketSink sink) {
     AAudioStreamBuilder_setSampleRate(b, rc::kAudioSampleRate);
     AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
     AAudioStreamBuilder_setDataCallback(b, Callback, this);
+    AAudioStreamBuilder_setErrorCallback(b, ErrorCallback, this);
     const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &m_stream);
     AAudioStreamBuilder_delete(b);
     if (r != AAUDIO_OK) {
@@ -177,42 +267,116 @@ bool MicCapture::Start(PacketSink sink) {
         m_stream = nullptr;
         return false;
     }
+    // Set before the stream starts: the callback reads them without a lock.
     m_rate = AAudioStream_getSampleRate(m_stream);
     m_channels = std::max(1, int(AAudioStream_getChannelCount(m_stream)));
     m_float = AAudioStream_getFormat(m_stream) == AAUDIO_FORMAT_PCM_FLOAT;
-    m_resamplePos = 0;
-    m_prevSample = 0;
-    RC_LOGI("Microphone: %d Hz, %d channel(s), %s%s", m_rate, m_channels, m_float ? "float" : "16-bit",
-            m_rate != int(rc::kAudioSampleRate) || m_channels != 1 || m_float ? ", converting to 48 kHz mono 16-bit" : "");
-    AAudioStream_requestStart(m_stream);
+    m_ring.Clear();
+    m_pending.clear();
+    m_resampler.Configure(m_rate, 1, true, rc::kAudioSampleRate);
+    m_resampler.Reset();
+    m_preproc.Reset(rc::kAudioSampleRate);
+    RC_LOGI("Microphone: %d Hz, %d channel(s), %s, burst %d frames, performance mode %d, input preset %d%s", m_rate,
+            m_channels, m_float ? "float" : "16-bit", int(AAudioStream_getFramesPerBurst(m_stream)),
+            int(AAudioStream_getPerformanceMode(m_stream)), int(AAudioStream_getInputPreset(m_stream)),
+            m_rate != int(rc::kAudioSampleRate) || m_channels != 1 ? ", converting to 48 kHz mono" : "");
+    const aaudio_result_t started = AAudioStream_requestStart(m_stream);
+    if (started != AAUDIO_OK) {
+        RC_LOGW("Microphone didn't start: %s", AAudio_convertResultToText(started));
+        CloseStream();
+        return false;
+    }
     return true;
 }
 
-void MicCapture::Stop() {
+void MicCapture::CloseStream() {
     if (m_stream) {
         AAudioStream_requestStop(m_stream);
         AAudioStream_close(m_stream);
         m_stream = nullptr;
     }
-    m_pending.clear();
 }
 
 aaudio_data_callback_result_t MicCapture::Callback(AAudioStream*, void* user, void* audio, int32_t frames) {
-    static_cast<MicCapture*>(user)->OnSamples(audio, frames);
+    auto* self = static_cast<MicCapture*>(user);
+    const int ch = self->m_channels;
+    constexpr int32_t kChunk = 512;
+    float tmp[kChunk];
+    // Mono float in -1 .. 1: the channels averaged, 16-bit scaled down.
+    const float scale = (self->m_float ? 1.f : 1.f / 32768.f) / float(ch);
+    for (int32_t done = 0; done < frames;) {
+        const int32_t n = std::min(kChunk, frames - done);
+        if (self->m_float) {
+            const float* in = static_cast<const float*>(audio) + size_t(done) * size_t(ch);
+            for (int32_t i = 0; i < n; i++) {
+                float sum = 0;
+                for (int c = 0; c < ch; c++) sum += in[size_t(i) * size_t(ch) + size_t(c)];
+                tmp[i] = sum * scale;
+            }
+        } else {
+            const int16_t* in = static_cast<const int16_t*>(audio) + size_t(done) * size_t(ch);
+            for (int32_t i = 0; i < n; i++) {
+                int sum = 0;
+                for (int c = 0; c < ch; c++) sum += in[size_t(i) * size_t(ch) + size_t(c)];
+                tmp[i] = float(sum) * scale;
+            }
+        }
+        self->m_ring.Write(tmp, size_t(n));  // a full ring drops the newest (counted by Dropped())
+        done += n;
+    }
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+void MicCapture::ErrorCallback(AAudioStream*, void* user, aaudio_result_t error) {
+    // The stream can't be closed from here; the encode thread reopens it.
+    if (error == AAUDIO_ERROR_DISCONNECTED) static_cast<MicCapture*>(user)->m_restart = true;
+}
+
+void MicCapture::Run() {
+    constexpr size_t kChunk = 512;
+    float tmp[kChunk];
+    bool reopenFailed = false;
+    while (m_running) {
+        if (m_restart.exchange(false)) {
+            CloseStream();
+            if (OpenStream()) {
+                RC_LOGI("Microphone reopened after the input device changed");
+                reopenFailed = false;
+            } else {
+                if (!reopenFailed) RC_LOGW("Microphone: couldn't reopen; retrying");
+                reopenFailed = true;
+                m_restart = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                continue;
+            }
+        }
+        const size_t n = m_ring.Read(tmp, kChunk);
+        if (n == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            continue;
+        }
+        m_resampler.Process(tmp, int(n), m_pending);
+        ProcessAndSend();
+    }
 }
 
 #else  // PulseAudio: asked for 48 kHz mono 16-bit, so no conversion is needed
 
+constexpr float kMicReference = 1.f;  // no voice preset boosting it here
+
 bool MicCapture::Start(PacketSink sink) {
     Stop();
     m_sink = std::move(sink);
-    if (!m_encoder.Init(rc::kAudioSampleRate, 1, 48000, true)) return false;
+    if (!InitEncoder()) return false;
     m_stream = OpenPulse(PA_STREAM_RECORD, 1, "Microphone", 10);
     if (!m_stream) return false;
     m_rate = int(rc::kAudioSampleRate);
     m_channels = 1;
     m_float = false;
+    m_resampler.Configure(m_rate, 1, false, rc::kAudioSampleRate);
+    m_resampler.Reset();
+    m_preproc.Reset(rc::kAudioSampleRate);
+    m_pending.clear();
     RC_LOGI("Microphone: 48 kHz mono through PulseAudio");
     m_running = true;
     m_thread = std::thread([this] { Run(); });
@@ -230,65 +394,58 @@ void MicCapture::Stop() {
 }
 
 void MicCapture::Run() {
-    constexpr int kFrames = 480;  // 10 ms
-    int16_t in[kFrames];
+    int16_t in[kFrame];
     while (m_running) {
         int error = 0;
         if (pa_simple_read(static_cast<pa_simple*>(m_stream), in, sizeof(in), &error) < 0) {
             RC_LOGW("PulseAudio: microphone stopped: %s", pa_strerror(error));
+            m_running = false;  // Running() turns false, so the next Start reopens it
             break;
         }
-        OnSamples(in, kFrames);
+        m_pending.insert(m_pending.end(), in, in + kFrame);
+        ProcessAndSend();
     }
 }
 
 #endif
 
-void MicCapture::OnSamples(const void* audio, int32_t frames) {
-    const auto* in = static_cast<const int16_t*>(audio);
-    if (m_muted) return;
-    const int ch = m_channels;
-    if (m_rate == int(rc::kAudioSampleRate) && ch == 1 && !m_float) {
-        m_pending.insert(m_pending.end(), in, in + frames);
-    } else {
-        // Treated as 48 kHz, audio at another rate would play too fast or too slow and at
-        // the wrong pitch (a "voice changer"). Mix down to mono and resample linearly.
-        const double step = double(m_rate) / rc::kAudioSampleRate;  // input frames per output sample
-        for (int32_t i = 0; i < frames; i++) {
-            int sum = 0;
-            for (int c = 0; c < ch; c++) {
-                const size_t k = size_t(i) * ch + c;
-                sum += m_float ? int(std::clamp(static_cast<const float*>(audio)[k], -1.f, 1.f) * 32767.f) : in[k];
-            }
-            const int16_t cur = int16_t(sum / ch);
-            while (m_resamplePos < 1.0) {
-                const double p = m_resamplePos;
-                m_pending.push_back(int16_t(m_prevSample + (cur - m_prevSample) * p));
-                m_resamplePos += step;
-            }
-            m_resamplePos -= 1.0;
-            m_prevSample = cur;
-        }
-    }
-    constexpr int kFrame = 480;  // 10 ms
-    uint8_t packet[sizeof(rc::AudioPacketHeader) + 1000];
-    while (m_pending.size() >= size_t(kFrame)) {
-        if (const float gain = m_gain; gain != 1.f)
-            for (int i = 0; i < kFrame; i++)
-                m_pending[size_t(i)] = int16_t(std::clamp(int(m_pending[size_t(i)] * gain), -32768, 32767));
+bool MicCapture::InitEncoder() {
+    rc::AudioEncoderConfig cfg{};
+    cfg.sampleRate = rc::kAudioSampleRate;
+    cfg.channels = 1;
+    cfg.bitrate = 96000;  // transparent mono voice at 10 ms CELT, 120 bytes a packet
+    cfg.lowDelay = true;
+    cfg.voice = true;
+    cfg.complexity = 10;
+    cfg.inbandFec = false;
+    cfg.packetLossPerc = 0;  // anything above 0 weakens CELT's pitch prefilter
+    return m_encoder.Init(cfg);
+}
+
+void MicCapture::ProcessAndSend() {
+    constexpr int kMaxPayload = 1000;
+    uint8_t packet[sizeof(rc::AudioPacketHeader) + kMaxPayload];
+    size_t done = 0;
+    while (m_pending.size() - done >= size_t(kFrame)) {
+        int16_t* frame = m_pending.data() + done;
+        // Muted still sends: the gain ramps down to silence (no pop), which Opus codes in a
+        // few bytes, and unmuting ramps back up from fresh audio.
+        const float targetGain = m_muted.load() ? 0.f : m_gain.load() * kMicReference;
+        m_preproc.Process(frame, kFrame, targetGain);
         rc::AudioPacketHeader h{};
         h.stream = uint8_t(rc::AudioStream::MicToPc);
         h.channels = 1;
         h.frameSamples = kFrame;
         h.sequence = ++m_seq;
         h.timestampNs = uint64_t(rc::NowNs());
-        const int n = m_encoder.Encode(m_pending.data(), kFrame, packet + sizeof(h), 1000);
+        const int n = m_encoder.Encode(frame, kFrame, packet + sizeof(h), kMaxPayload);
         if (n > 0 && m_sink) {
             std::memcpy(packet, &h, sizeof(h));
             m_sink(packet, sizeof(h) + size_t(n));
         }
-        m_pending.erase(m_pending.begin(), m_pending.begin() + kFrame);
+        done += size_t(kFrame);
     }
+    if (done) m_pending.erase(m_pending.begin(), m_pending.begin() + std::ptrdiff_t(done));
 }
 
 }  // namespace rv

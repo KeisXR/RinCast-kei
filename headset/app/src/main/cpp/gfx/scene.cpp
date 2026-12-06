@@ -75,14 +75,53 @@ void main() {
 }
 )";
 
-static const char* kPanelExtFs = R"(
+// The desktop picture adjustments (gfx/desktop_post.h has the same math, and the reasons): CAS
+// sharpening, then contrast, then brightness, all on the gamma-encoded video. Needs uTex declared.
+static const char* kDesktopPostFs = R"(
+uniform vec3 uPost;  // sharpening (0 = off), contrast (1 = unchanged), gamma-space gain
+vec3 PostContrast(vec3 g, float c) {
+    g = clamp(g, 0.0, 1.0);
+    vec3 lo = 0.5 * pow(2.0 * g, vec3(c));
+    vec3 hi = 1.0 - 0.5 * pow(max(2.0 - 2.0 * g, 0.0), vec3(c));
+    return mix(lo, hi, step(0.5, g));
+}
+// uv: in the decoder buffer.
+vec3 DesktopPicture(vec2 uv) {
+    vec3 c = texture(uTex, uv).rgb;
+    if (uPost.x > 0.001) {
+        vec2 t = 1.0 / vec2(textureSize(uTex, 0));
+        vec3 n = texture(uTex, uv - vec2(0.0, t.y)).rgb;
+        vec3 s = texture(uTex, uv + vec2(0.0, t.y)).rgb;
+        vec3 e = texture(uTex, uv + vec2(t.x, 0.0)).rgb;
+        vec3 w = texture(uTex, uv - vec2(t.x, 0.0)).rgb;
+        vec3 mn = min(c, min(min(n, s), min(e, w)));
+        vec3 mx = max(c, max(max(n, s), max(e, w)));
+        vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+        vec3 wt = -amp * (0.2 * uPost.x);
+        c = clamp((c + wt * (n + s + e + w)) / (1.0 + 4.0 * wt), 0.0, 1.0);
+    }
+    if (uPost.y != 1.0) c = PostContrast(c, uPost.y);
+    return clamp(c * uPost.z, 0.0, 1.0);
+}
+)";
+
+// The video's uniforms, ahead of kDesktopPostFs, which samples it.
+static const char* kExtVideoFs = R"(
 uniform samplerExternalOES uTex;
 uniform vec4 uCrop;  // visible part of the decoder buffer: offset.xy, scale.zw
+)";
+// Without it (a driver that won't build kDesktopPostFs): the picture as it comes.
+static const char* kDesktopPostPlainFs = R"(
+uniform vec3 uPost;
+vec3 DesktopPicture(vec2 uv) { return texture(uTex, uv).rgb; }
+)";
+
+static const char* kPanelExtFs = R"(
 void main() {
     float m = cornerMask();
     if (uHole == 1) { if (m < 0.5) discard; oColor = vec4(0.0); return; }
     // Video is gamma encoded; linearize because eye buffers are sRGB targets.
-    vec3 g = texture(uTex, uCrop.xy + vUv * uCrop.zw).rgb;
+    vec3 g = DesktopPicture(uCrop.xy + vUv * uCrop.zw);
     vec4 c = vec4(mix(g / 12.92, pow((g + 0.055) / 1.055, vec3(2.4)), step(0.04045, g)), 1.0);
     oColor = vec4(c.rgb * uBrightness, 1.0) * uOpacity * m;
     if (oColor.a < 0.02) discard;
@@ -178,6 +217,15 @@ void main() {
     vec2 uv = Foveate(vec2(vUv.x, 1.0 - vUv.y));
     vec3 g = texture(uTex, uCrop.xy + uv * uCrop.zw).rgb;
     oColor = vec4(ToLayer(g), 1.0);
+}
+)";
+// A PC monitor into its layer image, through the desktop adjustments (kDesktopPostFs).
+static const char* kBlitExtDesktopFs = R"(
+in vec2 vUv;
+out vec4 oColor;
+void main() {
+    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
+    oColor = vec4(ToLayer(DesktopPicture(uCrop.xy + uv * uCrop.zw)), 1.0);
 }
 )";
 // The video as it is, gamma-encoded: the upscaler's input. External textures can't be gathered.
@@ -294,15 +342,17 @@ out vec4 oColor;
 void main() { oColor = texture(uTex, vUv); }
 )";
 
-static std::string WithExt(const char* fs) {
-    return std::string("#extension GL_OES_EGL_image_external_essl3 : require\n") + kPanelFsCommon + fs;
+static std::string WithExt(const char* fs, const char* post) {
+    return std::string("#extension GL_OES_EGL_image_external_essl3 : require\n") + kPanelFsCommon + kExtVideoFs + post + fs;
 }
 
 bool SceneRenderer::Init() {
     bool ok = m_panel2D.Build(kPanelVs, (std::string(kPanelFsCommon) + kPanel2DFs).c_str(), "panel2d");
     // GLSL requires #extension before any other statement: build the source with it first.
-    const std::string extFs = WithExt(kPanelExtFs);
-    ok &= m_panelExt.Build(kPanelVs, extFs.c_str(), "panelExt");
+    // Monitors drawn into the eye images get the desktop adjustments too; should the driver not
+    // take that shader, they're shown without.
+    m_desktopPostReady = m_panelExt.Build(kPanelVs, WithExt(kPanelExtFs, kDesktopPostFs).c_str(), "panelExt");
+    if (!m_desktopPostReady) ok &= m_panelExt.Build(kPanelVs, WithExt(kPanelExtFs, kDesktopPostPlainFs).c_str(), "panelExt");
     ok &= m_beam.Build(kBeamVs, kBeamFs, "beam");
     ok &= m_dot.Build(kDotVs, kDotFs, "dot");
     // The video is gamma encoded and the layer images are sRGB. With sRGB writes switched off
@@ -322,6 +372,8 @@ bool SceneRenderer::Init() {
     m_upscalerReady = m_kept.Build(kBlitVs, (toLayer + kKeptFs).c_str(), "kept") && m_upscalerReady;
     m_upscalerReady = m_keptMoved.Build(kBlitVs, (toLayer + kKeptMovedFs).c_str(), "keptMoved") && m_upscalerReady;
     ok &= m_blitExt.Build(kBlitVs, blitExt.c_str(), "blitExt");
+    const std::string blitDesktop = ext + toLayer + kExtVideoFs + kDesktopPostFs + kBlitExtDesktopFs;
+    m_desktopPostReady = m_blitExtDesktop.Build(kBlitVs, blitDesktop.c_str(), "blitExtDesktop") && m_desktopPostReady;
     ok &= m_blit2D.Build(kBlitVs, kBlit2DFs, "blit2d");
 
     // Grid: (segments + 1) x 2 vertices as a triangle strip.
@@ -353,7 +405,11 @@ void SceneRenderer::Panel(const PanelDraw& p) {
     glUniform1f(prog.Uniform("uBrightness"), p.brightness);
     glUniform1f(prog.Uniform("uCorner"), p.cornerRadius);
     glUniform1i(prog.Uniform("uHole"), !p.holePunch ? 0 : p.holeFromAlpha ? 2 : 1);
-    if (p.source == PanelSource::External) glUniform4fv(prog.Uniform("uCrop"), 1, p.crop);
+    if (p.source == PanelSource::External) {
+        glUniform4fv(prog.Uniform("uCrop"), 1, p.crop);
+        const DesktopPostProcess post = p.post.Clamped();
+        glUniform3f(prog.Uniform("uPost"), post.sharpening, post.contrast, post.GammaGain());
+    }
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(p.source == PanelSource::External ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D, p.texture);
     glUniform1i(prog.Uniform("uTex"), 0);
@@ -460,6 +516,26 @@ void SceneRenderer::BlitExternal(GLuint texture, int width, int height, const fl
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
     glUniform1i(m_blitExt.Uniform("uTex"), 0);
+    glBindVertexArray(EmptyVao());
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+void SceneRenderer::BlitExternal(GLuint texture, int width, int height, const float* crop, const DesktopPostProcess& post) {
+    if (!m_desktopPostReady) return BlitExternal(texture, width, height, crop);
+    static const float kFull[4] = {0, 0, 1, 1};
+    const DesktopPostProcess p = post.Clamped();
+    glViewport(0, 0, width, height);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    DiscardTarget();
+    RawSrgbWrites raw(m_rawSrgbWrites);
+    m_blitExtDesktop.Use();
+    glUniform4f(m_blitExtDesktop.Uniform("uRect"), 0, 0, 1, 1);
+    glUniform4fv(m_blitExtDesktop.Uniform("uCrop"), 1, crop ? crop : kFull);
+    glUniform3f(m_blitExtDesktop.Uniform("uPost"), p.sharpening, p.contrast, p.GammaGain());
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
+    glUniform1i(m_blitExtDesktop.Uniform("uTex"), 0);
     glBindVertexArray(EmptyVao());
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }

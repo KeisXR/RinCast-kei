@@ -47,6 +47,7 @@ struct Settings {
     // Audio
     bool streamAudio = true;
     bool micPassthrough = true;
+    bool micNoiseSuppression = true;  // RNNoise on the headset microphone
     bool switchDefaultAudio = true;
     bool playOnPcToo = false;
     std::string audioDevices = "auto";  // auto | rincast | steam | system

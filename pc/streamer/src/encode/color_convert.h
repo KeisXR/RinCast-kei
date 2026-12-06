@@ -5,6 +5,8 @@
 
 #include <d3d11_4.h>
 
+#include <cstdint>
+
 #include "../util.h"
 
 namespace rcs {
@@ -15,10 +17,21 @@ class ColorConverter {
     bool Init(ID3D11Device* device, UINT width, UINT height, bool tenBit);
     // Converts `rgb` (any size; scaled to fit) into the YUV target.
     bool Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb);
+    // Foveated encoding (see Foveator, whose squeeze this is): `frame` holds both eyes side by
+    // side at eyeWidth x eyeHeight each; the YUV target (Init's size) is the squeezed frame.
+    // One pass straight from the game's frame to YUV, without the squeezed RGB copy in between.
+    // foveaStart: per eye, where the full-density square starts (x, y from the top, 0..1).
+    bool ConvertFoveated(ID3D11DeviceContext* ctx, ID3D11Texture2D* frame, uint32_t eyeWidth, uint32_t eyeHeight,
+                         float fovea, const float foveaStart[2][2]);
     ID3D11Texture2D* Output() const { return m_yuv.Get(); }
     DXGI_FORMAT Format() const { return m_tenBit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12; }
 
    private:
+    // The input's view, cached for the most recent texture.
+    bool CacheInput(ID3D11Texture2D* rgb);
+    // Draws the Y plane with psY, then the UV plane with psUV.
+    void DrawPlanes(ID3D11DeviceContext* ctx, ID3D11PixelShader* psY, ID3D11PixelShader* psUV);
+
     ComPtr<ID3D11Device> m_device;
     ComPtr<ID3D11Texture2D> m_yuv;
     ComPtr<ID3D11RenderTargetView> m_rtvY;
@@ -28,6 +41,10 @@ class ColorConverter {
     ComPtr<ID3D11PixelShader> m_psUV;
     ComPtr<ID3D11SamplerState> m_sampler;
     ComPtr<ID3D11RasterizerState> m_raster;
+    // Foveated conversion, created on its first use.
+    ComPtr<ID3D11PixelShader> m_fovPsY;
+    ComPtr<ID3D11PixelShader> m_fovPsUV;
+    ComPtr<ID3D11Buffer> m_fovParams;
     // SRV cache for the most recent input texture.
     ID3D11Texture2D* m_lastInput = nullptr;
     ComPtr<ID3D11ShaderResourceView> m_inputSrv;

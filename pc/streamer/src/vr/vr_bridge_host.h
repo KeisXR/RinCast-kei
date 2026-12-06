@@ -37,6 +37,8 @@ class VrBridgeHost {
     // the headset has frames waiting and shows them without getting new ones as fast, until
     // none wait, instead of skipping one.
     void SlipVsync(int64_t slipNs);
+    // Clears learned clock drift and pending shift/slip when a VR stream starts or resumes.
+    void ResetPhase();
     // While SteamVR runs on our driver: how long a pose published at `atNs` waits until the
     // driver picks one up for its next frame (1 ms before its vsync), 0 to one period.
     bool PoseWaitNs(int64_t atNs, int64_t& waitNs, int64_t& periodNs) const;

@@ -7,6 +7,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #ifdef __ANDROID__
+#include <android/hardware_buffer.h>
 #include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
 #endif
@@ -46,7 +47,9 @@ class VideoDecoder {
     static DecoderCaps Capabilities();
 
     // fps: the stream's frame rate, which the decoder books its share of the hardware for.
-    bool Init(rc::VideoCodec codec, int width, int height, float fps);
+    // vrStream: the VR stream, which has the decoder to itself (desktop streams are stopped):
+    // it books more of the hardware, and keeps fewer decoded pictures waiting.
+    bool Init(rc::VideoCodec codec, int width, int height, float fps, bool vrStream = false);
     void Shutdown();
 
     // Network thread. Frames before the first keyframe are dropped. `recovery`: the PC
@@ -99,8 +102,10 @@ class VideoDecoder {
     rc::VideoCodec m_codec = rc::VideoCodec::HEVC;
     int m_width = 0, m_height = 0;
     float m_fps = 90;
+    bool m_vrStream = false;
 #ifdef __ANDROID__
     void ReleaseImage(AImage* image, EGLImageKHR egl);
+    bool StartCodec(const std::vector<uint8_t>& keyframe, int32_t operatingRate);
     AMediaCodec* m_codecHandle = nullptr;
     AImageReader* m_reader = nullptr;
     ANativeWindow* m_window = nullptr;
@@ -162,8 +167,25 @@ class VideoDecoder {
     float m_crop[4] = {0, 0, 1, 1};
 #ifdef __ANDROID__
     AImage* m_image = nullptr;
+    // Owned by this image (destroyed with it); EGL_NO_IMAGE_KHR when the cache below owns it.
     EGLImageKHR m_eglImage = EGL_NO_IMAGE_KHR;
     std::deque<std::pair<AImage*, EGLImageKHR>> m_retired;
+    // One EGLImage per decoder output buffer, made once and reused while the image reader cycles
+    // through its buffers (as SurfaceTexture does), instead of one made and destroyed per frame.
+    // Each entry holds a reference on its buffer, so the pointer can't be reused for another one.
+    struct CachedImage {
+        AHardwareBuffer* buffer = nullptr;  // acquired
+        uint64_t id = 0;                    // AHardwareBuffer_getId
+        EGLDisplay display = EGL_NO_DISPLAY;
+        EGLImageKHR image = EGL_NO_IMAGE_KHR;
+        uint64_t lastUse = 0;  // m_latchSerial when last shown
+    };
+    std::vector<CachedImage> m_eglCache;
+    uint64_t m_latchSerial = 0;
+    // The EGLImage to show `hb` with; `cached`: owned by m_eglCache rather than the caller.
+    EGLImageKHR ImageFor(AHardwareBuffer* hb, bool& cached);
+    void DropCachedImage(size_t i);
+    void ClearImageCache();
     // Decoded pictures still in the decoder, oldest first (see HandOver).
     void HandOver();
     std::mutex m_heldMutex;

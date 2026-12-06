@@ -416,6 +416,7 @@ inline constexpr const char* kVrPhase = "vr.phase";
 inline constexpr const char* kServerInfo = "server.info";
 inline constexpr const char* kSettings = "settings";
 inline constexpr const char* kMonitors = "desktop.monitors";
+inline constexpr const char* kPhysicalMouse = "desktop.physicalMouse";
 inline constexpr const char* kGames = "games";
 inline constexpr const char* kVrState = "vr.state";                 // idle / launching / running / error
 inline constexpr const char* kStreamConfig = "stream.config";       // codec + resolution per stream
@@ -426,7 +427,11 @@ inline constexpr const char* kNotice = "notice";
 // one vsync period), "lowNs" for the 2% that waited least (below 0: missed it), "periodNs".
 // A headset may hold its poses back by up to that much less a margin, and sample them later.
 inline constexpr const char* kVrPoseWait = "vr.poseWait";
+// Bidirectional plain-text clipboard sync (up to kMaxClipboardBytes UTF-8).
+inline constexpr const char* kClipboard = "clipboard.set";
 }  // namespace msg
+
+inline constexpr size_t kMaxClipboardBytes = 65536;
 
 // How fast the PC moves its VR frame timing for a "slipNs": 3% of the time that passes, so a
 // whole frame at 120 Hz takes 280 ms and the game runs 3% slow for that long. The headset

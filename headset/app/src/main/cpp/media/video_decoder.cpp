@@ -4,6 +4,8 @@
 #include <android/hardware_buffer.h>
 #include <media/NdkMediaFormat.h>
 
+#include <dlfcn.h>
+
 #include <cstring>
 #include <string>
 #include <sys/resource.h>
@@ -20,9 +22,26 @@ PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC pGetNativeClientBuffer = nullptr;
 PFNEGLCREATEIMAGEKHRPROC pCreateImage = nullptr;
 PFNEGLDESTROYIMAGEKHRPROC pDestroyImage = nullptr;
 PFNGLEGLIMAGETARGETTEXTURE2DOESPROC pImageTargetTexture = nullptr;
+// AHardwareBuffer_getId is API 31 (minSdk is 29): looked up at run time. Without it EGLImages
+// are made per frame, as before.
+using GetBufferIdProc = int (*)(const AHardwareBuffer*, uint64_t*);
+GetBufferIdProc pGetBufferId = nullptr;
+
+// EGLImages kept: more than the image reader's buffers plus the decoder's own (8 + a few).
+// Fewer would only mean some are made again, never a wrong picture.
+constexpr size_t kMaxCachedImages = 16;
+// Not shown for this many frames: the buffer left the reader's set (the stream changed size,
+// the decoder reallocated). Let it go rather than keep its memory alive.
+constexpr uint64_t kCachedImageIdleFrames = 240;
 
 void LoadEglProcs() {
     if (pCreateImage) return;
+    for (const char* lib : {"libnativewindow.so", "libandroid.so"}) {
+        if (void* h = dlopen(lib, RTLD_NOW)) {  // never closed: the library stays loaded anyway
+            pGetBufferId = reinterpret_cast<GetBufferIdProc>(dlsym(h, "AHardwareBuffer_getId"));
+            if (pGetBufferId) break;
+        }
+    }
     pGetNativeClientBuffer = reinterpret_cast<PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC>(
         eglGetProcAddress("eglGetNativeClientBufferANDROID"));
     pCreateImage = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
@@ -92,12 +111,13 @@ DecoderCaps VideoDecoder::Capabilities() {
     return caps;
 }
 
-bool VideoDecoder::Init(rc::VideoCodec codec, int width, int height, float fps) {
+bool VideoDecoder::Init(rc::VideoCodec codec, int width, int height, float fps, bool vrStream) {
     LoadEglProcs();
     m_codec = codec;
     m_width = width;
     m_height = height;
     m_fps = fps > 1 ? fps : 90;
+    m_vrStream = vrStream;
     const media_status_t st = AImageReader_newWithUsage(width, height, AIMAGE_FORMAT_PRIVATE,
                                                         AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 8, &m_reader);
     if (st != AMEDIA_OK) {
@@ -133,6 +153,7 @@ void VideoDecoder::Shutdown() {
     m_eglImage = EGL_NO_IMAGE_KHR;
     for (auto& [img, egl] : m_retired) ReleaseImage(img, egl);
     m_retired.clear();
+    ClearImageCache();  // after the images: nothing shows a cached EGLImage any more
     m_held.clear();  // the decoder's own buffers, gone with it
     m_behindSinceNs = m_inReaderSinceNs = 0;
     if (m_reader) {
@@ -146,10 +167,40 @@ void VideoDecoder::Shutdown() {
 }
 
 bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
+    // Twice the stream's frame rate, so each frame decodes in half a frame's time. Not the
+    // maximum (32767): the Quest 2's video driver books a stream asking for that at the most it
+    // could ever decode (960 fps for 1080p), its whole budget, and then refuses every other
+    // stream ("H/W is overloaded ... MBPS limit exceeded"): a second monitor, or the game.
+    // The VR stream has the decoder to itself (the desktop streams are stopped), so it asks for
+    // four times first (a higher clock, each frame decoded sooner), and twice if that's refused.
+    const int32_t conservative = int32_t(m_fps * 2 + 0.5f);
+    int32_t rates[2] = {conservative, 0};
+    if (m_vrStream) {
+        const int32_t boosted = int32_t(std::clamp(m_fps * 4.0f + 0.5f, 240.0f, 480.0f));
+        if (boosted > conservative) rates[0] = boosted, rates[1] = conservative;
+    }
+    for (int32_t rate : rates) {
+        if (!rate) break;
+        if (!StartCodec(keyframe, rate)) continue;  // deleted again: the next rate starts from scratch
+        m_configured = true;
+        m_failed = false;  // a later keyframe got it going after all
+        m_outputThread = std::thread([this] { OutputLoop(); });
+        const char* why = rate != conservative ? ", boosted for VR"
+                          : rates[1]           ? ", the boosted rate was refused"
+                                               : "";
+        RC_LOGI("Decoder %s %dx%d started (operating rate %d%s)", Mime(m_codec), m_width, m_height, int(rate), why);
+        return true;
+    }
+    m_failed = true;
+    return false;
+}
+
+// Creates, configures and starts the decoder at `operatingRate`. On failure the decoder is
+// deleted again (m_codecHandle null), so the caller can try once more from scratch.
+bool VideoDecoder::StartCodec(const std::vector<uint8_t>& keyframe, int32_t operatingRate) {
     m_codecHandle = AMediaCodec_createDecoderByType(Mime(m_codec));
     if (!m_codecHandle) {
         RC_LOGE("No decoder for %s", Mime(m_codec));
-        m_failed = true;
         return false;
     }
     AMediaFormat* fmt = AMediaFormat_new();
@@ -162,12 +213,8 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
     // Latency over everything else.
     AMediaFormat_setInt32(fmt, "low-latency", 1);
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_PRIORITY, 0);
-    // Twice the stream's frame rate, so each frame decodes in half a frame's time. Not the
-    // maximum (32767): the Quest 2's video driver books a stream asking for that at the most it
-    // could ever decode (960 fps for 1080p), its whole budget, and then refuses every other
-    // stream ("H/W is overloaded ... MBPS limit exceeded"): a second monitor, or the game.
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_FRAME_RATE, int32_t(m_fps + 0.5f));
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_OPERATING_RATE, int32_t(m_fps * 2 + 0.5f));
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_OPERATING_RATE, operatingRate);
     AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-low-latency.enable", 1);
     AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
 
@@ -192,17 +239,14 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
     if (st != AMEDIA_OK || started != AMEDIA_OK) {
         // A headset has only so much decoding hardware; another stream still being decoded
         // can be what's in the way (an "insufficient resource" error, -10000 and below).
-        RC_LOGE("Decoder %s %dx%d: %s failed (%d)", Mime(m_codec), m_width, m_height,
-                st != AMEDIA_OK ? "configure" : "start", st != AMEDIA_OK ? st : started);
+        RC_LOGE("Decoder %s %dx%d at operating rate %d: %s failed (%d)", Mime(m_codec), m_width, m_height,
+                int(operatingRate), st != AMEDIA_OK ? "configure" : "start", st != AMEDIA_OK ? st : started);
+        // Deleting releases the decoder and lets go of the image reader's window, so a new one
+        // can connect to it.
         AMediaCodec_delete(m_codecHandle);
         m_codecHandle = nullptr;
-        m_failed = true;
         return false;
     }
-    m_configured = true;
-    m_failed = false;  // a later keyframe got it going after all
-    m_outputThread = std::thread([this] { OutputLoop(); });
-    RC_LOGI("Decoder %s %dx%d started", Mime(m_codec), m_width, m_height);
     return true;
 }
 
@@ -302,7 +346,13 @@ void VideoDecoder::HandOver() {
     // A picture handed over but never taken (the reader dropped it): don't wait for it forever.
     if (m_inReaderSinceNs && now - m_inReaderSinceNs > 100'000'000LL) m_inReaderSinceNs = 0;
     if (m_inReaderSinceNs || m_held.empty()) return;
-    while (m_held.size() > 2) {
+    // At most one picture left waiting after this one goes in. The VR stream keeps none: the
+    // newest goes in, older ones are skipped, a frame of latency less (timewarp hides the repeat
+    // a late picture causes better than the latency). Not while the app holds catching up off
+    // (HoldCatchUp): it lets them run out another way (the PC moves its frames later), or wants
+    // one waiting.
+    const size_t maxHeld = m_vrStream && now >= m_catchUpHeldUntilNs ? 1 : 2;
+    while (m_held.size() > maxHeld) {
         AMediaCodec_releaseOutputBuffer(m_codecHandle, m_held.front(), false);
         m_held.pop_front();
         m_skipped++;
@@ -317,6 +367,69 @@ void VideoDecoder::ReleaseImage(AImage* image, EGLImageKHR egl) {
     if (image) AImage_delete(image);
 }
 
+// Why reusing an EGLImage per buffer is safe. The image reader cycles a fixed set of gralloc
+// buffers: the decoder writes into one, the reader hands it out as an AImage, AImage_delete
+// gives it back. An EGLImage names the buffer's memory, not a copy of it, so one made once shows
+// whatever was last written there, as long as the texture is bound to it again (Latch does,
+// every frame). It is only ever sampled while its AImage is held (shown, or one of the two
+// retired ones the GPU may still read), so the decoder never writes into a buffer while it is
+// shown: exactly as with per-frame EGLImages, and as SurfaceTexture caches one per buffer slot.
+// Holding a reference (AHardwareBuffer_acquire) keeps the buffer's memory, not the reader's slot:
+// the decoder still gets it back on AImage_delete, so nothing starves. The reference also means
+// the pointer can't be reused for another buffer while cached; the id (AHardwareBuffer_getId,
+// unique per allocation) is checked as well. Without getId: one made per frame, as before.
+EGLImageKHR VideoDecoder::ImageFor(AHardwareBuffer* hb, bool& cached) {
+    cached = false;
+    const EGLDisplay display = eglGetCurrentDisplay();
+    const EGLint attribs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+    uint64_t id = 0;
+    if (!pGetBufferId || pGetBufferId(hb, &id) != 0 || display == EGL_NO_DISPLAY)
+        return pCreateImage(display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, pGetNativeClientBuffer(hb), attribs);
+
+    // Buffers the reader no longer cycles through (shown last long ago) go.
+    for (size_t i = m_eglCache.size(); i-- > 0;)
+        if (m_latchSerial - m_eglCache[i].lastUse > kCachedImageIdleFrames) DropCachedImage(i);
+    for (size_t i = 0; i < m_eglCache.size(); i++) {
+        CachedImage& e = m_eglCache[i];
+        if (e.buffer != hb) continue;
+        if (e.id == id && e.display == display) {
+            e.lastUse = m_latchSerial;
+            cached = true;
+            return e.image;
+        }
+        DropCachedImage(i);  // can't happen while referenced, but never show a stale image
+        break;
+    }
+    EGLImageKHR egl =
+        pCreateImage(display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, pGetNativeClientBuffer(hb), attribs);
+    if (egl == EGL_NO_IMAGE_KHR) return egl;
+    if (m_eglCache.size() >= kMaxCachedImages) {
+        size_t oldest = 0;
+        for (size_t i = 1; i < m_eglCache.size(); i++)
+            if (m_eglCache[i].lastUse < m_eglCache[oldest].lastUse) oldest = i;
+        // The shown image and the two retired ones were used in the last three frames: never
+        // destroyed here. With more buffers than that cycling, this one is made per frame.
+        if (m_latchSerial - m_eglCache[oldest].lastUse < 3) return egl;
+        DropCachedImage(oldest);
+    }
+    AHardwareBuffer_acquire(hb);
+    m_eglCache.push_back({hb, id, display, egl, m_latchSerial});
+    cached = true;
+    return egl;
+}
+
+void VideoDecoder::DropCachedImage(size_t i) {
+    CachedImage& e = m_eglCache[i];
+    if (e.image != EGL_NO_IMAGE_KHR && pDestroyImage) pDestroyImage(e.display, e.image);
+    if (e.buffer) AHardwareBuffer_release(e.buffer);
+    m_eglCache.erase(m_eglCache.begin() + ptrdiff_t(i));
+}
+
+void VideoDecoder::ClearImageCache() {
+    while (!m_eglCache.empty()) DropCachedImage(m_eglCache.size() - 1);
+    m_latchSerial = 0;
+}
+
 bool VideoDecoder::Latch(DecodedFrameInfo& out) {
     if (!m_reader) return false;
     AImage* image = nullptr;
@@ -327,16 +440,18 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
         std::lock_guard lock(m_heldMutex);
         m_inReaderSinceNs = 0;
         // A newer picture already decoded while this one is shown: the stream runs a frame
-        // behind. After 500 ms of that at every display, skip a picture to catch up: the next
-        // display then shows one decoded after it (no repeat, as one is decoded before each).
-        // Not while that is held off (HoldCatchUp).
+        // behind. After 500 ms of that at every display (120 ms for the VR stream, where it is
+        // latency in the head's motion), skip a picture to catch up: the next display then
+        // shows one decoded after it (no repeat, as one is decoded before each). Not while that
+        // is held off (HoldCatchUp).
         const int64_t now = rc::NowNs();
+        const int64_t behindLimitNs = m_vrStream ? 120'000'000LL : 500'000'000LL;
         waiting = int(m_held.size());
         if (m_held.empty()) {
             m_behindSinceNs = 0;
         } else if (!m_behindSinceNs) {
             m_behindSinceNs = now;
-        } else if (now - m_behindSinceNs > 500'000'000LL && now >= m_catchUpHeldUntilNs) {
+        } else if (now - m_behindSinceNs > behindLimitNs && now >= m_catchUpHeldUntilNs) {
             for (size_t index : m_held) AMediaCodec_releaseOutputBuffer(m_codecHandle, index, false);
             m_skipped += uint32_t(m_held.size());
             m_held.clear();
@@ -351,14 +466,16 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
         AImage_delete(image);
         return false;
     }
-    const EGLint attribs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
-    EGLImageKHR egl = pCreateImage(eglGetCurrentDisplay(), EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
-                                   pGetNativeClientBuffer(hb), attribs);
+    m_latchSerial++;
+    bool cached = false;
+    EGLImageKHR egl = ImageFor(hb, cached);
     if (egl == EGL_NO_IMAGE_KHR) {
         Warn("couldn't turn a decoded picture into a texture");
         AImage_delete(image);
         return false;
     }
+    // Bound again every frame, a cached image too: that is what makes the driver see what the
+    // decoder wrote into the buffer since (SurfaceTexture does the same).
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_texture);
     pImageTargetTexture(GL_TEXTURE_EXTERNAL_OES, egl);
 
@@ -392,7 +509,7 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
         m_retired.pop_front();
     }
     m_image = image;
-    m_eglImage = egl;
+    m_eglImage = cached ? EGL_NO_IMAGE_KHR : egl;  // a cached one is the cache's to destroy
 
     int64_t ts = 0;
     AImage_getTimestamp(image, &ts);

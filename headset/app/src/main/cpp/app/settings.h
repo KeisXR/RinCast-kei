@@ -3,12 +3,38 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <string>
+#include <vector>
 
+#include "gfx/desktop_post.h"
 #include "keyboard/kb_config.h"
 #include "nlohmann/json.hpp"
 
 namespace rv {
+
+// One PC monitor as the user left it: shown or hidden, and where it was, relative to the dock
+// (dockPose.Inverse() * monitorPose), so the arrangement comes back around the dock wherever
+// the dock is placed next time (see monitor_layout.h).
+struct MonitorLayout {
+    bool visible = true;
+    bool hasLayout = false;   // position, orientation, widthM and curveRadius are set
+    float widthM = 0;
+    float curveRadius = 0;
+    float position[3] = {0, 0, 0};
+    float orientation[4] = {0, 0, 0, 1};  // x, y, z, w
+    int snapGroup = 0;        // >0: magnetically linked cluster id
+};
+// Per PC (its server id), per monitor id.
+using MonitorLayouts = std::map<std::string, std::map<std::string, MonitorLayout>>;
+
+// Companion hosts (such as a Mac) remembered for quick reconnection alongside the primary PC.
+struct SavedCompanion {
+    std::string serverId;
+    std::string name;
+    std::string lastAddress;
+    std::string os;
+};
 
 // Of the panel's pixels per eye (Headset::FullResolution). 150% reaches Virtual Desktop's highest.
 inline constexpr float kMinVrScale = 0.4f, kMaxVrScale = 1.5f;
@@ -48,19 +74,30 @@ struct HeadsetSettings {
     bool sharpLayers = true;            // monitors as compositor layers
     float screenDistance = 1.35f;
     bool desktopInput = true;           // send pointer and click events to PC monitors
+    bool desktopLaserAutoSleep = true;  // a laser left still stops moving the PC cursor
     bool pinWindowsByDefault = false;    // newly opened desktop screens and panels follow the dock
+    bool screenLinking = false;         // screens moved edge to edge snap together and move as one
+    bool levelSnap = false;             // a held window settles level within 5 degrees of tilt
+    MonitorLayouts monitorLayouts;      // which monitors are shown, and where, for each PC
+    float desktopBrightness = 1.0f;     // the PC screens' picture: 0.3 .. 1.5 (DesktopPostProcess)
+    float desktopContrast = 1.0f;       // 0.5 .. 1.5
+    float desktopSharpening = 0.35f;    // 0 (off) .. 1, contrast-adaptive
 
     // Audio
     bool streamAudio = true;
     bool micPassthrough = true;
     float volume = 1.0f;
     float micVolume = 1.0f;             // 0 .. 2
+    bool micNoiseSuppression = true;    // the PC cleans up the microphone before passing it on
     bool music = true;                  // while no PC is connected
 
     // Controls
     bool haptics = true;
     float scrollSpeed = 1.0f;
+    bool menuSwitchesMode = true;       // left menu twice: straight between the game and the desktop
+    bool freezeHandsOnDesktop = true;   // the game's hands stay where they were while on the desktop
     bool showStats = false;
+    bool statsSticks = true;            // both thumbsticks held in: the performance overlay on or off
     float uiScale = 1.0f;               // window size: 1, 1.25 or 1.5
     bool highContrast = false;
     bool uiSounds = true;
@@ -80,10 +117,19 @@ struct HeadsetSettings {
     bool usbCable = false;              // use a USB cable to the PC when one is plugged in
     std::string manualPc;               // for networks that block discovery
     std::string deviceSecret;           // identity seed (hex), made on first start
+    std::vector<SavedCompanion> savedCompanions;
+    bool autoReconnectCompanions = true;
+    bool companionAudio = true;
+    float companionVolume = 1.0f;
+    bool clipboardSync = true;
 
     nlohmann::json ToJson() const;
     void FromJson(const nlohmann::json& j);
     nlohmann::json StreamSettingsJson() const;  // what the PC needs
+    // The desktop picture adjustments, within their ranges.
+    DesktopPostProcess DesktopPost() const {
+        return DesktopPostProcess{desktopBrightness, desktopContrast, desktopSharpening}.Clamped();
+    }
     void SetVrScale(float scale) {              // and vrQuality to match
         vrScale = std::clamp(std::round(scale * 20.f) / 20.f, kMinVrScale, kMaxVrScale);  // 5% steps
         static const char* presets[] = {"low", "medium", "high", "ultra", "godlike"};

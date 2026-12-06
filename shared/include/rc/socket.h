@@ -105,6 +105,13 @@ class UdpSocket {
     bool SendTo(const NetAddress& to, const void* data, size_t size);
     // Returns bytes received, 0 on timeout, -1 on error/closed.
     int RecvFrom(void* buffer, size_t capacity, NetAddress& from, int timeoutMs);
+    // Waits up to timeoutMs for a datagram, then also takes those already queued behind it
+    // without waiting: recvmmsg on Linux/Android (one system call for the lot), a
+    // non-blocking loop elsewhere. buffers holds maxCount slots of `stride` bytes;
+    // datagram i (arrival order) is at buffers + i * stride, sizes[i] bytes, from from[i].
+    // Returns how many (0 on timeout), -1 on error/closed. maxCount is capped at kMaxBatch.
+    int RecvBatch(uint8_t* buffers, size_t stride, size_t* sizes, NetAddress* from, int maxCount, int timeoutMs);
+    static constexpr int kMaxBatch = 64;
 
     uint16_t LocalPort() const;
 

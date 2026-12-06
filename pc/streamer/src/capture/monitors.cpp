@@ -7,12 +7,21 @@
 #include <map>
 
 #include "../util.h"
+#include "hdr_tonemap.h"
 
 namespace rcs {
 
-// Maps GDI device names (\\.\DISPLAY1) to the monitor's friendly name and
-// refresh rate using the DisplayConfig API.
-static void QueryDisplayConfig(std::map<std::wstring, std::pair<std::wstring, double>>& out) {
+// What the DisplayConfig API knows about one active display path.
+struct DisplayConfigInfo {
+    std::wstring friendlyName;
+    double refreshHz = 60;
+    bool hdrEnabled = false;
+    float sdrWhiteNits = 80.f;
+};
+
+// Maps GDI device names (\\.\DISPLAY1) to the monitor's friendly name, refresh rate and HDR
+// state using the DisplayConfig API.
+static void QueryDisplayConfig(std::map<std::wstring, DisplayConfigInfo>& out) {
     UINT32 pathCount = 0, modeCount = 0;
     if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) return;
     std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
@@ -28,23 +37,40 @@ static void QueryDisplayConfig(std::map<std::wstring, std::pair<std::wstring, do
         source.header.adapterId = path.sourceInfo.adapterId;
         source.header.id = path.sourceInfo.id;
         if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) continue;
+        DisplayConfigInfo info;
         DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
         target.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
         target.header.size = sizeof(target);
         target.header.adapterId = path.targetInfo.adapterId;
         target.header.id = path.targetInfo.id;
-        std::wstring friendly;
-        if (DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS) friendly = target.monitorFriendlyDeviceName;
-        double hz = 60;
+        if (DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS) info.friendlyName = target.monitorFriendlyDeviceName;
         const auto& rr = path.targetInfo.refreshRate;
-        if (rr.Denominator) hz = double(rr.Numerator) / rr.Denominator;
-        out[source.viewGdiDeviceName] = {friendly, hz};
+        if (rr.Denominator) info.refreshHz = double(rr.Numerator) / rr.Denominator;
+        // HDR ("advanced colour" on, and not just Windows 11's colour management of an SDR
+        // display, which is what wideColorEnforced means).
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color{};
+        color.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        color.header.size = sizeof(color);
+        color.header.adapterId = path.targetInfo.adapterId;
+        color.header.id = path.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&color.header) == ERROR_SUCCESS)
+            info.hdrEnabled = color.advancedColorSupported && color.advancedColorEnabled && !color.wideColorEnforced;
+        if (info.hdrEnabled) {
+            DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
+            white.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+            white.header.size = sizeof(white);
+            white.header.adapterId = path.targetInfo.adapterId;
+            white.header.id = path.targetInfo.id;
+            if (DisplayConfigGetDeviceInfo(&white.header) == ERROR_SUCCESS)
+                info.sdrWhiteNits = hdr::SdrWhiteLevelToNits(white.SDRWhiteLevel);
+        }
+        out[source.viewGdiDeviceName] = info;
     }
 }
 
 std::vector<MonitorInfo> EnumerateMonitors() {
     std::vector<MonitorInfo> monitors;
-    std::map<std::wstring, std::pair<std::wstring, double>> names;
+    std::map<std::wstring, DisplayConfigInfo> names;
     QueryDisplayConfig(names);
 
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
@@ -74,8 +100,10 @@ std::vector<MonitorInfo> EnumerateMonitors() {
             mi.cbSize = sizeof(mi);
             if (GetMonitorInfoW(od.Monitor, &mi)) m.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
             if (auto it = names.find(od.DeviceName); it != names.end()) {
-                m.name = Narrow(it->second.first);
-                m.refreshHz = it->second.second;
+                m.name = Narrow(it->second.friendlyName);
+                m.refreshHz = it->second.refreshHz;
+                m.hdrEnabled = it->second.hdrEnabled;
+                m.sdrWhiteNits = it->second.sdrWhiteNits;
             }
             if (m.name.empty()) m.name = m.primary ? "Primary display" : "Display";
             monitors.push_back(m);

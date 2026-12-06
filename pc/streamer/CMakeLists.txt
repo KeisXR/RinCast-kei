@@ -27,7 +27,10 @@ add_executable(rincast-streamer WIN32
   src/net/http.cpp
   src/session/client_session.cpp
   src/input/input_injector.cpp
+  src/input/helper_client.cpp
+  src/input/clipboard_win.cpp
   src/audio/audio.cpp
+  src/audio/mic_denoiser.cpp
   src/audio/steam_devices.cpp
   src/vr/vr_bridge_host.cpp
   src/vr/face_share.cpp
@@ -46,6 +49,7 @@ target_include_directories(rincast-streamer PRIVATE
 target_compile_definitions(rincast-streamer PRIVATE UNICODE _UNICODE)
 target_link_libraries(rincast-streamer PRIVATE
   rincast-core
+  rnnoise
   ${RC_TP}/webview2/lib/WebView2LoaderStatic.lib
   version
 )

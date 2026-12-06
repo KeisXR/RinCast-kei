@@ -2,6 +2,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86) || defined(_M_ARM64))
+#include <intrin.h>
+#endif
 
 #include "rc/platform.h"
 
@@ -9,23 +14,86 @@ namespace rc {
 
 namespace {
 inline bool FrameNewer(uint32_t a, uint32_t b) { return int32_t(a - b) > 0; }
+
+// dst[i] ^= src[i], a machine word at a time (memcpy keeps it alignment-safe; compilers vectorize it).
+inline void XorInto(uint8_t* dst, const uint8_t* src, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t a, b;
+        std::memcpy(&a, dst + i, 8);
+        std::memcpy(&b, src + i, 8);
+        a ^= b;
+        std::memcpy(dst + i, &a, 8);
+    }
+    for (; i < n; i++) dst[i] ^= src[i];
+}
+
+inline void CpuRelax() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+// Holds a datagram until at most burstNs ahead of its paced time `due`.
+void PaceUntil(int64_t due, int64_t burstNs) {
+    if (due - NowNs() <= burstNs) return;
+    if (burstNs >= 1'000'000) {
+        // Coarse (internet paths): small bursts are fine and timers are coarse, so one
+        // ~1 ms nap; the next datagrams check again. Cheap on CPU.
+        SleepMs(1);
+        return;
+    }
+    // Fine (LAN micro-pacing, gaps of ~10 us): sleep only while far ahead (a 1 ms sleep can
+    // overshoot), then yield, and spin for the last few microseconds.
+    const int64_t target = due - burstNs;
+    for (;;) {
+        const int64_t ahead = target - NowNs();
+        if (ahead <= 0) return;
+        if (ahead > 2'000'000) {
+            SleepMs(1);
+        } else if (ahead > 50'000) {
+            std::this_thread::yield();
+        } else {
+            CpuRelax();
+        }
+    }
+}
 }  // namespace
 
 size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t frameFlags, uint32_t frameIndex,
                                   const void* metadata, uint16_t metadataSize, const uint8_t* bitstream,
                                   size_t bitstreamSize) {
-    m_frame.resize(2 + metadataSize + bitstreamSize);
-    std::memcpy(m_frame.data(), &metadataSize, 2);
-    if (metadataSize) std::memcpy(m_frame.data() + 2, metadata, metadataSize);
-    if (bitstreamSize) std::memcpy(m_frame.data() + 2 + metadataSize, bitstream, bitstreamSize);
+    // The frame payload is [uint16 metadataSize][metadata][bitstream]. Only the small head
+    // is copied; datagrams point straight into the bitstream wherever they can.
+    m_head.resize(2 + size_t(metadataSize));
+    std::memcpy(m_head.data(), &metadataSize, 2);
+    if (metadataSize) std::memcpy(m_head.data() + 2, metadata, metadataSize);
+    const size_t headSize = m_head.size();
 
     const size_t fragPayload = m_connection->MaxPayload() - sizeof(VideoFragmentHeader);
-    const size_t total = m_frame.size();
+    const size_t total = headSize + bitstreamSize;
     const size_t count = (total + fragPayload - 1) / fragPayload;
     if (count > 0xFFFF) {
         RC_LOGE("Video frame too large (%zu bytes)", total);
         return 0;
     }
+
+    // Bytes [offset, offset + len) of the frame payload: in place if inside the bitstream,
+    // else gathered into scratch (only fragments that overlap the head).
+    uint8_t scratch[kMaxDatagram];
+    auto bytesAt = [&](size_t offset, size_t len) -> const uint8_t* {
+        if (offset >= headSize) return bitstream + (offset - headSize);
+        const size_t fromHead = std::min(len, headSize - offset);
+        std::memcpy(scratch, m_head.data() + offset, fromHead);
+        if (len > fromHead) std::memcpy(scratch + fromHead, bitstream, len - fromHead);
+        return scratch;
+    };
 
     uint8_t group = 0;
     if (m_fecPercent > 0) group = uint8_t(std::clamp(100 / m_fecPercent, 2, 64));
@@ -39,8 +107,7 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
     h.fragmentCount = uint16_t(count);
     h.frameSize = uint32_t(total);
 
-    std::vector<uint8_t> parity;
-    if (group) parity.assign(fragPayload, 0);
+    if (group) m_parity.assign(fragPayload, 0);  // keeps its capacity: no allocation per frame
     size_t sent = 0;
     const size_t lastSize = total - (count - 1) * fragPayload;
     const int64_t paceStart = m_pacingKbps ? NowNs() : 0;
@@ -50,14 +117,12 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
         const size_t offset = i * fragPayload;
         const size_t len = std::min(fragPayload, total - offset);
         h.fragmentIndex = uint16_t(i);
-        if (m_pacingKbps) {
-            const int64_t due = paceStart + int64_t(double(offset) * nsPerByte);
-            if (due - NowNs() > 1'500'000) SleepMs(1);  // small bursts are fine; timers are coarse
-        }
-        m_connection->Send2(PacketType::Video, &h, sizeof(h), m_frame.data() + offset, len);
+        if (m_pacingKbps) PaceUntil(paceStart + int64_t(double(offset) * nsPerByte), m_pacingBurstNs);
+        const uint8_t* data = bytesAt(offset, len);
+        m_connection->Send2(PacketType::Video, &h, sizeof(h), data, len);
         sent++;
         if (group) {
-            for (size_t b = 0; b < len; b++) parity[b] ^= m_frame[offset + b];
+            XorInto(m_parity.data(), data, len);
             const bool groupEnd = ((i + 1) % group == 0) || (i + 1 == count);
             if (groupEnd) {
                 VideoParityHeader ph{};
@@ -71,10 +136,10 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
                 // Only send parity when the group has more than one member.
                 const size_t groupMembers = i - size_t(ph.groupIndex) * group + 1;
                 if (groupMembers > 1) {
-                    m_connection->Send2(PacketType::VideoParity, &ph, sizeof(ph), parity.data(), fragPayload);
+                    m_connection->Send2(PacketType::VideoParity, &ph, sizeof(ph), m_parity.data(), fragPayload);
                     sent++;
                 }
-                std::fill(parity.begin(), parity.end(), uint8_t(0));
+                std::fill(m_parity.begin(), m_parity.end(), uint8_t(0));
             }
         }
     }
@@ -94,6 +159,38 @@ ReassemblyStats VideoReassembler::TakeStats() {
     return s;
 }
 
+VideoReassembler::Assembly* VideoReassembler::Find(uint32_t frameIndex, uint8_t streamId, uint16_t fragmentCount,
+                                                   uint8_t fecGroupSize, uint32_t frameSize) {
+    // Every fragment carries at least one byte and at most a datagram.
+    if (fragmentCount == 0 || frameSize < fragmentCount || frameSize > size_t(fragmentCount) * kMaxDatagram)
+        return nullptr;
+    auto [it, inserted] = m_pending.try_emplace(frameIndex);
+    Assembly& a = it->second;
+    if (inserted) {
+        a.streamId = streamId;
+        a.fragmentCount = fragmentCount;
+        a.fecGroupSize = fecGroupSize;
+        a.groupCount = fecGroupSize ? uint16_t((size_t(fragmentCount) + fecGroupSize - 1) / fecGroupSize) : 0;
+        a.frameSize = frameSize;
+        a.buffer.resize(frameSize);
+        a.present.assign(fragmentCount, 0);
+        a.firstNs = NowNs();
+    } else if (a.fragmentCount != fragmentCount || a.frameSize != frameSize || a.fecGroupSize != fecGroupSize) {
+        return nullptr;  // contradicts what earlier datagrams of this frame said
+    }
+    return &a;
+}
+
+bool VideoReassembler::SetFragmentPayload(Assembly& a, size_t payload) {
+    if (a.fragmentPayload) return a.fragmentPayload == payload;
+    if (payload == 0 || payload > kMaxDatagram) return false;
+    // The last fragment holds 1..payload bytes: anything else would place data outside the frame.
+    const size_t full = (size_t(a.fragmentCount) - 1) * payload;
+    if (full >= a.frameSize || a.frameSize - full > payload) return false;
+    a.fragmentPayload = payload;
+    return true;
+}
+
 void VideoReassembler::HandleFragment(const uint8_t* payload, size_t size) {
     if (size < sizeof(VideoFragmentHeader)) return;
     VideoFragmentHeader h;
@@ -107,25 +204,28 @@ void VideoReassembler::HandleFragment(const uint8_t* payload, size_t size) {
     m_stats.fragmentsReceived++;
     m_stats.bytesReceived += size;
 
-    auto& a = m_pending[h.frameIndex];
-    if (a.fragmentCount == 0) {
-        a.streamId = h.streamId;
-        a.fragmentCount = h.fragmentCount;
-        a.fecGroupSize = h.fecGroupSize;
-        a.frameSize = h.frameSize;
-        a.fragments.resize(h.fragmentCount);
-        a.present.assign(h.fragmentCount, false);
-        a.firstNs = NowNs();
-    }
+    Assembly* ap = Find(h.frameIndex, h.streamId, h.fragmentCount, h.fecGroupSize, h.frameSize);
+    if (!ap) return;
+    Assembly& a = *ap;
     // Not only for a new assembly: a parity packet may have created it (reordering).
     a.codec = VideoCodec(h.codec);
     a.flags = h.frameFlags;
-    if (h.fragmentIndex == 0 || h.fragmentIndex + 1 < h.fragmentCount) a.fragmentPayload = std::max(a.fragmentPayload, len);
     if (a.present[h.fragmentIndex]) return;
-    a.fragments[h.fragmentIndex].assign(data, data + len);
-    a.present[h.fragmentIndex] = true;
+    // Where a fragment goes depends on the full fragment size. Any non-last fragment is
+    // one; the last one, even when it arrives first, gives it away too: everything
+    // before it is (fragmentCount - 1) full fragments.
+    if (h.fragmentIndex + 1 < h.fragmentCount) {
+        if (!SetFragmentPayload(a, len)) return;
+    } else if (h.fragmentCount > 1 && !a.fragmentPayload) {
+        const size_t before = len < a.frameSize ? a.frameSize - len : 0;
+        if (before == 0 || before % (size_t(h.fragmentCount) - 1) != 0) return;
+        if (!SetFragmentPayload(a, before / (size_t(h.fragmentCount) - 1))) return;
+    }
+    if (len != a.FragmentSize(h.fragmentIndex)) return;
+    std::memcpy(a.buffer.data() + a.FragmentOffset(h.fragmentIndex), data, len);
+    a.present[h.fragmentIndex] = 1;
     a.received++;
-    if (a.fecGroupSize) TryRecover(h.frameIndex, a, uint16_t(h.fragmentIndex / a.fecGroupSize));
+    if (a.fecGroupSize) TryRecover(a, uint16_t(h.fragmentIndex / a.fecGroupSize));
     TryComplete(h.frameIndex);
 }
 
@@ -133,27 +233,30 @@ void VideoReassembler::HandleParity(const uint8_t* payload, size_t size) {
     if (size < sizeof(VideoParityHeader)) return;
     VideoParityHeader h;
     std::memcpy(&h, payload, sizeof(h));
+    const uint8_t* data = payload + sizeof(h);
+    const size_t len = size - sizeof(h);
+    if (h.fecGroupSize == 0 || h.fragmentCount < 2) return;  // never sent for these
     std::unique_lock lock(m_mutex);
     if (m_hasComplete && !FrameNewer(h.frameIndex, m_lastComplete)) return;
-    auto& a = m_pending[h.frameIndex];
-    if (a.fragmentCount == 0) {
-        a.streamId = h.streamId;
-        a.fragmentCount = h.fragmentCount;
-        a.fecGroupSize = h.fecGroupSize;
-        a.frameSize = h.frameSize;
-        a.fragments.resize(h.fragmentCount);
-        a.present.assign(h.fragmentCount, false);
-        a.firstNs = NowNs();
+    Assembly* ap = Find(h.frameIndex, h.streamId, h.fragmentCount, h.fecGroupSize, h.frameSize);
+    if (!ap) return;
+    Assembly& a = *ap;
+    // Parity is always one full fragment long.
+    if (h.groupIndex >= a.groupCount || !SetFragmentPayload(a, len)) return;
+    if (a.FragmentSize(size_t(a.fragmentCount) - 1) != h.lastFragmentSize) return;
+    if (a.parity.empty()) {
+        a.parity.resize(size_t(a.groupCount) * a.fragmentPayload);
+        a.parityPresent.assign(a.groupCount, 0);
     }
-    a.fragmentPayload = std::max(a.fragmentPayload, size - sizeof(h));
-    a.parity[h.groupIndex].assign(payload + sizeof(h), payload + size);
-    TryRecover(h.frameIndex, a, h.groupIndex);
+    if (a.parityPresent[h.groupIndex]) return;
+    std::memcpy(a.parity.data() + size_t(h.groupIndex) * a.fragmentPayload, data, len);
+    a.parityPresent[h.groupIndex] = 1;
+    TryRecover(a, h.groupIndex);
     TryComplete(h.frameIndex);
 }
 
-void VideoReassembler::TryRecover(uint32_t frameIndex, Assembly& a, uint16_t group) {
-    auto it = a.parity.find(group);
-    if (it == a.parity.end() || !a.fecGroupSize) return;
+void VideoReassembler::TryRecover(Assembly& a, uint16_t group) {
+    if (!a.fecGroupSize || group >= a.groupCount || a.parityPresent.empty() || !a.parityPresent[group]) return;
     const size_t first = size_t(group) * a.fecGroupSize;
     const size_t last = std::min<size_t>(first + a.fecGroupSize, a.fragmentCount);
     int missing = -1;
@@ -164,22 +267,19 @@ void VideoReassembler::TryRecover(uint32_t frameIndex, Assembly& a, uint16_t gro
         }
     }
     if (missing < 0) return;
-    std::vector<uint8_t> rec = it->second;
+    // parity = XOR of the group's fragments, each zero-padded to a full fragment. The
+    // missing one is parity XOR the others; only its own length matters (a short last
+    // fragment's padding is zeros, which XOR leaves alone).
+    const size_t missLen = a.FragmentSize(size_t(missing));
+    uint8_t* dst = a.buffer.data() + a.FragmentOffset(size_t(missing));
+    std::memcpy(dst, a.parity.data() + size_t(group) * a.fragmentPayload, missLen);
     for (size_t i = first; i < last; i++) {
         if (int(i) == missing) continue;
-        const auto& f = a.fragments[i];
-        for (size_t b = 0; b < f.size() && b < rec.size(); b++) rec[b] ^= f[b];
+        XorInto(dst, a.buffer.data() + a.FragmentOffset(i), std::min(a.FragmentSize(i), missLen));
     }
-    size_t len = a.fragmentPayload;
-    if (size_t(missing) + 1 == a.fragmentCount) {
-        len = a.frameSize - (size_t(a.fragmentCount) - 1) * a.fragmentPayload;
-    }
-    rec.resize(std::min(len, rec.size()));
-    a.fragments[missing] = std::move(rec);
-    a.present[missing] = true;
+    a.present[size_t(missing)] = 1;
     a.received++;
     m_stats.fragmentsRecovered++;
-    (void)frameIndex;
 }
 
 void VideoReassembler::TryComplete(uint32_t frameIndex) {
@@ -190,9 +290,7 @@ void VideoReassembler::TryComplete(uint32_t frameIndex) {
     // Codec/flags are only known from data fragments; a frame fully rebuilt from parity
     // alone (single fragment groups never have parity) can't happen, so this is safe.
 
-    std::vector<uint8_t> frame;
-    frame.reserve(a.frameSize);
-    for (auto& f : a.fragments) frame.insert(frame.end(), f.begin(), f.end());
+    std::vector<uint8_t> frame = std::move(a.buffer);
     if (frame.size() < 2) {
         m_pending.erase(it);
         return;
@@ -210,7 +308,10 @@ void VideoReassembler::TryComplete(uint32_t frameIndex) {
     out.flags = a.flags;
     out.frameIndex = frameIndex;
     out.metadata.assign(frame.begin() + 2, frame.begin() + 2 + metaSize);
-    out.bitstream.assign(frame.begin() + 2 + metaSize, frame.end());
+    // The bitstream is the rest of the buffer: shift it down in place and hand the buffer
+    // over (no second frame-sized allocation and copy).
+    frame.erase(frame.begin(), frame.begin() + 2 + metaSize);
+    out.bitstream = std::move(frame);
     out.firstFragmentNs = a.firstNs;
     out.completeNs = NowNs();
     m_stats.spreadMsSum += NsToMs(out.completeNs - out.firstFragmentNs);

@@ -50,7 +50,13 @@ void DesktopStream::Run() {
 
     while (m_running) {
         const int64_t wait = pacer.WaitNs(rc::NowNs(), m_active);
-        const auto result = capture.Capture(UINT(wait / 1'000'000));
+        auto result = capture.Capture(UINT(wait / 1'000'000));
+        if (result == DesktopCapture::Result::ModeChanged) {
+            // Carries on scaled into the old size until the session sets the stream up again.
+            if (m_onModeChanged) m_onModeChanged();
+            m_sender.RequestKeyframe();
+            result = capture.HasDesktop() ? DesktopCapture::Result::NewFrame : DesktopCapture::Result::NoChange;
+        }
         if (result == DesktopCapture::Result::NewFrame) pacer.OnNewPicture(rc::NowNs());
         if (!capture.HasDesktop() && rc::NowNs() - lastWake > 3'000'000'000LL) {
             input::WakeDisplays();

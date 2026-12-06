@@ -10,11 +10,14 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "rc/audio_codec.h"
 #include "rc/connection.h"
+#include "rc/mic_dsp.h"
 
 namespace rcs {
 
@@ -72,25 +75,37 @@ class AudioStreamer {
     std::shared_ptr<void> m_platform;  // what a platform keeps besides the thread (macOS: its capture)
 };
 
+class MicDenoiser;  // audio/mic_denoiser.h (Windows only: elsewhere the mic goes nowhere yet)
+struct MicDenoiserDelete {
+    void operator()(MicDenoiser* d) const;
+};
+
 class MicPlayer {
    public:
-    ~MicPlayer() { Stop(); }
+    MicPlayer();
+    ~MicPlayer();
     // feedName: render endpoint of the virtual microphone to write into; micName: its
     // capture endpoint (apps record from it), whose sample rate the feed must match.
     bool Start(const wchar_t* feedName, const wchar_t* micName);
     void Stop();
     void PushPacket(const uint8_t* payload, size_t size);  // AudioPacketHeader + opus
     bool Available() const { return m_available; }
+    // RNNoise on the voice; switching crossfades, so it can change while streaming.
+    void SetNoiseSuppression(bool enabled) { m_noiseSuppression.store(enabled, std::memory_order_relaxed); }
 
    private:
     void Run();
     std::wstring m_feedName, m_micName;
+    std::mutex m_decodeMutex;  // the decode chain below: PushPacket (network thread) vs Start
+    rc::AudioReorderBuffer m_reorder{2, 5};  // waits up to 2 packets for a late one, conceals up to 5
+    std::vector<rc::ReorderedAudioPacket> m_ready;
     rc::AudioDecoder m_decoder;
+    std::unique_ptr<MicDenoiser, MicDenoiserDelete> m_denoiser;
     rc::JitterBuffer m_jitter;
     std::thread m_thread;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_available{false};
-    uint32_t m_lastSeq = 0;
+    std::atomic<bool> m_noiseSuppression{true};
 };
 
 }  // namespace rcs

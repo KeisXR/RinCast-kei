@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -112,6 +113,24 @@ void LogEvery5s(const char* reason) {
     Log("%s (%u times)", reason, count);
     last = now;
     count = 0;
+}
+
+// SteamVR's compositor submits its own system/overlay swap texture sets alongside or ahead of
+// the running game; those are not the game's render resolution.
+bool IsCompositorProcess(uint32_t pid) {
+    if (!pid) return false;
+    const bool self = pid == GetCurrentProcessId();
+    HANDLE process = self ? GetCurrentProcess() : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    std::wstring image(1024, L'\0');
+    DWORD len = DWORD(image.size());
+    const BOOL ok = QueryFullProcessImageNameW(process, 0, image.data(), &len);
+    if (!self) CloseHandle(process);
+    if (!ok) return false;
+    image.resize(len);
+    const size_t slash = image.find_last_of(L"\\/");
+    const wchar_t* name = slash == std::wstring::npos ? image.c_str() : image.c_str() + slash + 1;
+    return _wcsicmp(name, L"vrcompositor.exe") == 0;
 }
 
 // Without a universe and room setup, SteamVR has no standing or play space and OpenXR games
@@ -890,6 +909,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
         auto set = std::make_shared<SwapSet>();
         set->pid = pid;
+        set->isCompositor = IsCompositorProcess(pid);
         for (int i = 0; i < 3; i++) {
             ComPtr<IDXGIResource> res;
             HANDLE h = nullptr;
@@ -904,8 +924,8 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         }
         std::lock_guard lock(m_layerMutex);
         for (auto h : set->handles) m_swapSets[h] = set;
-        Log("SteamVR created frame textures %ux%u, format %u, %u samples, for process %u", td.Width, td.Height,
-            desc->nFormat, td.SampleDesc.Count, pid);
+        Log("SteamVR created frame textures %ux%u, format %u, %u samples, for process %u%s", td.Width, td.Height,
+            desc->nFormat, td.SampleDesc.Count, pid, set->isCompositor ? " (vrcompositor)" : "");
     }
     void DestroySwapTextureSet(vr::SharedTextureHandle_t handle) override {
         std::lock_guard lock(m_layerMutex);
@@ -943,11 +963,16 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         m_presents++;
         std::vector<std::array<SubmitLayerPerEye_t, 2>> layers;
         std::vector<std::array<ComPtr<ID3D11Texture2D>, 2>> textures;
+        std::vector<bool> layerIsCompositor;
         {
             std::lock_guard lock(m_layerMutex);
             layers.swap(m_layers);
+            textures.reserve(layers.size());
+            layerIsCompositor.reserve(layers.size());
             for (const auto& l : layers) {
-                textures.push_back({FindSwapTexture(l[0].hTexture), FindSwapTexture(l[1].hTexture)});
+                bool comp = false;
+                textures.push_back({FindSwapTexture(l[0].hTexture, &comp), FindSwapTexture(l[1].hTexture)});
+                layerIsCompositor.push_back(comp);
             }
         }
         if (!m_device) return LogEvery5s("Frame dropped: no graphics device (see the error when the headset was added)");
@@ -986,12 +1011,21 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         if (syncMutex) syncMutex->ReleaseSync(0);
 
         // The size the game's eye images come in, for streaming at SteamVR's resolution.
-        if (textures[0][0]) {
+        // Skip vrcompositor.exe's system/overlay layers (which can appear at layers[0] or alone
+        // during dashboard/desktop switches at a different resolution) so they never pollute
+        // or overwrite the game's eye size.
+        for (size_t i = 0; i < layers.size(); i++) {
+            if (!textures[i][0] || layerIsCompositor[i]) continue;
             D3D11_TEXTURE2D_DESC sd;
-            textures[0][0]->GetDesc(&sd);
-            const vr::VRTextureBounds_t& b = layers[0][0].bounds;
-            s->renderedEyeWidth = LONG(sd.Width * std::fabs(b.uMax - b.uMin) + 0.5f);
-            s->renderedEyeHeight = LONG(sd.Height * std::fabs(b.vMax - b.vMin) + 0.5f);
+            textures[i][0]->GetDesc(&sd);
+            const vr::VRTextureBounds_t& b = layers[i][0].bounds;
+            const LONG eyeW = LONG(sd.Width * std::fabs(b.uMax - b.uMin) + 0.5f);
+            const LONG eyeH = LONG(sd.Height * std::fabs(b.vMax - b.vMin) + 0.5f);
+            if (eyeW >= 256 && eyeH >= 256) {
+                s->renderedEyeWidth = eyeW;
+                s->renderedEyeHeight = eyeH;
+                break;
+            }
         }
         const rcvr::TrackingSnapshot t = RenderedWith(layers[0][0].mHmdPose);
         rcvr::FrameSlot& fs = s->slots[slot];
@@ -1236,11 +1270,15 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     }
 
     // Caller holds m_layerMutex.
-    ComPtr<ID3D11Texture2D> FindSwapTexture(vr::SharedTextureHandle_t handle) {
+    ComPtr<ID3D11Texture2D> FindSwapTexture(vr::SharedTextureHandle_t handle, bool* isCompositor = nullptr) {
         auto it = m_swapSets.find(handle);
         if (it == m_swapSets.end()) return nullptr;
-        for (int i = 0; i < 3; i++)
-            if (it->second->handles[i] == handle) return it->second->tex[i];
+        for (int i = 0; i < 3; i++) {
+            if (it->second->handles[i] == handle) {
+                if (isCompositor) *isCompositor = it->second->isCompositor;
+                return it->second->tex[i];
+            }
+        }
         return nullptr;
     }
 
@@ -1304,6 +1342,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
 
     struct SwapSet {
         uint32_t pid = 0;
+        bool isCompositor = false;
         ComPtr<ID3D11Texture2D> tex[3];
         vr::SharedTextureHandle_t handles[3]{};
         uint32_t next = 0;
@@ -1571,7 +1610,35 @@ class Provider : public vr::IServerTrackedDeviceProvider {
             lastVsync = nextVsync;
             // Wake ~1 ms before vsync so the pose is in place when the compositor samples it.
             const int64_t wake = nextVsync - 1'000'000;
-            if (wake > now) Sleep(DWORD(std::max<int64_t>(0, (wake - now) / 1'000'000)));
+            {
+                // A high-resolution waitable timer to just before the wake, then a short spin:
+                // Sleep() rounds to the timer tick and could wake past it (and past the vsync).
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION  // Windows SDKs before 10.0.17134
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+                struct WaitTimer {
+                    HANDLE handle = nullptr;
+                    bool highResolution = false;
+                    WaitTimer() {
+                        handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                        TIMER_ALL_ACCESS);
+                        highResolution = handle != nullptr;
+                        if (!handle) handle = CreateWaitableTimerW(nullptr, TRUE, nullptr);  // before Windows 10 1803
+                    }
+                    ~WaitTimer() {
+                        if (handle) CloseHandle(handle);
+                    }
+                };
+                static thread_local WaitTimer timer;  // one per thread, kept
+                const int64_t margin = timer.highResolution ? 400'000 : 1'500'000;  // what it may overshoot by
+                const int64_t sleepNs = wake - margin - now;
+                LARGE_INTEGER due;
+                due.QuadPart = -std::max<int64_t>(1, sleepNs / 100);  // relative, in 100 ns units
+                if (sleepNs > 0 && timer.handle && SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE))
+                    WaitForSingleObject(timer.handle, DWORD(sleepNs / 1'000'000 + 50));
+                else if (sleepNs >= 1'000'000)
+                    Sleep(DWORD(sleepNs / 1'000'000));
+            }
             while (rcvr::QpcNowNs() < wake) YieldProcessor();
 
             rcvr::TrackingSnapshot t{};

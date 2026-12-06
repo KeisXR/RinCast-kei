@@ -3,6 +3,7 @@
 // positions, so the Mac's own keyboard layout decides the characters.
 #include "input/input_injector.h"
 
+#import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -15,6 +16,7 @@
 #include <set>
 #include <vector>
 
+#include "rc/platform.h"
 #include "util.h"
 
 namespace rcs::input {
@@ -30,6 +32,10 @@ std::set<CGKeyCode> g_keysDown;
 // the key-up event clears AlphaShift and macOS immediately undoes the toggle.
 bool g_capsLock = false;
 float g_wheelX = 0, g_wheelY = 0;  // fractions of a scroll step not sent yet
+int64_t g_lastClickNs = 0;
+CGPoint g_lastClickPos = CGPointZero;
+int g_lastClickButton = -1;
+int64_t g_clickCount = 1;
 
 // CGEventCreateKeyboardEvent(nullptr, ...) copies the system's *current* modifier
 // flags into the event. If a Bluetooth key-up is dropped, Command stays latched in
@@ -75,8 +81,27 @@ void PostButton(int button, bool down) {
             mouseBtn = static_cast<CGMouseButton>(button);
             break;
     }
+    if (down) {
+        double interval = 0.5;
+        @autoreleasepool {
+            const NSTimeInterval sys = [NSEvent doubleClickInterval];
+            if (sys > 0.05 && sys < 2.0) interval = sys;
+        }
+        const int64_t now = rc::NowNs();
+        const double elapsed = g_lastClickNs > 0 ? double(now - g_lastClickNs) / 1e9 : 10.0;
+        const double dist = std::hypot(g_lastMousePos.x - g_lastClickPos.x, g_lastMousePos.y - g_lastClickPos.y);
+        if (button == g_lastClickButton && elapsed <= interval && dist <= 5.0)
+            g_clickCount = (g_clickCount % 3) + 1;
+        else
+            g_clickCount = 1;
+        g_lastClickNs = now;
+        g_lastClickPos = g_lastMousePos;
+        g_lastClickButton = button;
+    }
     CGEventRef ev = CGEventCreateMouseEvent(nullptr, type, g_lastMousePos, mouseBtn);
     if (ev) {
+        CGEventSetIntegerValueField(ev, kCGMouseEventClickState, button == g_lastClickButton ? g_clickCount : 1);
+        CGEventSetFlags(ev, TrackedFlags());
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
     }
@@ -132,6 +157,8 @@ CGKeyCode WinVkToMac(uint16_t vk) {
         case 0x11: return kVK_Control;       // VK_CONTROL
         case 0x12: return kVK_Option;        // VK_MENU / Alt
         case 0x14: return kVK_CapsLock;      // VK_CAPITAL
+        case 0x16: return kVK_JIS_Kana;      // VK_IME_ON: かな
+        case 0x1A: return kVK_JIS_Eisu;      // VK_IME_OFF: 英数
         case 0x1B: return kVK_Escape;        // VK_ESCAPE
         case 0x20: return kVK_Space;         // VK_SPACE
         case 0x25: return kVK_LeftArrow;     // VK_LEFT
@@ -236,6 +263,7 @@ void MoveMouse(const MonitorInfo& monitor, float u, float v) {
     }
     CGEventRef ev = CGEventCreateMouseEvent(nullptr, type, pt, button);
     if (ev) {
+        CGEventSetFlags(ev, TrackedFlags());
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
     }
@@ -252,7 +280,7 @@ void MouseButton(int button, bool down) {
 // fractions add up until a whole pixel step is due, so slow scrolling isn't lost.
 void MouseWheel(float dx, float dy) {
     std::lock_guard lock(g_mutex);
-    constexpr float kPixelsPerNotch = 10.f;
+    constexpr float kPixelsPerNotch = 24.f;
     g_wheelX += dx * kPixelsPerNotch;
     g_wheelY += dy * kPixelsPerNotch;
     const int32_t x = int32_t(std::trunc(g_wheelX)), y = int32_t(std::trunc(g_wheelY));
@@ -325,6 +353,9 @@ void ReleaseAll() {
             PostButton(i, false);
         }
     g_wheelX = g_wheelY = 0;
+    g_lastClickNs = 0;
+    g_lastClickButton = -1;
+    g_clickCount = 1;
 }
 
 // Asleep displays deliver no pictures: user activity wakes them, as a mouse nudge does on Windows.

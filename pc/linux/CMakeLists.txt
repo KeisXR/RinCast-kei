@@ -49,6 +49,7 @@ add_executable(rincast-streamer
   ${RC_LINUX}/monitors_linux.cpp
   ${RC_LINUX}/desktop_stream_linux.cpp
   ${RC_LINUX}/input_linux.cpp
+  ${RC_LINUX}/clipboard_linux.cpp
   ${RC_LINUX}/audio_linux.cpp
   ${RC_LINUX}/encoder_linux.cpp
 )

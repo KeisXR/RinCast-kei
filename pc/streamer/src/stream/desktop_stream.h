@@ -2,6 +2,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <thread>
 
@@ -35,6 +36,10 @@ class DesktopStream {
                   const DesktopStreamConfig& config);
     ~DesktopStream();
 
+    // Called from the stream's thread when the monitor's size, rotation or colour format no longer
+    // matches what the stream was set up for. Set before Start.
+    void SetOnModeChanged(std::function<void()> fn) { m_onModeChanged = std::move(fn); }
+
     bool Start();
     void Stop();
     void RequestKeyframe() { m_sender.RequestKeyframe(); }
@@ -62,6 +67,7 @@ class DesktopStream {
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_active{true};
     std::atomic<bool> m_failed{false};
+    std::function<void()> m_onModeChanged;
 };
 
 }  // namespace rcs

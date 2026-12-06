@@ -13,6 +13,9 @@
 
 #include "audio/audio.h"
 #include "audio/steam_devices.h"
+#ifdef _WIN32
+#include "input/helper_client.h"
+#endif
 #include "rc/platform.h"
 #include "rc/project.h"
 #include "rc/protocol.h"
@@ -166,6 +169,14 @@ void App::PushUi(const json& message) {
     if (sink) sink(message.dump());
 }
 
+void App::OnDisplayChanged() {
+    if (auto session = m_server.ActiveSession()) session->OnMonitorsChanged();
+}
+
+void App::OnPhysicalMouseActivity() {
+    if (auto session = m_server.ActiveSession()) session->OnPhysicalMouseActivity();
+}
+
 void App::OnSessionStarted(ClientSession* session) {
     m_streaming = true;
     bool remember = true;
@@ -286,6 +297,7 @@ json App::StateJson() {
           {"addresses", m_cloud.LanAddresses()},
           {"vpnAddresses", vpnAddresses},
           {"firewall", FirewallJson()},
+          {"adminHelper", AdminHelperJson()},
           {"port", m_server.Port()}}},
     };
     if (auto session = m_server.ActiveSession()) {
@@ -313,6 +325,15 @@ void App::CheckFirewall() {
         const json after = FirewallJson();
         if (after != before) PushUi({{"type", "firewall"}, {"firewall", after}});
     });
+}
+
+json App::AdminHelperJson() {
+#ifdef _WIN32
+    const helper::Status h = helper::Query();
+    return {{"available", h.available}, {"installed", h.installed}, {"running", h.running}, {"connected", h.connected}};
+#else
+    return {{"available", false}, {"installed", false}, {"running", false}, {"connected", false}};
+#endif
 }
 
 json App::FirewallJson() {
@@ -483,6 +504,23 @@ void App::HandleUiMessage(const std::string& text) {
             }
             reply({{"ok", now.otherNetworksOpen && now.publicAllowed == allowPublic}});
         });
+    } else if (type == "setAdminHelper") {
+#ifdef _WIN32
+        // Installing or removing a service needs administrator rights: only the helper runs
+        // elevated, for as long as that takes.
+        const bool on = m.value("on", false);
+        RunAsync([=, this] {
+            const std::filesystem::path exe = helper::HelperExe();
+            std::error_code ec;
+            const int code = std::filesystem::exists(exe, ec)
+                                 ? RunElevated(exe.wstring(), on ? L"--install" : L"--uninstall", true)
+                                 : int(ERROR_FILE_NOT_FOUND);
+            RC_LOGI("RinCast Helper %s: exit code %d", on ? "install" : "uninstall", code);
+            reply({{"ok", code == 0}, {"code", code}, {"adminHelper", AdminHelperJson()}});
+        });
+#else
+        reply({{"ok", false}});
+#endif
     } else if (type == "allowUsbCable") {
         std::string adapter;
         {
