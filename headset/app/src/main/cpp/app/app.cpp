@@ -7,7 +7,9 @@
 #include <chrono>
 #include <fstream>
 #include <android_native_app_glue.h>
+#include <sys/resource.h>
 #include <sys/system_properties.h>
+#include <unistd.h>
 #else
 #include <unistd.h>
 
@@ -29,6 +31,7 @@
 #include "rc/protocol.h"
 #include "stb/stb_image.h"
 #include "monitor_layout.h"
+#include "multi_host.h"
 #include "strings.h"
 
 namespace rv {
@@ -90,6 +93,7 @@ void App::Run() {
         if (!m_xr.Running()) {
             ReleaseMicInBackground();
             m_music.Update(false);  // headset off or asleep: fade out
+            m_perfApplied = -1;     // a session that starts again starts at its own levels
             continue;
         }
         Frame();
@@ -126,6 +130,7 @@ void App::Run() {
         if (!m_xr.Running()) {
             ReleaseMicInBackground();
             m_music.Update(false);
+            m_perfApplied = -1;
             usleep(10'000);
             continue;
         }
@@ -148,6 +153,7 @@ void App::Init() {
             m_settings.deviceSecret = rc::HexEncode(seed.data(), seed.size());
             m_settings.Save(m_settingsPath);
         }
+        m_identitySeed = seed;
         m_client.SetIdentity(seed);
     }
     if (!m_xr.Init(m_android, Headset::Extensions()) || !(m_headset = Headset::Create(m_xr)) ||
@@ -191,11 +197,19 @@ void App::Init() {
         m_settings.keyboard = m_keyboard.Conf();
         SaveSettings();
     };
+    kbOut.haptic = [this](int hand, float amp, float dur) {
+        if (m_settings.haptics) m_input.Vibrate(hand, amp, dur);
+    };
     if (!m_keyboard.Init(m_assets, kbOut)) RC_LOGE("Keyboard: its assets are missing");
     m_scene.Init();
     m_hands.Init();
     m_windows.Init(&m_ui, &m_scene);
     m_windows.onClose = [this](Window& w) { OnWindowClose(w); };
+    m_windows.onRecenter = [this](Window& w) { RecenterWindow(w); };
+    m_windows.onSnapChange = [this] {
+        CaptureMonitorLayouts(true);
+        if (m_settings.uiSounds) Platform::PlaySound(Platform::Sound::Click);
+    };
     m_windows.onDragEnd = [this](Window& w, HitZone) { OnWindowDragEnd(w); };
     m_xr.SetRefreshRate(m_settings.refreshRate);
     m_discovery.Start(Platform::DeviceId(), Platform::DeviceModel());
@@ -210,9 +224,9 @@ void App::Init() {
         std::lock_guard lock(m_netMutex);
         m_controlQueue.push_back(m);
     };
-    cb.onVideoFrame = [this](rc::ReceivedFrame&& f) { OnVideoFrame(std::move(f)); };
+    cb.onVideoFrame = [this](rc::ReceivedFrame&& f) { OnVideoFrame(kPrimaryHost, std::move(f)); };
     cb.onAudio = [this](const uint8_t* d, size_t n) {
-        if (n > 0 && d[0] == uint8_t(rc::AudioStream::PcToHeadset)) m_audio.PushPacket(d, n);
+        if (n > 0 && d[0] == uint8_t(rc::AudioStream::PcToHeadset)) m_audio.PushPacket(0, d, n);
     };
     cb.onHaptics = [this](const rc::HapticsPayload& h) {
         std::lock_guard lock(m_netMutex);
@@ -241,6 +255,7 @@ void App::Shutdown() {
     }
     m_poseCv.notify_all();
     if (m_poseThread.joinable()) m_poseThread.join();
+    DisconnectAllCompanions(false);
     m_client.Disconnect();
     m_discovery.Stop();
     m_cloud.Stop();
@@ -262,13 +277,23 @@ void App::SaveSettings() { m_settings.Save(m_settingsPath); }
 void App::ApplyStreamSettings() {
     SaveSettings();
     m_xr.SetRefreshRate(m_settings.refreshRate);
-    m_audio.SetVolume(m_settings.volume);
-    m_mic.SetGain(m_settings.micVolume);
+    UpdateAudioChannels();
     // A new rate gets its own chance before the PC is told the display is elsewhere.
     m_displayHzForPc = 0;
     m_displayOffSince = -1;
     if (m_client.GetState() == StreamClient::State::Connected)
         m_client.SendControl({{"type", rc::msg::kUpdateSettings}, {"settings", StreamSettingsForPc()}});
+    for (auto& slot : m_companionSlots) {
+        if (slot && slot->client.GetState() == StreamClient::State::Connected) {
+            slot->client.SendControl(
+                {{"type", rc::msg::kUpdateSettings}, {"settings", CompanionSettingsForPc(*slot)}});
+        }
+    }
+    const bool wantAudio = m_settings.streamAudio || (HasCompanions() && m_settings.companionAudio);
+    if (wantAudio && m_client.GetState() == StreamClient::State::Connected && !m_audio.Running())
+        m_audio.Start();
+    else if (!wantAudio && m_audio.Running())
+        m_audio.Stop();
     if (m_settings.micPassthrough && m_client.GetState() == StreamClient::State::Connected && !m_mic.Running())
         m_mic.Start([this](const uint8_t* d, size_t n) { m_client.SendAudio(d, n); });
     if (!m_settings.micPassthrough) m_mic.Stop();
@@ -279,6 +304,14 @@ json App::StreamSettingsForPc() {
     if (m_displayHzForPc > 0) s["refreshRate"] = m_displayHzForPc;
     // Without eye tracking, foveated encoding keeps a larger square fixed at the lens centre.
     s["eyesTracked"] = GazeSupported();
+    return s;
+}
+
+json App::CompanionSettingsForPc(const CompanionHost& c) const {
+    json s = m_settings.StreamSettingsJson();
+    s["streamAudio"] = m_settings.companionAudio && !c.audioMuted;
+    s["micPassthrough"] = false;
+    s["autoLaunchSteamVr"] = false;
     return s;
 }
 
@@ -385,6 +418,21 @@ void App::UpdateUsbNetwork() {
     m_discovery.SetUsbNetwork(index ? u.handle : 0, index);
 }
 
+static json SerializeCloudTarget(const char* type, int hostIndex, const ConnectTarget& target) {
+    json t{{"type", type},
+           {"name", target.name},
+           {"session", target.cloudSession},
+           {"secret", target.connectSecret},
+           {"token", target.sessionToken}};
+    if (hostIndex > kPrimaryHost) t["hostIndex"] = hostIndex;
+    json rendezvous = json::array(), locals = json::array();
+    for (const auto& a : target.rendezvous) rendezvous.push_back(a.ToString());
+    for (const auto& a : target.pcLocalAddrs) locals.push_back(a.ToString());
+    t["rendezvous"] = rendezvous;
+    t["locals"] = locals;
+    return t;
+}
+
 void App::ConnectCloud(const CloudPc& pc) {
     m_haveLast = true;
     m_lastIsCloud = true;
@@ -406,17 +454,7 @@ void App::ConnectCloud(const CloudPc& pc) {
             return;
         }
         // Hand the target to the main thread (it owns the client lifecycle).
-        json t{{"type", "_cloudTarget"},
-               {"name", target.name},
-               {"session", target.cloudSession},
-               {"secret", target.connectSecret},
-               {"token", target.sessionToken}};
-        json rendezvous = json::array(), locals = json::array();
-        for (const auto& a : target.rendezvous) rendezvous.push_back(a.ToString());
-        for (const auto& a : target.pcLocalAddrs) locals.push_back(a.ToString());
-        t["rendezvous"] = rendezvous;
-        t["locals"] = locals;
-        m_controlQueue.push_back(t);
+        m_controlQueue.push_back(SerializeCloudTarget("_cloudTarget", kPrimaryHost, target));
     });
 }
 
@@ -426,6 +464,9 @@ void App::Disconnect() { m_disconnectRequested = true; }
 
 void App::DisconnectNow() {
     m_disconnectRequested = false;
+    CaptureMonitorLayouts(true);
+    RememberMonitors();  // (before the hosts' info goes, below: it's part of the key)
+    DisconnectAllCompanions(false);
     m_client.Disconnect();
     m_audio.Stop();
     m_mic.Stop();
@@ -434,12 +475,12 @@ void App::DisconnectNow() {
         std::lock_guard lock(m_decoderMutex);
         m_decoders.clear();
     }
-    CaptureMonitorLayouts(true);
-    RememberMonitors();  // (before the PC's info goes, below: it's part of the key)
-    for (auto& [id, ds] : m_desktopStreams) m_windows.Remove("monitor-" + std::to_string(id));
+    for (auto& [slot, ds] : m_desktopStreams) m_windows.Remove(MonitorWindowId(slot));
     m_desktopStreams.clear();
-    for (auto& [id, sc] : m_monitorLayers) m_xr.DestroySwapchain(sc);
+    for (auto& [slot, sc] : m_monitorLayers) m_xr.DestroySwapchain(sc);
     m_monitorLayers.clear();
+    m_monitorFresh.clear();
+    m_monitorPost.clear();
     m_xr.DestroySwapchain(m_vrSwapchain);
     m_vrHasFrame = false;
     m_vrState = "idle";
@@ -453,6 +494,12 @@ void App::DisconnectNow() {
     m_placedMonitors.clear();
     m_desktopStartPending = false;
     m_desktopStreamsDirty = false;
+    m_focusedHost = kPrimaryHost;
+    m_keyboard.SetMacMode(false);
+    m_primaryAudioMuted = false;
+    m_lastClipboardText.clear();
+    m_lastClipboardHost = -1;
+    m_autoCompanionUntil = 0;
     m_dockPopup = DockPopup::None;
     EnterMode(Mode::Home);
 }
@@ -629,11 +676,81 @@ void App::ExitVr(bool byUser) {
     EnterMode(Mode::Desktop);
 }
 
-// The dock goes in front of the user, and the monitors around it as they were arranged for this
-// PC (those never moved: in their default places), the way dragging the dock carries pinned ones.
+// Brings the currently shown screens (keeping linked clusters and relative arrangement intact)
+// right in front of the user's current gaze, with the dock tucked underneath.
 void App::Recenter() {
-    LayoutMonitors(true);
+    std::vector<Window*> shown;
+    for (auto& [slot, d] : m_desktopStreams) {
+        Window* w = m_windows.Find(MonitorWindowId(slot));
+        if (!w || !w->visible) continue;
+        shown.push_back(w);
+    }
+    if (!m_monitorsLaidOut || shown.empty()) {
+        LayoutMonitors(true);
+        LayoutHome(true);
+        return;
+    }
+    // The screens' middle, seen as one display (two linked ones: their seam), comes straight ahead.
+    const Pose groupFrame = m_windows.ViewFrame(shown);
+    const Pose targetCenter = WindowManager::PlaceInFront(m_head, m_settings.screenDistance, 0, 0.04f);
+    const Pose delta = targetCenter * groupFrame.Inverse();
+    Window* dock = m_windows.Find("dock");
+    const Pose dockTarget = WindowManager::PlaceInFront(m_head, 0.9f, 0, -0.50f, 0);
+    if (dock) {
+        m_windows.AnimateWindowTo(*dock, dockTarget, dock->widthM, 0.20f);
+        m_placed.insert("dock");
+    }
+    for (auto& [slot, d] : m_desktopStreams) {
+        Window* w = m_windows.Find(MonitorWindowId(slot));
+        if (!w || !w->visible) continue;
+        const Pose targetPose = delta * m_windows.SettledPose(*w);
+        const float width = m_windows.SettledWidthM(*w), radius = m_windows.SettledCurveRadius(*w);
+        m_windows.AnimateWindowTo(*w, targetPose, width, 0.20f, radius);
+        if (dock && !d.hostKey.empty() && !d.monitorId.empty())
+            CaptureMonitorLayout(m_settings.monitorLayouts[d.hostKey][d.monitorId], dockTarget, targetPose, width,
+                                 radius, w->snapGroup);
+    }
+    SaveSettings();
     LayoutHome(true);
+}
+
+void App::RecenterWindow(Window& w) {
+    auto members = m_windows.ClusterMembers(w);
+    if (members.empty()) return;
+    const Pose targetAnchor = WindowManager::PlaceInFront(m_head, m_settings.screenDistance, 0, 0.02f);
+    // A linked cluster is recentered as one display: the middle of it (for two screens, the seam)
+    // comes straight ahead, facing the user, rather than the screen whose button was pressed.
+    const Pose delta = targetAnchor * m_windows.ViewFrame(members).Inverse();
+    Window* dock = m_windows.Find("dock");
+    for (Window* m : members) {
+        const Pose targetPose = delta * m_windows.SettledPose(*m);
+        const float width = m_windows.SettledWidthM(*m), radius = m_windows.SettledCurveRadius(*m);
+        m_windows.AnimateWindowTo(*m, targetPose, width, 0.20f, radius);
+        uint16_t slot = 0;
+        if (dock && ParseMonitorWindowId(m->id, slot)) {
+            if (auto it = m_desktopStreams.find(slot);
+                it != m_desktopStreams.end() && !it->second.hostKey.empty() && !it->second.monitorId.empty()) {
+                CaptureMonitorLayout(m_settings.monitorLayouts[it->second.hostKey][it->second.monitorId],
+                                     m_windows.SettledPose(*dock), targetPose, width, radius, m->snapGroup);
+            }
+        }
+    }
+    SaveSettings();
+    if (m_settings.uiSounds) Platform::PlaySound(Platform::Sound::Click);
+}
+
+void App::RecenterMonitor(const std::string& hostKey, const std::string& monitorId) {
+    if (Window* w = MonitorWindow(hostKey, monitorId)) RecenterWindow(*w);
+}
+
+void App::OnPhysicalMouseActivity() {
+    const bool enabled = m_settings.desktopLaserAutoSleep && m_mode == Mode::Desktop;
+    for (int h = 0; h < 2; h++) {
+        const auto& st = m_handState[h];
+        const bool holding = h == m_dragHand || st.trigger || st.secondary || st.stickClick ||
+                             m_windows.Dragging() || m_windows.GripGrabbed(h);
+        m_laserSleep[h].ForceSleep(enabled, holding);
+    }
 }
 
 // The app space moved under us: the user recentered (holding the Meta/PICO button: the runtime
@@ -666,15 +783,17 @@ void App::FollowSpaceChange(const Pose& before, const Pose& after) {
 // own id for it (\\.\DISPLAY2 on Windows, display-<n> on a Mac) and its name are kept; the PC's
 // serverId keeps two PCs' DISPLAY1 apart. A PC that sends no monitor id has the stream id.
 std::string App::MonitorKey(const DesktopStreamInfo& d) const {
-    if (d.monitorId.empty()) return "stream-" + std::to_string(d.streamId);
-    return m_serverInfo.value("serverId", "") + "/" + d.monitorId + "/" + d.name;
+    const std::string hk = d.hostKey.empty() ? HostKey(d.hostIndex) : d.hostKey;
+    if (d.monitorId.empty()) return hk + "/stream-" + std::to_string(d.streamId);
+    return hk + "/" + d.monitorId + "/" + d.name;
 }
 
 // Before the monitor windows go away or change hands (a disconnect, a new stream list).
 void App::RememberMonitors() {
-    for (auto& [id, d] : m_desktopStreams)
-        if (const Window* w = m_windows.Find("monitor-" + std::to_string(id)))
-            m_monitorPlacements[MonitorKey(d)] = {w->pose, w->widthM, w->aspect, w->pinned};
+    for (auto& [slot, d] : m_desktopStreams)
+        if (const Window* w = m_windows.Find(MonitorWindowId(slot)))
+            m_monitorPlacements[MonitorKey(d)] = {m_windows.SettledPose(*w), m_windows.SettledWidthM(*w), w->aspect,
+                                                  m_windows.SettledCurveRadius(*w), w->pinned};
 }
 
 // Monitors come back where they were this session; only new ones are placed: on the usual arc
@@ -691,8 +810,8 @@ void App::PlaceMonitors() {
     const Vec3 right{-fwd.z, 0, fwd.x};
     float leftEdge = 1e9f, rightEdge = -1e9f;  // of those placed, in metres along the arc, right +
     std::vector<Window*> fresh;
-    for (auto& [id, d] : m_desktopStreams) {
-        Window* w = m_windows.Find("monitor-" + std::to_string(id));
+    for (auto& [slot, d] : m_desktopStreams) {
+        Window* w = m_windows.Find(MonitorWindowId(slot));
         if (!w) continue;
         auto it = m_monitorPlacements.find(MonitorKey(d));
         if (it == m_monitorPlacements.end()) {
@@ -706,6 +825,7 @@ void App::PlaceMonitors() {
         w->widthM = (w->aspect > 1.f) == (p.aspect > 1.f) ? p.widthM : p.widthM * p.aspect;
         w->pinned = p.pinned;
         shape(*w);
+        if (w->curveRadius > 0 && p.curveRadius > 0) w->curveRadius = p.curveRadius;
         const Vec3 to = w->pose.position - m_head.position;
         const float ahead = Dot(to, fwd), across = Dot(to, right);
         const float angle = std::atan2(across, ahead);
@@ -735,18 +855,24 @@ void App::PlaceMonitors() {
     }
 }
 
-void App::UpdateScreenShape(float previousDistance) {
+void App::UpdateScreenShape(float previousDistance, float previousCurvature) {
     const float distance = m_settings.screenDistance;
-    for (auto& [id, d] : m_desktopStreams) {
-        Window* w = m_windows.Find("monitor-" + std::to_string(id));
+    const float ratio = distance / std::max(0.2f, previousDistance);
+    for (auto& [slot, d] : m_desktopStreams) {
+        Window* w = m_windows.Find(MonitorWindowId(slot));
         if (!w) continue;
-        w->curveRadius = m_settings.curvature > 0.02f ? distance / std::max(0.05f, m_settings.curvature) : 0.f;
+        // Only a new curvature resets the radius; any other setting on the page keeps it, so a
+        // linked cluster resized as one body (its radii scaled with it) keeps its shape.
+        if (m_settings.curvature != previousCurvature || (w->curveRadius > 0) != (m_settings.curvature > 0.02f))
+            w->curveRadius = m_settings.curvature > 0.02f ? distance / std::max(0.05f, m_settings.curvature) : 0.f;
+        else if (distance != previousDistance)
+            w->curveRadius *= ratio;
         w->layerBacked = m_settings.sharpLayers && (w->curveRadius == 0 || m_xr.CylinderLayers());
         if (distance != previousDistance) {
             // Slide along the line from the head, so the arrangement keeps its shape.
             const Vec3 from = w->pose.position - m_head.position;
-            w->pose.position = m_head.position + from * (distance / std::max(0.2f, previousDistance));
-            w->widthM *= distance / std::max(0.2f, previousDistance);
+            w->pose.position = m_head.position + from * ratio;
+            w->widthM *= ratio;
         }
     }
     // What's kept for this PC follows (written with the settings that changed this).
@@ -792,7 +918,11 @@ void App::ApplyAccessibility() {
     }
 }
 
-void App::SendKey(uint16_t vk, bool down) { m_client.SendControl({{"type", rc::msg::kKey}, {"vk", vk}, {"down", down}}); }
+void App::SendKey(uint16_t vk, bool down) {
+    StreamClient* c = HostClient(m_focusedHost);
+    if (!c || c->GetState() != StreamClient::State::Connected) c = &m_client;
+    c->SendControl({{"type", rc::msg::kKey}, {"vk", vk}, {"down", down}});
+}
 
 void App::SendKeyChord(const uint16_t* vks, size_t count) {
     for (size_t i = 0; i < count; i++) SendKey(vks[i], true);
@@ -804,7 +934,11 @@ void App::SetMicMuted(bool muted) {
     m_mic.SetMuted(muted);
 }
 
-void App::SendText(const std::string& text) { m_client.SendControl({{"type", rc::msg::kText}, {"text", text}}); }
+void App::SendText(const std::string& text) {
+    StreamClient* c = HostClient(m_focusedHost);
+    if (!c || c->GetState() != StreamClient::State::Connected) c = &m_client;
+    c->SendControl({{"type", rc::msg::kText}, {"text", text}});
+}
 
 void App::PostNotice(const std::string& text, const std::string& level, const std::string& action) {
     // An error, or one with something to do, stays until it's answered.
@@ -905,117 +1039,325 @@ void App::ToggleWindow(const std::string& id, bool show) {
 
 void App::ShowMonitors(bool show) {
     m_monitorsVisible = show;
-    for (auto& [id, ds] : m_desktopStreams)
-        if (Window* w = m_windows.Find("monitor-" + std::to_string(id)))
-            w->visible = show && m_mode == Mode::Desktop && MonitorShown(ds.monitorId);
+    for (auto& [slot, ds] : m_desktopStreams)
+        if (Window* w = m_windows.Find(MonitorWindowId(slot)))
+            w->visible = show && m_mode == Mode::Desktop && MonitorShown(ds.hostKey, ds.monitorId);
 }
 
 // ---------------------------------------------------------------------------
-// Monitors: which are shown, and where, per PC
+// Monitors and multi-host companions
 // ---------------------------------------------------------------------------
 
 // The PC's own id; its name only for a PC that never said it.
-std::string App::PcKey() {
+std::string App::PcKey() const {
     std::string key = m_serverInfo.value("serverId", "");
     if (key.empty()) key = m_settings.lastPc;
-    if (key.empty()) key = "name:" + m_client.ServerName();
+    if (key.empty()) key = "name:" + const_cast<StreamClient&>(m_client).ServerName();
     return key;
 }
 
-Window* App::MonitorWindow(const std::string& monitorId) {
-    for (auto& [id, d] : m_desktopStreams)
-        if (d.monitorId == monitorId) return m_windows.Find("monitor-" + std::to_string(id));
+std::string App::HostKey(int hostIndex) const {
+    if (hostIndex == kPrimaryHost) return PcKey();
+    const CompanionHost* c = FindCompanion(hostIndex);
+    if (!c) return {};
+    std::string key = c->serverInfo.value("serverId", "");
+    if (key.empty()) key = c->serverId;
+    if (key.empty()) key = "name:" + c->name;
+    return key;
+}
+
+App::CompanionHost* App::FindCompanion(int hostIndex) {
+    const int idx = hostIndex - 1;
+    if (idx < 0 || idx >= kMaxCompanions) return nullptr;
+    return m_companionSlots[size_t(idx)].get();
+}
+
+const App::CompanionHost* App::FindCompanion(int hostIndex) const {
+    const int idx = hostIndex - 1;
+    if (idx < 0 || idx >= kMaxCompanions) return nullptr;
+    return m_companionSlots[size_t(idx)].get();
+}
+
+StreamClient* App::HostClient(int hostIndex) {
+    if (hostIndex == kPrimaryHost) return &m_client;
+    CompanionHost* c = FindCompanion(hostIndex);
+    return c ? &c->client : nullptr;
+}
+
+const StreamClient* App::HostClient(int hostIndex) const {
+    if (hostIndex == kPrimaryHost) return &m_client;
+    const CompanionHost* c = FindCompanion(hostIndex);
+    return c ? &c->client : nullptr;
+}
+
+HostOs App::HostOsOf(int hostIndex) const {
+    if (hostIndex == kPrimaryHost) return DetectHostOs(m_serverInfo.value("os", ""));
+    const CompanionHost* c = FindCompanion(hostIndex);
+    if (!c) return HostOs::Unknown;
+    const std::string os = c->serverInfo.value("os", c->os);
+    return DetectHostOs(os);
+}
+
+std::string App::HostNameOf(int hostIndex) const {
+    if (hostIndex == kPrimaryHost) {
+        std::string n = m_serverInfo.value("pcName", "");
+        return n.empty() ? const_cast<StreamClient&>(m_client).ServerName() : n;
+    }
+    const CompanionHost* c = FindCompanion(hostIndex);
+    if (!c) return {};
+    std::string n = c->serverInfo.value("pcName", "");
+    return n.empty() ? c->name : n;
+}
+
+bool App::HostAudioMuted(int hostIndex) const {
+    if (hostIndex == kPrimaryHost) return m_primaryAudioMuted;
+    const CompanionHost* c = FindCompanion(hostIndex);
+    return c ? c->audioMuted : true;
+}
+
+void App::SetHostAudioMuted(int hostIndex, bool muted) {
+    if (hostIndex == kPrimaryHost) {
+        m_primaryAudioMuted = muted;
+    } else if (CompanionHost* c = FindCompanion(hostIndex)) {
+        c->audioMuted = muted;
+        if (c->client.GetState() == StreamClient::State::Connected)
+            c->client.SendControl({{"type", rc::msg::kUpdateSettings}, {"settings", CompanionSettingsForPc(*c)}});
+    }
+    UpdateAudioChannels();
+}
+
+void App::UpdateAudioChannels() {
+    m_audio.SetChannelVolume(0, m_settings.volume);
+    m_audio.SetChannelMuted(0, m_primaryAudioMuted || !m_settings.streamAudio);
+    m_mic.SetGain(m_settings.micVolume);
+    for (int i = 0; i < kMaxCompanions; ++i) {
+        const auto& c = m_companionSlots[size_t(i)];
+        const int ch = i + 1;
+        m_audio.SetChannelVolume(ch, m_settings.companionVolume);
+        m_audio.SetChannelMuted(ch, !c || c->audioMuted || !m_settings.companionAudio);
+    }
+}
+
+void App::SetFocusedHost(int hostIndex) {
+    if (hostIndex != kPrimaryHost) {
+        const CompanionHost* c = FindCompanion(hostIndex);
+        if (!c || c->client.GetState() != StreamClient::State::Connected) hostIndex = kPrimaryHost;
+    }
+    if (m_focusedHost == hostIndex) return;
+    m_focusedHost = hostIndex;
+    m_keyboard.SetMacMode(FocusedHostOs() == HostOs::MacOS);
+    m_keyboard.OnFocusChanged();
+}
+
+void App::CycleFocusedHost() {
+    std::vector<int> hosts{kPrimaryHost};
+    for (const auto& c : m_companionSlots) {
+        if (c && c->client.GetState() == StreamClient::State::Connected) hosts.push_back(c->hostIndex);
+    }
+    auto it = std::find(hosts.begin(), hosts.end(), m_focusedHost);
+    if (it == hosts.end() || std::next(it) == hosts.end()) SetFocusedHost(hosts.front());
+    else SetFocusedHost(*std::next(it));
+}
+
+bool App::HasCompanions() const {
+    for (const auto& c : m_companionSlots)
+        if (c) return true;
+    return false;
+}
+
+bool App::IsHostConnectedOrConnecting(const std::string& serverId) const {
+    if (serverId.empty()) return false;
+    if (PcKey() == serverId && m_client.GetState() != StreamClient::State::Idle &&
+        m_client.GetState() != StreamClient::State::Failed)
+        return true;
+    for (const auto& c : m_companionSlots) {
+        if (!c) continue;
+        if (c->serverId == serverId || c->serverInfo.value("serverId", "") == serverId) return true;
+    }
+    return false;
+}
+
+std::vector<App::HostSummary> App::ConnectedHosts() {
+    std::vector<HostSummary> out;
+    HostSummary p;
+    p.hostIndex = kPrimaryHost;
+    p.hostKey = PcKey();
+    p.serverId = m_serverInfo.value("serverId", m_settings.lastPc);
+    p.name = HostNameOf(kPrimaryHost);
+    p.os = HostOsOf(kPrimaryHost);
+    p.state = m_client.GetState();
+    p.statusText = m_client.StatusText();
+    p.rttMs = m_client.Stats().rttMs;
+    p.audioMuted = m_primaryAudioMuted;
+    p.monitors = m_monitors;
+    out.push_back(std::move(p));
+    for (const auto& c : m_companionSlots) {
+        if (!c) continue;
+        HostSummary s;
+        s.hostIndex = c->hostIndex;
+        s.hostKey = HostKey(c->hostIndex);
+        s.serverId = c->serverInfo.value("serverId", c->serverId);
+        s.name = HostNameOf(c->hostIndex);
+        s.os = HostOsOf(c->hostIndex);
+        s.state = c->client.GetState();
+        s.statusText = c->client.StatusText();
+        s.problem = c->problem;
+        s.rttMs = c->client.Stats().rttMs;
+        s.audioMuted = c->audioMuted;
+        s.monitors = c->monitors;
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+std::vector<MonitorInfo> App::Monitors() const {
+    std::vector<MonitorInfo> all = m_monitors;
+    for (const auto& c : m_companionSlots) {
+        if (c) all.insert(all.end(), c->monitors.begin(), c->monitors.end());
+    }
+    return all;
+}
+
+Window* App::MonitorWindow(const std::string& hostKey, const std::string& monitorId) {
+    for (auto& [slot, d] : m_desktopStreams)
+        if (d.hostKey == hostKey && d.monitorId == monitorId) return m_windows.Find(MonitorWindowId(slot));
     return nullptr;
 }
 
-bool App::MonitorShown(const std::string& monitorId) {
+bool App::MonitorShown(const std::string& hostKey, const std::string& monitorId) {
     auto& saved = m_settings.monitorLayouts;
-    const auto pc = saved.find(PcKey());
+    const auto pc = saved.find(hostKey);
     if (pc == saved.end()) return true;
     const auto it = pc->second.find(monitorId);
     return it == pc->second.end() || it->second.visible;
 }
 
-bool App::MonitorStreaming(const std::string& monitorId) const {
-    for (auto& [id, d] : m_desktopStreams)
-        if (d.monitorId == monitorId) return true;
+bool App::MonitorStreaming(const std::string& hostKey, const std::string& monitorId) const {
+    for (auto& [slot, d] : m_desktopStreams)
+        if (d.hostKey == hostKey && d.monitorId == monitorId) return true;
     return false;
 }
 
-void App::SetMonitorShown(const std::string& monitorId, bool shown) {
-    if (monitorId.empty() || MonitorShown(monitorId) == shown) return;
+bool App::MonitorStreaming(const std::string& monitorId) const {
+    return MonitorStreaming(PcKey(), monitorId);
+}
+
+void App::SetMonitorShown(const std::string& hostKey, const std::string& monitorId, bool shown) {
+    if (hostKey.empty() || monitorId.empty() || MonitorShown(hostKey, monitorId) == shown) return;
     // Where it is now is where it comes back.
     if (!shown && m_monitorsLaidOut) CaptureMonitorLayouts(false);
-    SavedMonitors()[monitorId].visible = shown;
+    m_settings.monitorLayouts[hostKey][monitorId].visible = shown;
     SaveSettings();
-    if (Window* w = MonitorWindow(monitorId); w && !shown) w->visible = false;  // at once; the stream stops shortly
+    if (Window* w = MonitorWindow(hostKey, monitorId); w && !shown) w->visible = false;  // at once; the stream stops shortly
     // Asked for at the start of the next frame: this runs from inside window updates and
     // drawing, and a few changes at once (Show all) are one request.
-    m_desktopStreamsDirty = true;
+    if (hostKey == PcKey()) {
+        m_desktopStreamsDirty = true;
+    } else {
+        for (auto& c : m_companionSlots)
+            if (c && HostKey(c->hostIndex) == hostKey) c->desktopStreamsDirty = true;
+    }
 }
 
 void App::ShowAllMonitors() {
     bool changed = false;
-    for (auto& [id, m] : SavedMonitors()) {
-        changed |= !m.visible;
-        m.visible = true;
-    }
+    auto unhide = [&](const std::string& hk, bool* dirtyFlag) {
+        auto pc = m_settings.monitorLayouts.find(hk);
+        if (pc == m_settings.monitorLayouts.end()) return;
+        for (auto& [id, m] : pc->second) {
+            if (!m.visible) {
+                m.visible = true;
+                changed = true;
+                *dirtyFlag = true;
+            }
+        }
+    };
+    unhide(PcKey(), &m_desktopStreamsDirty);
+    for (auto& c : m_companionSlots)
+        if (c) unhide(HostKey(c->hostIndex), &c->desktopStreamsDirty);
     if (!changed) return;
     SaveSettings();
     if (!m_monitorsVisible) ShowMonitors(true);
-    m_desktopStreamsDirty = true;
 }
 
 void App::ResetMonitorLayout() {
     m_monitorPlacements.clear();
-    auto& saved = SavedMonitors();
-    for (auto it = saved.begin(); it != saved.end();) {
-        it->second.hasLayout = false;
-        if (it->second.visible) it = saved.erase(it);  // nothing left worth keeping
-        else ++it;
+    for (auto& [slot, d] : m_desktopStreams) {
+        if (Window* w = m_windows.Find(MonitorWindowId(slot))) w->snapGroup = 0;
     }
-    if (saved.empty()) m_settings.monitorLayouts.erase(PcKey());
+    auto clearHost = [&](const std::string& hk) {
+        auto pc = m_settings.monitorLayouts.find(hk);
+        if (pc == m_settings.monitorLayouts.end()) return;
+        for (auto it = pc->second.begin(); it != pc->second.end();) {
+            it->second.hasLayout = false;
+            it->second.snapGroup = 0;
+            if (it->second.visible) it = pc->second.erase(it);  // nothing left worth keeping
+            else ++it;
+        }
+        if (pc->second.empty()) m_settings.monitorLayouts.erase(pc);
+    };
+    clearHost(PcKey());
+    for (const auto& c : m_companionSlots)
+        if (c) clearHost(HostKey(c->hostIndex));
     SaveSettings();
     LayoutMonitors(true);
 }
 
-void App::StartDesktopStreams() {
-    m_desktopStartPending = false;
-    const auto pc = m_settings.monitorLayouts.find(PcKey());
+void App::StartDesktopStreams(int hostIndex) {
+    const std::string hk = HostKey(hostIndex);
+    if (hk.empty()) return;
+    StreamClient* client = HostClient(hostIndex);
+    if (!client || client->GetState() != StreamClient::State::Connected) return;
+    std::vector<MonitorInfo>* monitorsPtr = nullptr;
+    bool* pendingPtr = nullptr;
+    if (hostIndex == kPrimaryHost) {
+        monitorsPtr = &m_monitors;
+        pendingPtr = &m_desktopStartPending;
+    } else if (CompanionHost* c = FindCompanion(hostIndex)) {
+        monitorsPtr = &c->monitors;
+        pendingPtr = &c->desktopStartPending;
+    } else {
+        return;
+    }
+    *pendingPtr = false;
+    const auto pc = m_settings.monitorLayouts.find(hk);
     const auto* saved = pc == m_settings.monitorLayouts.end() ? nullptr : &pc->second;
     bool anyHidden = false;
     if (saved)
         for (auto& [id, m] : *saved) anyHidden |= !m.visible;
     // Nothing hidden: all of them, whatever the PC has now (also for PCs before the list).
     if (!anyHidden) {
-        m_client.SendControl({{"type", rc::msg::kStartDesktop}});
+        client->SendControl({{"type", rc::msg::kStartDesktop}});
         return;
     }
     // Which to leave out needs the PC's list of monitors; it comes right after connecting.
-    if (m_monitors.empty()) {
-        m_desktopStartPending = true;
+    if (monitorsPtr->empty()) {
+        *pendingPtr = true;
         return;
     }
     std::vector<std::string> all;
-    for (const auto& m : m_monitors) all.push_back(m.id);
+    for (const auto& m : *monitorsPtr) all.push_back(m.id);
     const std::vector<std::string> visible = VisibleMonitorIds(saved, all);
     if (visible.empty()) {
         // An empty list means "all" to the PC: stop instead, and let the windows go here.
-        m_client.SendControl({{"type", rc::msg::kStopDesktop}});
-        ConfigureDesktopStreams(json::array());
+        client->SendControl({{"type", rc::msg::kStopDesktop}});
+        ConfigureDesktopStreams(hostIndex, json::array());
         return;
     }
-    m_client.SendControl({{"type", rc::msg::kStartDesktop}, {"monitors", visible}});
+    client->SendControl({{"type", rc::msg::kStartDesktop}, {"monitors", visible}});
 }
 
 void App::CaptureMonitorLayouts(bool save) {
     Window* dock = m_windows.Find("dock");
     if (!dock || !m_monitorsLaidOut) return;
+    const Pose dockPose = m_windows.SettledPose(*dock);
     bool any = false;
-    for (auto& [id, d] : m_desktopStreams) {
-        Window* w = m_windows.Find("monitor-" + std::to_string(id));
-        if (!w || d.monitorId.empty() || !m_placedMonitors.count(d.monitorId)) continue;
-        CaptureMonitorLayout(SavedMonitors()[d.monitorId], dock->pose, w->pose, w->widthM, w->curveRadius);
+    for (auto& [slot, d] : m_desktopStreams) {
+        Window* w = m_windows.Find(MonitorWindowId(slot));
+        const std::string placedKey = d.hostKey + "/" + d.monitorId;
+        if (!w || d.hostKey.empty() || d.monitorId.empty() || !m_placedMonitors.count(placedKey)) continue;
+        CaptureMonitorLayout(m_settings.monitorLayouts[d.hostKey][d.monitorId], dockPose, m_windows.SettledPose(*w),
+                             m_windows.SettledWidthM(*w), m_windows.SettledCurveRadius(*w), w->snapGroup);
         any = true;
     }
     if (any && save) SaveSettings();
@@ -1027,15 +1369,16 @@ void App::OnWindowDragEnd(Window& w) {
 }
 
 void App::OnWindowClose(Window& w) {
-    for (auto& [id, d] : m_desktopStreams) {
-        if (w.id != "monitor-" + std::to_string(id)) continue;
-        const std::string monitorId = d.monitorId;  // (SetMonitorShown can change the streams)
-        SetMonitorShown(monitorId, false);
-        bool anyShown = false;
-        for (const auto& m : m_monitors) anyShown |= MonitorShown(m.id);
-        if (!m_monitors.empty() && !anyShown) PostNotice(Tr("notice.allScreensHidden"), "info");
-        return;
-    }
+    uint16_t slot = 0;
+    if (!ParseMonitorWindowId(w.id, slot)) return;
+    auto it = m_desktopStreams.find(slot);
+    if (it == m_desktopStreams.end()) return;
+    const std::string hostKey = it->second.hostKey;
+    const std::string monitorId = it->second.monitorId;
+    SetMonitorShown(hostKey, monitorId, false);
+    bool anyShown = false;
+    for (const auto& m : Monitors()) anyShown |= MonitorShown(m.hostKey, m.id);
+    if (!Monitors().empty() && !anyShown) PostNotice(Tr("notice.allScreensHidden"), "info");
 }
 
 void App::ToggleDockPopup(DockPopup popup, float anchorX) {
@@ -1046,8 +1389,12 @@ void App::ToggleDockPopup(DockPopup popup, float anchorX) {
 
 // Just above the dock, under the button that opened it, as long as the dock is there.
 void App::UpdateDockPopup() {
-    if (m_desktopStreamsDirty && m_mode == Mode::Desktop) StartDesktopStreams();
+    if (m_desktopStreamsDirty && m_mode == Mode::Desktop) StartDesktopStreams(kPrimaryHost);
     m_desktopStreamsDirty = false;
+    for (auto& c : m_companionSlots) {
+        if (c && c->desktopStreamsDirty && m_mode == Mode::Desktop) StartDesktopStreams(c->hostIndex);
+        if (c) c->desktopStreamsDirty = false;
+    }
     Window* popup = m_windows.Find("dock-popup");
     Window* dock = m_windows.Find("dock");
     if (!popup || !dock) return;
@@ -1056,11 +1403,21 @@ void App::UpdateDockPopup() {
         popup->visible = false;
         return;
     }
-    int cw = 560, ch = 360;
-    if (m_dockPopup == DockPopup::Shortcuts) cw = 640, ch = 300;
+    int cw = 560, ch = HasCompanions() ? 610 : 410;  // the audio popup
+    if (m_dockPopup == DockPopup::Shortcuts) cw = 640, ch = HasCompanions() ? 336 : 300;
     if (m_dockPopup == DockPopup::Monitors) {
         cw = 640;
-        ch = 160 + std::max<int>(1, int(m_monitors.size())) * 72;
+        const auto hosts = ConnectedHosts();
+        const int monCount = int(Monitors().size());
+        int lanCandidates = 0;
+        if (hosts.size() <= size_t(kMaxCompanions)) {
+            for (const auto& pc : m_discovery.List()) {
+                if (!IsHostConnectedOrConnecting(pc.serverId) && !pc.busy) lanCandidates++;
+            }
+        }
+        const int rows = std::max(1, monCount) + (HasCompanions() ? int(hosts.size()) : 0);
+        ch = 160 + rows * 68 + (lanCandidates > 0 ? 48 + std::min(lanCandidates, 2) * 64 : 0);
+        ch = std::clamp(ch, 240, 660);
     }
     if (popup->canvasW != cw || popup->canvasH != ch) {
         popup->canvasW = cw;
@@ -1091,6 +1448,7 @@ void App::EnterMode(Mode m) {
     const Mode prev = m_mode;
     m_mode = m;
     m_modeTime = 0;
+    ApplyPerformanceLevels();
     switch (m) {
         case Mode::Home:
             for (auto& w : m_windows.All()) w->visible = false;
@@ -1109,7 +1467,11 @@ void App::EnterMode(Mode m) {
             ToggleWindow("dock", true);
             if (m_settings.showStats) ToggleWindow("stats", true);
             m_arrival = 0;
-            if (prev == Mode::Vr || prev == Mode::LaunchingVr) StartDesktopStreams();
+            if (prev == Mode::Vr || prev == Mode::LaunchingVr) {
+                StartDesktopStreams(kPrimaryHost);
+                for (const auto& c : m_companionSlots)
+                    if (c && c->client.GetState() == StreamClient::State::Connected) StartDesktopStreams(c->hostIndex);
+            }
             ShowMonitors(m_monitorsVisible);
             break;
         case Mode::LaunchingVr:
@@ -1130,9 +1492,13 @@ void App::EnterMode(Mode m) {
             // VR decoder starts. A Quest 2 doesn't have the decoding hardware for both at once, and
             // the bandwidth is the game's. Leaving VR starts the desktop again.
             m_client.SendControl({{"type", rc::msg::kStopDesktop}});
+            for (const auto& c : m_companionSlots)
+                if (c && c->client.GetState() == StreamClient::State::Connected)
+                    c->client.SendControl({{"type", rc::msg::kStopDesktop}});
             {
                 std::lock_guard lock(m_decoderMutex);
-                for (const auto& [id, d] : m_desktopStreams) m_decoders.erase(id);
+                for (auto it = m_decoders.begin(); it != m_decoders.end();)
+                    it = (it->first != rc::kVrStreamId) ? m_decoders.erase(it) : std::next(it);
             }
             m_client.SendControl({{"type", rc::msg::kStartVr}});
             ToggleWindow("launch", true);
@@ -1141,6 +1507,9 @@ void App::EnterMode(Mode m) {
             for (auto& w : m_windows.All()) w->visible = false;
             // Free bandwidth for the game.
             m_client.SendControl({{"type", rc::msg::kStopDesktop}});
+            for (const auto& c : m_companionSlots)
+                if (c && c->client.GetState() == StreamClient::State::Connected)
+                    c->client.SendControl({{"type", rc::msg::kStopDesktop}});
             if (m_settings.vrMenuHints < 3) {
                 m_settings.vrMenuHints++;
                 SaveSettings();
@@ -1159,9 +1528,9 @@ void App::EnterMode(Mode m) {
 //   adb shell setprop debug.rincast.prelatch_ms 1          that much extra work before the game's
 //                                                          picture is picked up (0 to 5 ms): does
 //                                                          the headset wake the app earlier for it?
-//   adb shell setprop debug.rincast.slip 1                 ask the PC to let waiting pictures run
-//                                                          out (SteamVR games); off by default, as
-//                                                          a picture waiting measured faster
+//   adb shell setprop debug.rincast.slip 0                 never ask the PC to let waiting pictures
+//                                                          run out (SteamVR games), so one is always
+//                                                          kept waiting; on by default, for A/B tests
 //   adb shell setprop debug.rincast.pose_hold 0            send poses as soon as they are located,
 //                                                          not held back for SteamVR's pickup
 // On Linux the same come from the environment: DEBUG_RINCAST_PC, DEBUG_RINCAST_TAB, DEBUG_RINCAST_UI,
@@ -1210,7 +1579,7 @@ void App::PollDebugProperties() {
     }
     value[0] = 0;
     DebugProperty("debug.rincast.slip", value);
-    if (const bool slip = value[0] == '1'; slip != m_debugSlip) {
+    if (const bool slip = value[0] != '0'; slip != m_debugSlip) {
         m_debugSlip = slip;
         RC_LOGI("debug.rincast.slip = %d: the PC is %s to let waiting pictures run out", int(slip),
                 slip ? "asked" : "never asked");
@@ -1227,9 +1596,15 @@ void App::PollDebugProperties() {
 
 void App::UpdateMode(float dt) {
     m_modeTime += dt;
-    m_discovery.SetSearching(m_mode == Mode::Home);
-    PollDebugProperties();
-    UpdateUsbNetwork();
+    const bool wantLanSearch =
+        m_mode == Mode::Home ||
+        (m_mode == Mode::Desktop &&
+         (m_dockPopup == DockPopup::Monitors || IsVisible("home") || m_time < m_autoCompanionUntil));
+    m_discovery.SetSearching(wantLanSearch);
+    if (!m_deferHousekeeping) {  // otherwise after EndFrame (Frame)
+        PollDebugProperties();
+        UpdateUsbNetwork();
+    }
     // Until a PC is connected, and not while it's being reconnected to after a drop: the
     // music would only start to stop again.
     m_music.Update(m_settings.music && (m_mode == Mode::Home || m_mode == Mode::Connecting) && m_xr.Visible() &&
@@ -1246,11 +1621,19 @@ void App::UpdateMode(float dt) {
                 info["type"] = rc::msg::kClientInfo;
                 m_client.SendControl(info);
                 Platform::SetStreamingLocks(true);
-                if (m_settings.streamAudio) m_audio.Start();
-                m_audio.SetVolume(m_settings.volume);
-                m_mic.SetGain(m_settings.micVolume);
+                const bool wantAudio = m_settings.streamAudio ||
+                                       (m_settings.autoReconnectCompanions && !m_settings.savedCompanions.empty() &&
+                                        m_settings.companionAudio);
+                if (wantAudio) m_audio.Start();
+                UpdateAudioChannels();
                 if (m_settings.micPassthrough)
                     m_mic.Start([this](const uint8_t* d, size_t n) { m_client.SendAudio(d, n); });
+                m_focusedHost = kPrimaryHost;
+                m_keyboard.SetMacMode(HostOsOf(kPrimaryHost) == HostOs::MacOS);
+                if (m_settings.autoReconnectCompanions && !m_settings.savedCompanions.empty()) {
+                    m_autoCompanionUntil = m_time + 15.f;
+                    m_lastAutoCompanionCheck = 0.f;
+                }
                 // Straight into SteamVR when asked, but not on a reconnect: one that comes back
                 // while a game runs goes back into it anyway (kVrState), and one that comes back
                 // on the desktop stays there.
@@ -1289,6 +1672,7 @@ void App::UpdateMode(float dt) {
                 }
                 return;
             }
+            TickCompanions(dt);
             break;
     }
 
@@ -1346,6 +1730,303 @@ void App::UpdateMode(float dt) {
 // Network
 // ---------------------------------------------------------------------------
 
+void App::SaveCompanionEntry(const SavedCompanion& entry) {
+    if (entry.serverId.empty()) return;
+    if (!entry.lastAddress.empty()) {
+        rc::NetAddress addr;
+        if (rc::NetAddress::Parse(entry.lastAddress, rc::kDiscoveryPort, addr)) m_discovery.AddProbeTarget(addr);
+    }
+    for (auto& existing : m_settings.savedCompanions) {
+        if (existing.serverId == entry.serverId) {
+            existing.name = entry.name.empty() ? existing.name : entry.name;
+            if (!entry.lastAddress.empty()) existing.lastAddress = entry.lastAddress;
+            if (!entry.os.empty()) existing.os = entry.os;
+            SaveSettings();
+            return;
+        }
+    }
+    m_settings.savedCompanions.push_back(entry);
+    SaveSettings();
+}
+
+void App::ClearCompanionStreams(int hostIndex) {
+    for (auto it = m_desktopStreams.begin(); it != m_desktopStreams.end();) {
+        const uint16_t slot = it->first;
+        if (SlotHost(slot) == hostIndex) {
+            m_placedMonitors.erase(it->second.hostKey + "/" + it->second.monitorId);
+            m_windows.Remove(MonitorWindowId(slot));
+            {
+                std::lock_guard lock(m_decoderMutex);
+                m_decoders.erase(slot);
+            }
+            if (m_monitorLayers.count(slot)) m_xr.DestroySwapchain(m_monitorLayers[slot]);
+            m_monitorLayers.erase(slot);
+            m_monitorFresh.erase(slot);
+            m_monitorPost.erase(slot);
+            it = m_desktopStreams.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void App::ConnectCompanionLan(const DiscoveredPc& pc, bool autoAdded) {
+    if (pc.serverId.empty() || IsHostConnectedOrConnecting(pc.serverId)) return;
+    int freeIdx = -1;
+    for (int i = 0; i < kMaxCompanions; i++) {
+        if (!m_companionSlots[size_t(i)]) {
+            freeIdx = i;
+            break;
+        }
+    }
+    if (freeIdx < 0) {
+        if (!autoAdded) PostNotice(Tr("companions.full"), "warning");
+        return;
+    }
+    const int hostIndex = freeIdx + 1;
+    auto c = std::make_unique<CompanionHost>();
+    c->hostIndex = hostIndex;
+    c->serverId = pc.serverId;
+    c->name = pc.name;
+    c->os = pc.os;
+    c->addressHint = pc.viaUsb ? "" : pc.address.IpString();
+    c->autoAdded = autoAdded;
+    c->lastIsCloud = false;
+    c->lastLan = pc;
+    c->client.SetIdentity(m_identitySeed);
+
+    CompanionHost* raw = c.get();
+    StreamClient::Callbacks cb;
+    cb.onControl = [raw](const json& m) {
+        std::lock_guard lock(raw->netMutex);
+        raw->controlQueue.push_back(m);
+    };
+    cb.onVideoFrame = [this, hostIndex](rc::ReceivedFrame&& f) { OnVideoFrame(hostIndex, std::move(f)); };
+    cb.onAudio = [this, hostIndex](const uint8_t* d, size_t n) {
+        if (n > 0 && d[0] == uint8_t(rc::AudioStream::PcToHeadset)) m_audio.PushPacket(hostIndex, d, n);
+    };
+    c->client.SetCallbacks(cb);
+
+    m_companionSlots[size_t(freeIdx)] = std::move(c);
+    SaveCompanionEntry({pc.serverId, pc.name, pc.viaUsb ? "" : pc.address.IpString(), pc.os});
+
+    ConnectTarget t;
+    t.name = pc.name;
+    t.direct = pc.address;
+    t.viaVpn = pc.viaVpn;
+    if (pc.viaUsb) t.usbNetwork = m_usbNetwork.handle;
+    raw->client.Connect(t, HelloJson(m_xr, *m_headset, m_input, CompanionSettingsForPc(*raw),
+                                     g_haveFrame ? &g_lastFrame : nullptr));
+}
+
+void App::ConnectCompanionCloud(const CloudPc& pc) {
+    if (pc.id.empty() || IsHostConnectedOrConnecting(pc.id)) return;
+    for (const auto& lan : m_discovery.List()) {
+        if (lan.serverId == pc.id) {
+            ConnectCompanionLan(lan);
+            return;
+        }
+    }
+    int freeIdx = -1;
+    for (int i = 0; i < kMaxCompanions; i++) {
+        if (!m_companionSlots[size_t(i)]) {
+            freeIdx = i;
+            break;
+        }
+    }
+    if (freeIdx < 0) {
+        PostNotice(Tr("companions.full"), "warning");
+        return;
+    }
+    const int hostIndex = freeIdx + 1;
+    auto c = std::make_unique<CompanionHost>();
+    c->hostIndex = hostIndex;
+    c->serverId = pc.id;
+    c->name = pc.name;
+    c->lastIsCloud = true;
+    c->lastCloud = pc;
+    c->client.SetIdentity(m_identitySeed);
+
+    CompanionHost* raw = c.get();
+    StreamClient::Callbacks cb;
+    cb.onControl = [raw](const json& m) {
+        std::lock_guard lock(raw->netMutex);
+        raw->controlQueue.push_back(m);
+    };
+    cb.onVideoFrame = [this, hostIndex](rc::ReceivedFrame&& f) { OnVideoFrame(hostIndex, std::move(f)); };
+    cb.onAudio = [this, hostIndex](const uint8_t* d, size_t n) {
+        if (n > 0 && d[0] == uint8_t(rc::AudioStream::PcToHeadset)) m_audio.PushPacket(hostIndex, d, n);
+    };
+    c->client.SetCallbacks(cb);
+
+    m_companionSlots[size_t(freeIdx)] = std::move(c);
+    SaveCompanionEntry({pc.id, pc.name, "", ""});
+
+    m_cloud.Connect(pc.id, pc.name, [this, hostIndex](bool ok, ConnectTarget target, std::string error) {
+        std::lock_guard lock(m_netMutex);
+        if (!ok) {
+            m_controlQueue.push_back(
+                json{{"type", "_companionCloudFailed"}, {"hostIndex", hostIndex}, {"error", error}});
+            return;
+        }
+        m_controlQueue.push_back(SerializeCloudTarget("_companionCloudTarget", hostIndex, target));
+    });
+}
+
+void App::DisconnectCompanion(int hostIndex, bool forget) {
+    CompanionHost* c = FindCompanion(hostIndex);
+    if (!c) return;
+    CaptureMonitorLayouts(true);
+    RememberMonitors();
+    if ((m_dragSlot >= 0 && SlotHost(uint16_t(m_dragSlot)) == hostIndex) || m_buttonHost[0] == hostIndex ||
+        m_buttonHost[1] == hostIndex)
+        ReleaseDesktopButtons();
+    if (m_focusedHost == hostIndex) SetFocusedHost(kPrimaryHost);
+    const std::string sid = c->serverInfo.value("serverId", c->serverId);
+    c->client.Disconnect();
+    ClearCompanionStreams(hostIndex);
+    m_audio.ResetChannel(hostIndex);
+    m_companionSlots[size_t(hostIndex - 1)].reset();
+    UpdateAudioChannels();
+    if (!m_settings.streamAudio && (!HasCompanions() || !m_settings.companionAudio) && m_audio.Running())
+        m_audio.Stop();
+    if (forget && !sid.empty()) {
+        auto& saved = m_settings.savedCompanions;
+        const size_t before = saved.size();
+        saved.erase(std::remove_if(saved.begin(), saved.end(),
+                                   [&](const SavedCompanion& s) { return s.serverId == sid; }),
+                    saved.end());
+        if (saved.size() != before) SaveSettings();
+    }
+}
+
+void App::DisconnectAllCompanions(bool forget) {
+    for (int hostIndex = 1; hostIndex <= kMaxCompanions; hostIndex++) DisconnectCompanion(hostIndex, forget);
+}
+
+void App::TickCompanions(float dt) {
+    (void)dt;
+    if (m_mode == Mode::Desktop && m_settings.autoReconnectCompanions && !m_settings.savedCompanions.empty() &&
+        m_time < m_autoCompanionUntil && m_time - m_lastAutoCompanionCheck >= 1.f) {
+        m_lastAutoCompanionCheck = m_time;
+        const auto saved = m_settings.savedCompanions;
+        const auto lans = m_discovery.List();
+        const auto clouds = m_cloud.Pcs();
+        const bool tryCloud = m_time > m_autoCompanionUntil - 13.f;
+        for (const auto& sc : saved) {
+            if (IsHostConnectedOrConnecting(sc.serverId)) continue;
+            bool started = false;
+            for (const auto& lan : lans) {
+                if (lan.serverId == sc.serverId && !lan.busy) {
+                    ConnectCompanionLan(lan, true);
+                    started = true;
+                    break;
+                }
+            }
+            if (!started && tryCloud) {
+                for (const auto& cpc : clouds) {
+                    if (cpc.id == sc.serverId && cpc.online && !cpc.busy) {
+                        ConnectCompanionCloud(cpc);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<int> toRemove;
+    for (int i = 0; i < kMaxCompanions; i++) {
+        CompanionHost* c = m_companionSlots[size_t(i)].get();
+        if (!c) continue;
+        const auto state = c->client.GetState();
+        if (state == StreamClient::State::Connected && !c->initialized) {
+            c->initialized = true;
+            c->wasConnected = true;
+            c->problem.clear();
+            c->retryUntil = 0;
+            json info = HelloJson(m_xr, *m_headset, m_input, CompanionSettingsForPc(*c),
+                                  g_haveFrame ? &g_lastFrame : nullptr);
+            info["type"] = rc::msg::kClientInfo;
+            c->client.SendControl(info);
+            if (m_settings.companionAudio && !c->audioMuted && !m_audio.Running()) m_audio.Start();
+            UpdateAudioChannels();
+            if (m_mode == Mode::Desktop) StartDesktopStreams(c->hostIndex);
+            if (m_settings.uiSounds) Platform::PlaySound(Platform::Sound::Connected);
+        } else if (state == StreamClient::State::Failed ||
+                   (c->wasConnected && state == StreamClient::State::Idle && c->retryUntil == 0)) {
+            const std::string status = c->client.StatusText();
+            c->client.Disconnect();
+            ClearCompanionStreams(c->hostIndex);
+            c->initialized = false;
+            if (c->wasConnected && status != "The PC ended the session." && !status.empty()) {
+                c->problem = status;
+                c->retryUntil = m_time + 20.f;
+                c->lastRetry = m_time - 3.f;
+                if (m_settings.uiSounds) Platform::PlaySound(Platform::Sound::Problem);
+            } else {
+                if (!c->autoAdded) {
+                    PostNotice(Trf("companions.failed",
+                                   {{"name", HostNameOf(c->hostIndex)},
+                                    {"reason", status.empty() ? Tr("notice.disconnected") : status}}),
+                               "warning");
+                }
+                toRemove.push_back(c->hostIndex);
+            }
+        } else if (state == StreamClient::State::Idle && c->retryUntil > 0) {
+            if (m_time >= c->retryUntil) {
+                PostNotice(Trf("companions.failed",
+                               {{"name", HostNameOf(c->hostIndex)},
+                                {"reason", c->problem.empty() ? Tr("notice.disconnected") : c->problem}}),
+                           "warning");
+                toRemove.push_back(c->hostIndex);
+            } else if (m_time - c->lastRetry >= 4.f) {
+                c->lastRetry = m_time;
+                if (!c->lastIsCloud) {
+                    ConnectTarget t;
+                    t.name = c->lastLan.name;
+                    t.direct = c->lastLan.address;
+                    t.viaVpn = c->lastLan.viaVpn;
+                    if (c->lastLan.viaUsb) t.usbNetwork = m_usbNetwork.handle;
+                    c->client.Connect(t, HelloJson(m_xr, *m_headset, m_input, CompanionSettingsForPc(*c),
+                                                   g_haveFrame ? &g_lastFrame : nullptr));
+                } else {
+                    const int hIdx = c->hostIndex;
+                    m_cloud.Connect(
+                        c->lastCloud.id, c->lastCloud.name,
+                        [this, hIdx](bool ok, ConnectTarget target, std::string error) {
+                            std::lock_guard lock(m_netMutex);
+                            if (!ok) {
+                                m_controlQueue.push_back(
+                                    json{{"type", "_companionCloudFailed"}, {"hostIndex", hIdx}, {"error", error}});
+                                return;
+                            }
+                            m_controlQueue.push_back(SerializeCloudTarget("_companionCloudTarget", hIdx, target));
+                        });
+                }
+            }
+        }
+    }
+    for (int idx : toRemove) DisconnectCompanion(idx, false);
+}
+
+void App::OnClipboardReceived(int fromHost, const std::string& text) {
+    if (!m_settings.clipboardSync || text.empty() || text.size() > rc::kMaxClipboardBytes || text == m_lastClipboardText)
+        return;
+    m_lastClipboardText = text;
+    m_lastClipboardHost = fromHost;
+    const json msg = {{"type", rc::msg::kClipboard}, {"text", text}};
+    if (fromHost != kPrimaryHost && m_client.GetState() == StreamClient::State::Connected &&
+        m_serverInfo.value("clipboard", false)) {
+        m_client.SendControl(msg);
+    }
+    for (const auto& c : m_companionSlots) {
+        if (c && c->hostIndex != fromHost && c->client.GetState() == StreamClient::State::Connected &&
+            c->serverInfo.value("clipboard", false)) {
+            c->client.SendControl(msg);
+        }
+    }
+}
+
 void App::ProcessNetwork() {
     std::vector<json> queue;
     {
@@ -1353,6 +2034,16 @@ void App::ProcessNetwork() {
         queue.swap(m_controlQueue);
     }
     for (const auto& m : queue) HandleControl(m);
+
+    for (auto& c : m_companionSlots) {
+        if (!c) continue;
+        std::vector<json> cqueue;
+        {
+            std::lock_guard lock(c->netMutex);
+            cqueue.swap(c->controlQueue);
+        }
+        for (const auto& m : cqueue) HandleCompanionControl(*c, m);
+    }
 }
 
 static bool DecodeImage(const std::string& b64, Texture& out) {
@@ -1373,6 +2064,23 @@ static bool DecodeImage(const std::string& b64, Texture& out) {
     return !bytes.empty() && LoadImageTexture(bytes, 4, true, true, out);
 }
 
+static ConnectTarget ParseCloudTarget(const json& m) {
+    ConnectTarget t;
+    t.name = m.value("name", "");
+    t.cloudSession = m.value("session", "");
+    t.connectSecret = m.value("secret", "");
+    t.sessionToken = m.value("token", "");
+    auto endpoints = [](const json& list, std::vector<rc::NetAddress>& out) {
+        for (const auto& e : list) {
+            rc::NetAddress a;
+            if (e.is_string() && rc::NetAddress::ParseEndpoint(e.get<std::string>(), a)) out.push_back(a);
+        }
+    };
+    endpoints(m.value("rendezvous", json::array()), t.rendezvous);
+    endpoints(m.value("locals", json::array()), t.pcLocalAddrs);
+    return t;
+}
+
 void App::HandleControl(const json& m) {
     const std::string type = m.value("type", "");
     if (type == "_cloudTokens") {
@@ -1383,35 +2091,53 @@ void App::HandleControl(const json& m) {
         m_problem = m.value("error", Tr("computers.couldntConnect"));
         EnterMode(Mode::Home);
     } else if (type == "_cloudTarget") {
-        ConnectTarget t;
-        t.name = m.value("name", "");
-        t.cloudSession = m.value("session", "");
-        t.connectSecret = m.value("secret", "");
-        t.sessionToken = m.value("token", "");
-        auto endpoints = [](const json& list, std::vector<rc::NetAddress>& out) {
-            for (const auto& e : list) {
-                rc::NetAddress a;
-                if (e.is_string() && rc::NetAddress::ParseEndpoint(e.get<std::string>(), a)) out.push_back(a);
-            }
-        };
-        endpoints(m.value("rendezvous", json::array()), t.rendezvous);
-        endpoints(m.value("locals", json::array()), t.pcLocalAddrs);
-        m_client.Connect(t, HelloJson(m_xr, *m_headset, m_input, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr));
+        m_client.Connect(ParseCloudTarget(m),
+                         HelloJson(m_xr, *m_headset, m_input, StreamSettingsForPc(), g_haveFrame ? &g_lastFrame : nullptr));
+    } else if (type == "_companionCloudFailed") {
+        const int hostIndex = m.value("hostIndex", 0);
+        CompanionHost* c = FindCompanion(hostIndex);
+        if (!c) return;
+        const std::string err = m.value("error", Tr("computers.couldntConnect"));
+        if (c->wasConnected) {
+            c->problem = err;
+            c->retryUntil = c->retryUntil > 0 ? c->retryUntil : (m_time + 20.f);
+        } else {
+            PostNotice(Trf("companions.failed", {{"name", HostNameOf(hostIndex)}, {"reason", err}}), "warning");
+            DisconnectCompanion(hostIndex, false);
+        }
+    } else if (type == "_companionCloudTarget") {
+        const int hostIndex = m.value("hostIndex", 0);
+        CompanionHost* c = FindCompanion(hostIndex);
+        if (!c) return;
+        c->client.Connect(ParseCloudTarget(m),
+                          HelloJson(m_xr, *m_headset, m_input, CompanionSettingsForPc(*c),
+                                    g_haveFrame ? &g_lastFrame : nullptr));
     } else if (type == "_haptic") {
         m_input.Vibrate(m.value("hand", 0), m.value("amplitude", 0.f), std::max(0.02f, m.value("duration", 0.05f)),
                         m.value("frequency", 0.f) > 0 ? m.value("frequency", 0.f) : XR_FREQUENCY_UNSPECIFIED);
     } else if (type == rc::msg::kServerInfo) {
         m_serverInfo = m;
+        const std::string hk = PcKey(), hn = HostNameOf(kPrimaryHost);
+        const HostOs hos = HostOsOf(kPrimaryHost);
+        for (auto& mon : m_monitors) {
+            mon.hostKey = hk;
+            mon.hostName = hn;
+            mon.hostOs = hos;
+        }
+        if (m_focusedHost == kPrimaryHost) m_keyboard.SetMacMode(FocusedHostOs() == HostOs::MacOS);
     } else if (type == rc::msg::kMonitors) {
         m_monitors.clear();
+        const std::string hk = PcKey(), hn = HostNameOf(kPrimaryHost);
+        const HostOs hos = HostOsOf(kPrimaryHost);
         for (const auto& mon : m.value("monitors", json::array()))
-            m_monitors.push_back({mon.value("id", ""), mon.value("name", ""), mon.value("index", 0),
-                                  mon.value("width", 0), mon.value("height", 0), mon.value("primary", false)});
+            m_monitors.push_back({kPrimaryHost, hk, hn, hos, mon.value("id", ""), mon.value("name", ""),
+                                  mon.value("index", 0), mon.value("width", 0), mon.value("height", 0),
+                                  mon.value("primary", false)});
         // Waiting for this list to leave out the monitors this PC's user hid.
-        if (m_desktopStartPending && m_mode == Mode::Desktop) StartDesktopStreams();
+        if (m_desktopStartPending && m_mode == Mode::Desktop) StartDesktopStreams(kPrimaryHost);
     } else if (type == rc::msg::kStreamConfig) {
         if (m.value("kind", "") == "desktop")
-            ConfigureDesktopStreams(m.value("streams", json::array()));
+            ConfigureDesktopStreams(kPrimaryHost, m.value("streams", json::array()));
         else if (!m.value("streams", json::array()).empty())
             ConfigureVrStream(m["streams"][0]);
     } else if (type == rc::msg::kVrState) {
@@ -1465,58 +2191,112 @@ void App::HandleControl(const json& m) {
         m_serverStats = m;
     } else if (type == rc::msg::kVrPoseWait) {
         OnPoseWait(m);
+    } else if (type == rc::msg::kClipboard) {
+        OnClipboardReceived(kPrimaryHost, m.value("text", ""));
+    } else if (type == rc::msg::kPhysicalMouse) {
+        OnPhysicalMouseActivity();
     } else if (type == rc::msg::kNotice) {
         PostNotice(m.value("text", ""), m.value("level", "info"), m.value("action", ""));
     }
 }
 
-void App::OnVideoFrame(rc::ReceivedFrame&& f) {
+void App::HandleCompanionControl(CompanionHost& c, const json& m) {
+    const std::string type = m.value("type", "");
+    if (type == rc::msg::kServerInfo) {
+        c.serverInfo = m;
+        c.os = m.value("os", c.os);
+        if (std::string pcName = m.value("pcName", ""); !pcName.empty()) c.name = pcName;
+        if (std::string sid = m.value("serverId", ""); !sid.empty()) c.serverId = sid;
+        SaveCompanionEntry({c.serverId, c.name, c.addressHint, c.os});
+        const std::string hk = HostKey(c.hostIndex), hn = HostNameOf(c.hostIndex);
+        const HostOs hos = HostOsOf(c.hostIndex);
+        for (auto& mon : c.monitors) {
+            mon.hostKey = hk;
+            mon.hostName = hn;
+            mon.hostOs = hos;
+        }
+        if (m_focusedHost == c.hostIndex) m_keyboard.SetMacMode(FocusedHostOs() == HostOs::MacOS);
+    } else if (type == rc::msg::kMonitors) {
+        c.monitors.clear();
+        const std::string hk = HostKey(c.hostIndex), hn = HostNameOf(c.hostIndex);
+        const HostOs hos = HostOsOf(c.hostIndex);
+        for (const auto& mon : m.value("monitors", json::array()))
+            c.monitors.push_back({c.hostIndex, hk, hn, hos, mon.value("id", ""), mon.value("name", ""),
+                                  mon.value("index", 0), mon.value("width", 0), mon.value("height", 0),
+                                  mon.value("primary", false)});
+        if (c.desktopStartPending && m_mode == Mode::Desktop) StartDesktopStreams(c.hostIndex);
+    } else if (type == rc::msg::kStreamConfig) {
+        if (m.value("kind", "") == "desktop") ConfigureDesktopStreams(c.hostIndex, m.value("streams", json::array()));
+    } else if (type == rc::msg::kServerStats) {
+        c.serverStats = m;
+    } else if (type == rc::msg::kClipboard) {
+        OnClipboardReceived(c.hostIndex, m.value("text", ""));
+    } else if (type == rc::msg::kPhysicalMouse) {
+        OnPhysicalMouseActivity();
+    } else if (type == rc::msg::kNotice) {
+        PostNotice(HostNameOf(c.hostIndex) + ": " + m.value("text", ""), m.value("level", "info"));
+    }
+}
+
+void App::OnVideoFrame(int hostIndex, rc::ReceivedFrame&& f) {
+    const uint16_t slot = MakeStreamSlot(hostIndex, f.streamId);
     std::lock_guard lock(m_decoderMutex);
-    auto it = m_decoders.find(f.streamId);
+    auto it = m_decoders.find(slot);
     if (it == m_decoders.end() || !it->second) return;
     if (it->second->Codec() != f.codec) return;
     it->second->Submit(f.frameIndex, (f.flags & rc::kVideoKeyframe) != 0, (f.flags & rc::kVideoRecovery) != 0,
                        std::move(f.bitstream), std::move(f.metadata), f.completeNs);
-    m_client.SetLastGoodFrame(f.streamId, it->second->LastGoodFrame());
-    if (it->second->NeedsKeyframe()) m_client.RequestKeyframe(f.streamId);
+    if (StreamClient* hc = HostClient(hostIndex)) {
+        hc->SetLastGoodFrame(f.streamId, it->second->LastGoodFrame());
+        if (it->second->NeedsKeyframe()) hc->RequestKeyframe(f.streamId);
+    }
 }
 
-void App::ConfigureDesktopStreams(const json& streams) {
-    std::map<uint8_t, DesktopStreamInfo> next;
+void App::ConfigureDesktopStreams(int hostIndex, const json& streams) {
+    const std::string hk = HostKey(hostIndex);
+    const std::string hname = HostNameOf(hostIndex);
+    const HostOs hos = HostOsOf(hostIndex);
+    StreamClient* hc = HostClient(hostIndex);
+    std::map<uint16_t, DesktopStreamInfo> hostNext;
     // A stream id can come back showing another monitor: each window is placed again below,
     // from where its monitor was.
     RememberMonitors();
     for (const auto& s : streams) {
         DesktopStreamInfo d;
+        d.hostIndex = hostIndex;
         d.streamId = s.value("streamId", uint8_t(1));
+        d.slot = MakeStreamSlot(hostIndex, d.streamId);
+        d.hostKey = hk;
+        d.hostName = hname;
+        d.hostOs = hos;
         d.monitorId = s.value("monitorId", "");
         d.name = s.value("name", "");
         d.width = s.value("width", 1920);
         d.height = s.value("height", 1080);
         d.codec = rc::VideoCodec(s.value("codec", 1));
         d.fps = s.value("fps", 60.f);
-        next[d.streamId] = d;
+        hostNext[d.slot] = d;
     }
     // A new stream counts its frames from the start and can't continue the old one's picture,
     // so even with the same size the decoder and frame tracking have to start over too.
-    for (auto& [id, d] : next) {
+    for (auto& [slot, d] : hostNext) {
         auto dec = std::make_unique<VideoDecoder>();
         dec->Init(d.codec, d.width, d.height, d.fps);
         {
             std::lock_guard lock(m_decoderMutex);
-            m_decoders[id] = std::move(dec);
+            m_decoders[slot] = std::move(dec);
         }
-        m_client.ResetStream(id);
+        if (hc) hc->ResetStream(d.streamId);
         // The layer image is the stream's size: a new one comes with the first new picture.
-        if (m_monitorLayers.count(id)) m_xr.DestroySwapchain(m_monitorLayers[id]);
-        m_monitorLayers.erase(id);
-        m_monitorFresh[id] = false;
-        m_monitorPost.erase(id);
+        if (m_monitorLayers.count(slot)) m_xr.DestroySwapchain(m_monitorLayers[slot]);
+        m_monitorLayers.erase(slot);
+        m_monitorFresh[slot] = false;
+        m_monitorPost.erase(slot);
         // Stream ids follow the PC's monitor order: one that now shows another monitor is placed anew.
-        const auto old = m_desktopStreams.find(id);
+        const auto old = m_desktopStreams.find(slot);
         const bool swappedMonitor = old != m_desktopStreams.end() && old->second.monitorId != d.monitorId;
-        if (swappedMonitor) m_placedMonitors.erase(old->second.monitorId);
-        const std::string windowId = "monitor-" + std::to_string(id);
+        if (swappedMonitor) m_placedMonitors.erase(old->second.hostKey + "/" + old->second.monitorId);
+        const std::string windowId = MonitorWindowId(slot);
         Window* existing = m_windows.Find(windowId);
         Window* w = existing ? existing : m_windows.Create(windowId, WindowKind::Video, m_settings.pinWindowsByDefault);
         w->closable = true;
@@ -1531,7 +2311,7 @@ void App::ConfigureDesktopStreams(const json& streams) {
                                        w->maxWidthM);
             RC_LOGI("Monitor %s is now %dx%d", d.name.c_str(), d.width, d.height);
         }
-        w->title = d.name;
+        w->title = hostIndex == kPrimaryHost || hname.empty() ? d.name : hname + " · " + d.name;
         w->aspect = aspect;
         w->minWidthM = 0.4f;
         w->maxWidthM = 6.f;
@@ -1539,21 +2319,28 @@ void App::ConfigureDesktopStreams(const json& streams) {
     }
     // Where the ones that go were, for when they're shown again.
     bool going = false;
-    for (auto& [id, d] : m_desktopStreams) going |= !next.count(id);
+    for (auto& [slot, d] : m_desktopStreams)
+        if (SlotHost(slot) == hostIndex && !hostNext.count(slot)) going = true;
     if (going) CaptureMonitorLayouts(true);
-    for (auto& [id, d] : m_desktopStreams) {
-        if (!next.count(id)) {
-            m_placedMonitors.erase(d.monitorId);
-            m_windows.Remove("monitor-" + std::to_string(id));
-            std::lock_guard lock(m_decoderMutex);
-            m_decoders.erase(id);
-            if (m_monitorLayers.count(id)) m_xr.DestroySwapchain(m_monitorLayers[id]);
-            m_monitorLayers.erase(id);
-            m_monitorFresh.erase(id);
-            m_monitorPost.erase(id);
+    for (auto it = m_desktopStreams.begin(); it != m_desktopStreams.end();) {
+        const uint16_t slot = it->first;
+        if (SlotHost(slot) == hostIndex && !hostNext.count(slot)) {
+            m_placedMonitors.erase(it->second.hostKey + "/" + it->second.monitorId);
+            m_windows.Remove(MonitorWindowId(slot));
+            {
+                std::lock_guard lock(m_decoderMutex);
+                m_decoders.erase(slot);
+            }
+            if (m_monitorLayers.count(slot)) m_xr.DestroySwapchain(m_monitorLayers[slot]);
+            m_monitorLayers.erase(slot);
+            m_monitorFresh.erase(slot);
+            m_monitorPost.erase(slot);
+            it = m_desktopStreams.erase(it);
+        } else {
+            ++it;
         }
     }
-    m_desktopStreams = next;
+    for (auto& [slot, d] : hostNext) m_desktopStreams[slot] = d;
     LayoutMonitors(!m_monitorsLaidOut);
     if (!m_desktopStreams.empty()) m_monitorsLaidOut = true;
     ShowMonitors(m_monitorsVisible);
@@ -1586,7 +2373,7 @@ void App::ConfigureVrStream(const json& s) {
         }
     }
     auto dec = std::make_unique<VideoDecoder>();
-    dec->Init(codec, codedW * 2, codedH, s.value("fps", 90.f));
+    dec->Init(codec, codedW * 2, codedH, s.value("fps", 90.f), true);
     {
         std::lock_guard lock(m_decoderMutex);
         m_decoders[rc::kVrStreamId] = std::move(dec);
@@ -1596,10 +2383,11 @@ void App::ConfigureVrStream(const json& s) {
     m_vrHasFrame = false;
     m_motionMoves = false;
     // A new stream starts with nothing waiting and nothing known about its timing.
-    m_behindSinceNs = m_slipUntilNs = m_slipRetryNs = m_queueKeptUntilNs = 0;
+    m_behindSinceNs = m_slipUntilNs = m_slipCooldownUntilNs = m_slipRetryNs = m_queueKeptUntilNs = 0;
     m_slips.clear();
     m_arrivalSpread.clear();
     m_queueWanted = 1;
+    m_queueDrainPending = false;
 }
 
 void App::CreateVrSwapchain() {
@@ -1640,48 +2428,106 @@ void App::LayoutMonitors(bool force) {
         head = {dock->pose.orientation, dock->pose.Transform({0, 0, 0.9f}) + Vec3{0, 0.5f, 0}};
     }
     if (m_desktopStreams.empty()) return;
-    const auto pc = m_settings.monitorLayouts.find(PcKey());
-    const auto* saved = pc == m_settings.monitorLayouts.end() ? nullptr : &pc->second;
 
-    // Arrange monitors on an arc around the user, primary in the middle.
-    std::vector<uint8_t> order;
-    for (auto& [id, d] : m_desktopStreams) order.push_back(id);
     const float distance = m_settings.screenDistance;
     const float width = 1.45f * distance / 1.35f;
     const float gapM = 0.06f;
     const float curve = m_settings.curvature > 0.02f ? distance / std::max(0.05f, m_settings.curvature) : 0.f;
-    // A portrait monitor is a landscape one turned on its side: as tall as the others are
-    // wide, not as wide (that made a 16:10 one 2.3 m tall).
-    std::vector<float> widths(order.size(), width);
-    float total = gapM * (float(order.size()) - 1);
-    for (size_t i = 0; i < order.size(); i++) {
-        if (Window* w = m_windows.Find("monitor-" + std::to_string(order[i])); w && w->aspect > 1.f)
-            widths[i] = width / w->aspect;
-        total += widths[i];
-    }
-    float along = -total / 2;  // metres along the arc, left edge of the next monitor
-    for (size_t i = 0; i < order.size(); i++) {
-        Window* w = m_windows.Find("monitor-" + std::to_string(order[i]));
-        const float centre = along + widths[i] / 2;
-        along += widths[i] + gapM;
-        const std::string& monitorId = m_desktopStreams[order[i]].monitorId;
-        if (!w || m_placedMonitors.count(monitorId)) continue;
-        m_placedMonitors.insert(monitorId);
-        if (const auto pit = m_monitorPlacements.find(MonitorKey(m_desktopStreams[order[i]])); pit != m_monitorPlacements.end())
+
+    // Restore saved layouts per (hostKey, monitorId) first, and collect unplaced monitors.
+    std::vector<uint16_t> fresh;
+    bool anyPlaced = false;
+    for (auto& [slot, d] : m_desktopStreams) {
+        Window* w = m_windows.Find(MonitorWindowId(slot));
+        if (!w) continue;
+        const std::string placedKey = d.hostKey + "/" + d.monitorId;
+        if (m_placedMonitors.count(placedKey)) {
+            anyPlaced = true;
+            continue;
+        }
+        if (const auto pit = m_monitorPlacements.find(MonitorKey(d)); pit != m_monitorPlacements.end())
             w->pinned = pit->second.pinned;
         const MonitorLayout* layout = nullptr;
-        if (saved && dock)
-            if (const auto it = saved->find(monitorId); it != saved->end() && it->second.hasLayout) layout = &it->second;
+        if (dock && !d.hostKey.empty() && !d.monitorId.empty()) {
+            if (const auto pc = m_settings.monitorLayouts.find(d.hostKey); pc != m_settings.monitorLayouts.end())
+                if (const auto it = pc->second.find(d.monitorId); it != pc->second.end() && it->second.hasLayout)
+                    layout = &it->second;
+        }
         if (layout) {
             // Where it was left, around the dock; flat or curved as the setting is now.
             w->pose = RestoreMonitorPose(*layout, dock->pose);
             w->widthM = std::clamp(layout->widthM, w->minWidthM, w->maxWidthM);
             w->curveRadius = curve > 0 ? (layout->curveRadius > 0 ? layout->curveRadius : curve) : 0.f;
+            w->snapGroup = m_settings.screenLinking ? layout->snapGroup : 0;
+            w->layerBacked = m_settings.sharpLayers && (w->curveRadius == 0 || m_xr.CylinderLayers());
+            m_placedMonitors.insert(placedKey);
+            anyPlaced = true;
         } else {
+            fresh.push_back(slot);
+        }
+    }
+    if (fresh.empty()) return;
+
+    // A portrait monitor is a landscape one turned on its side: as tall as the others are
+    // wide, not as wide (that made a 16:10 one 2.3 m tall).
+    std::vector<float> widths(fresh.size(), width);
+    float total = gapM * (float(fresh.size()) - 1);
+    for (size_t i = 0; i < fresh.size(); i++) {
+        if (Window* w = m_windows.Find(MonitorWindowId(fresh[i])); w && w->aspect > 1.f) widths[i] = width / w->aspect;
+        total += widths[i];
+    }
+    if (!anyPlaced) {
+        float along = -total / 2;  // metres along the arc, left edge of the next monitor
+        for (size_t i = 0; i < fresh.size(); i++) {
+            const uint16_t slot = fresh[i];
+            Window* w = m_windows.Find(MonitorWindowId(slot));
+            const auto& d = m_desktopStreams[slot];
+            m_placedMonitors.insert(d.hostKey + "/" + d.monitorId);
+            const float centre = along + widths[i] / 2;
+            along += widths[i] + gapM;
             w->widthM = widths[i];
             w->curveRadius = curve;
             w->pose = WindowManager::PlaceInFront(head, distance, centre / distance * 180.f / kPi, 0.05f);
+            w->layerBacked = m_settings.sharpLayers && (w->curveRadius == 0 || m_xr.CylinderLayers());
         }
+        return;
+    }
+
+    // Some monitors (e.g. the primary PC) are already placed: put newly joined hosts beside
+    // them on the narrower side of the arc so screens don't overlap.
+    Vec3 fwd = head.Forward();
+    fwd.y = 0;
+    fwd = Length(fwd) > 1e-4f ? Normalize(fwd) : Vec3{0, 0, -1};
+    const Vec3 right{-fwd.z, 0, fwd.x};
+    float leftEdge = 1e9f, rightEdge = -1e9f;
+    for (auto& [slot, d] : m_desktopStreams) {
+        const std::string placedKey = d.hostKey + "/" + d.monitorId;
+        if (!m_placedMonitors.count(placedKey)) continue;
+        Window* w = m_windows.Find(MonitorWindowId(slot));
+        if (!w) continue;
+        const Vec3 to = w->pose.position - head.position;
+        const float ahead = Dot(to, fwd), across = Dot(to, right);
+        const float angle = std::atan2(across, ahead);
+        const float half = w->widthM / 2 / std::max(0.2f, std::sqrt(ahead * ahead + across * across));
+        leftEdge = std::min(leftEdge, (angle - half) * distance);
+        rightEdge = std::max(rightEdge, (angle + half) * distance);
+    }
+    for (size_t i = 0; i < fresh.size(); i++) {
+        const uint16_t slot = fresh[i];
+        Window* w = m_windows.Find(MonitorWindowId(slot));
+        const auto& d = m_desktopStreams[slot];
+        m_placedMonitors.insert(d.hostKey + "/" + d.monitorId);
+        w->widthM = widths[i];
+        w->curveRadius = curve;
+        float centre;
+        if (rightEdge <= -leftEdge) {
+            centre = rightEdge + gapM + widths[i] / 2;
+            rightEdge += gapM + widths[i];
+        } else {
+            centre = leftEdge - gapM - widths[i] / 2;
+            leftEdge -= gapM + widths[i];
+        }
+        w->pose = WindowManager::PlaceInFront(head, distance, centre / distance * 180.f / kPi, 0.05f);
         w->layerBacked = m_settings.sharpLayers && (w->curveRadius == 0 || m_xr.CylinderLayers());
     }
 }
@@ -1749,18 +2595,11 @@ void App::Frame() {
     }
 
     m_input.Update(frame.predictedDisplayTime);
-    if (const auto now = rc::NowNs(); now - m_batteryAt >= 1'000'000'000LL) {
-        m_batteryAt = now;
-        rc::BatteryPayload next{};
-        next.magic = rc::kBatteryMagic;
-        next.devices[0] = Platform::HeadsetBattery();
-        for (int hand = 0; hand < 2; ++hand) next.devices[hand + 1] = m_input.ControllerBattery(hand);
-        std::lock_guard batteryLock(m_batteryMutex);
-        if (std::memcmp(&next, &m_battery, sizeof(next)) != 0)
-            RC_LOGI("Battery HMD=%.3f/%u left=%.3f/%u right=%.3f/%u", next.devices[0].level, next.devices[0].flags,
-                next.devices[1].level, next.devices[1].flags, next.devices[2].level, next.devices[2].flags);
-        m_battery = next;
-    }
+    // A game's picture on its own: the once-a-second polling waits until the frame is handed in
+    // (end of Frame), out of the time between waking and xrEndFrame that the headset measures
+    // to decide how early to wake the app.
+    m_deferHousekeeping = m_mode == Mode::Vr && !m_vrOverlay && m_vrHasFrame && m_warp <= 0.001f;
+    if (!m_deferHousekeeping) PollBattery();
     ProcessNetwork();
     if (m_problem != m_spokenProblem) {
         m_spokenProblem = m_problem;
@@ -1850,6 +2689,42 @@ void App::Frame() {
     const bool alpha = m_xr.PassthroughActive() || !m_underlays.empty();
     m_xr.EndFrame(frame, m_underlays, alpha, m_overlays, uiLayer);
     LogVrTiming(frame, wokeNs);
+    // Before the next xrWaitFrame, outside the frame the headset times.
+    if (m_deferHousekeeping) {
+        m_deferHousekeeping = false;
+        PollBattery();
+        PollDebugProperties();
+        UpdateUsbNetwork();
+    }
+    ApplyPerformanceLevels();
+}
+
+void App::PollBattery() {
+    const int64_t now = rc::NowNs();
+    if (now - m_batteryAt < 1'000'000'000LL) return;
+    m_batteryAt = now;
+    rc::BatteryPayload next{};
+    next.magic = rc::kBatteryMagic;
+    next.devices[0] = Platform::HeadsetBattery();
+    for (int hand = 0; hand < 2; ++hand) next.devices[hand + 1] = m_input.ControllerBattery(hand);
+    std::lock_guard batteryLock(m_batteryMutex);
+    if (std::memcmp(&next, &m_battery, sizeof(next)) != 0)
+        RC_LOGI("Battery HMD=%.3f/%u left=%.3f/%u right=%.3f/%u", next.devices[0].level, next.devices[0].flags,
+            next.devices[1].level, next.devices[1].flags, next.devices[2].level, next.devices[2].flags);
+    m_battery = next;
+}
+
+// Higher CPU/GPU levels while a game is shown, the lowest sustained ones otherwise. Applied once
+// per session start and mode change; a no-op until the session runs.
+void App::ApplyPerformanceLevels() {
+    if (!m_xr.Running()) {
+        m_perfApplied = -1;
+        return;
+    }
+    const int want = m_mode == Mode::Vr ? 1 : 0;
+    if (m_perfApplied == want) return;
+    m_perfApplied = want;
+    m_xr.SetPerformanceLevels(want == 1);
 }
 
 #ifndef GL_TIME_ELAPSED_EXT
@@ -2009,6 +2884,8 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         const bool gripWas = r.gripDown;
         r.gripDown = r.valid && !in.isHand && (gripWas ? in.squeeze > 0.35f : in.squeeze > 0.65f);
         r.gripPressed = r.gripDown && !gripWas;
+        r.detachPressed = r.valid && !in.isHand && in.secondary && !m_handState[h].detachSecondary;
+        m_handState[h].detachSecondary = in.secondary;
         // Left menu: toggle the dock (desktop) / double-press opens the VR overlay. On the
         // desktop while SteamVR runs, a double-press opens the same small menu, with "Back to
         // VR" where it has "Back to desktop" in VR: one gesture and one menu both ways.
@@ -2083,8 +2960,11 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         }
     }
 
+    m_windows.SetSnapEnabled(m_settings.screenLinking);  // turning it off drops the links (onSnapChange saves)
+    m_windows.SetLevelSnapEnabled(m_settings.levelSnap);
     m_windows.Update(m_rays, m_head, dt, m_time, m_hits);
-    if (m_settings.haptics && m_windows.ConsumeHaptic()) m_input.Vibrate(m_windows.HapticHand(), 0.15f, 0.015f);
+    if (m_settings.haptics && m_windows.ConsumeHaptic())
+        m_input.Vibrate(m_windows.HapticHand(), m_windows.HapticStrength(), m_windows.HapticDuration());
     if (m_windows.UiContext().ConsumeHoverChange() && m_settings.haptics) m_input.Vibrate(m_windows.HapticHand(), 0.06f, 0.008f);
     if (const std::string speech = m_windows.UiContext().ConsumeSpeech(); m_settings.readAloud && !speech.empty()) Platform::Speak(speech);
     const bool uiClicked = m_windows.UiContext().ConsumeClick();
@@ -2127,27 +3007,51 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         ReleaseDesktopButtons();
         return;
     }
-    int streamId;
+    uint16_t slot = 0;
     Vec2 uv;
     if (onMonitor[mouseHand]) {
-        // A drag carries over to the monitor the laser moved onto, the button still held.
+        // A drag carries over to the monitor the laser moved onto, while staying on the same host.
         const WindowHit& hit = m_hits[mouseHand];
-        streamId = std::stoi(hit.window->id.substr(8));
-        uv = hit.uv;
+        if (!ParseMonitorWindowId(hit.window->id, slot)) {
+            ReleaseDesktopButtons();
+            return;
+        }
+        if (m_dragHand == mouseHand && m_dragSlot >= 0 && SlotHost(slot) != SlotHost(uint16_t(m_dragSlot))) {
+            slot = uint16_t(m_dragSlot);
+            const Window* w = m_windows.Find(MonitorWindowId(slot));
+            if (!w || !w->visible) {
+                ReleaseDesktopButtons();
+                return;
+            }
+            const auto& r = m_rays[mouseHand];
+            uv = ClampedContentUv({w->pose, w->widthM, w->HeightM(), w->curveRadius}, r.origin, r.dir);
+        } else {
+            uv = hit.uv;
+        }
     } else {
         // Held past the monitor's edge (or over its bar): the cursor stays on its edge, and
         // scrollbars, selections and windows dragged on the PC keep following.
-        const Window* w = m_windows.Find("monitor-" + std::to_string(m_dragStream));
+        if (m_dragSlot < 0) {
+            ReleaseDesktopButtons();
+            return;
+        }
+        slot = uint16_t(m_dragSlot);
+        const Window* w = m_windows.Find(MonitorWindowId(slot));
         if (!w || !w->visible) {
             ReleaseDesktopButtons();
             return;
         }
         const auto& r = m_rays[mouseHand];
-        streamId = m_dragStream;
         uv = ClampedContentUv({w->pose, w->widthM, w->HeightM(), w->curveRadius}, r.origin, r.dir);
     }
+    const int targetHost = SlotHost(slot);
+    StreamClient* targetClient = HostClient(targetHost);
+    if (!targetClient || targetClient->GetState() != StreamClient::State::Connected) {
+        ReleaseDesktopButtons();
+        return;
+    }
     rc::PointerPayload p{};
-    p.monitorStreamId = uint8_t(streamId);
+    p.monitorStreamId = SlotStreamId(slot);
     p.visible = 1;
     p.u = uv.x;
     p.v = uv.y;
@@ -2162,8 +3066,8 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         const bool down = m_rays[mouseHand].triggerDown;
         if (down && !st.trigger) {
             st.pressHeld = true;
-            st.pressStream = streamId;
-            st.pressUv = hit.uv;
+            st.pressStream = int(slot);
+            st.pressUv = uv;
             st.pressPoint = hit.point;
             st.pressTime = 0;
         } else if (!down && !st.trigger) {
@@ -2177,7 +3081,7 @@ void App::UpdateInput(const FrameState& frame, float dt) {
             const float moved = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
             constexpr float kDragStartRad = 0.012f;  // about 0.7 degrees of ray travel
             constexpr float kClickHoldS = 0.25f;
-            if (streamId != st.pressStream || moved > std::max(hit.distance, 0.1f) * kDragStartRad ||
+            if (int(slot) != st.pressStream || moved > std::max(hit.distance, 0.1f) * kDragStartRad ||
                 (down && st.pressTime > kClickHoldS)) {
                 st.pressHeld = false;
             } else {
@@ -2189,26 +3093,45 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         st.pressHeld = false;
     }
     p.inputSeq = ++m_pointerSeq;
-    m_client.SendPointer(p);
+    targetClient->SendPointer(p);
 
     // Whichever button is down now, this hand keeps the mouse until it lets go.
     const auto keepDrag = [&] {
         const bool held = st.trigger || st.secondary || st.stickClick;
         m_dragHand = held ? mouseHand : -1;
-        m_dragStream = held ? streamId : -1;
+        m_dragSlot = held ? int(slot) : -1;
     };
-    // X (left) or A (right) tapped alone: the PC's back or forward button.
+    // X (left) or A (right) tapped alone: back or forward button on the pointed host.
     for (int h = 0; h < 2; h++) {
         if (!backForwardTapped[h]) continue;
+        int bfHost = targetHost;
+        if (onMonitor[h]) {
+            uint16_t hSlot = 0;
+            if (ParseMonitorWindowId(m_hits[h].window->id, hSlot)) bfHost = SlotHost(hSlot);
+        }
+        StreamClient* bfClient = HostClient(bfHost);
+        if (!bfClient || bfClient->GetState() != StreamClient::State::Connected) bfClient = targetClient;
+        if (bfClient == HostClient(bfHost)) SetFocusedHost(bfHost);
         const int index = h == 0 ? 3 : 4;
-        m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", true}});
-        m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", false}});
+        bfClient->SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", true}});
+        bfClient->SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", false}});
         if (m_settings.haptics) m_input.Vibrate(h, 0.25f, 0.02f);
     }
+    auto sendBtn = [&](int hostIdx, int index, bool down) {
+        StreamClient* hc = HostClient(hostIdx);
+        if (hc && hc->GetState() == StreamClient::State::Connected)
+            hc->SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", down}});
+    };
     auto button = [&](bool now, bool& prev, int index) {
         if (now != prev) {
-            m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", now}});
-            if (now && m_settings.haptics) m_input.Vibrate(mouseHand, 0.25f, 0.02f);
+            if (now) {
+                SetFocusedHost(targetHost);
+                m_buttonHost[mouseHand] = targetHost;
+                targetClient->SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", true}});
+                if (m_settings.haptics) m_input.Vibrate(mouseHand, 0.25f, 0.02f);
+            } else {
+                sendBtn(m_buttonHost[mouseHand], index, false);
+            }
             prev = now;
         }
     };
@@ -2216,13 +3139,16 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         const bool down = m_rays[mouseHand].triggerDown;
         using Pinch = HandState::Pinch;
         if (down && !st.trigger) {
+            m_buttonHost[mouseHand] = targetHost;
+            SetFocusedHost(targetHost);
             st.pinch = Pinch::Undecided;
             st.pinchTime = 0;
             st.pinchStartV = st.pinchLastV = uv.y;
         }
         const auto click = [&](int index) {
-            m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", true}});
-            m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", false}});
+            SetFocusedHost(targetHost);
+            targetClient->SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", true}});
+            targetClient->SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", false}});
             if (m_settings.haptics) m_input.Vibrate(mouseHand, 0.25f, 0.02f);
         };
         if (down) {
@@ -2230,7 +3156,8 @@ void App::UpdateInput(const FrameState& frame, float dt) {
             if (st.pinch == Pinch::Undecided && std::fabs(uv.y - st.pinchStartV) > 0.02f) st.pinch = Pinch::Scrolling;
             if (st.pinch == Pinch::Scrolling) {
                 // The page follows the hand, as on a touch screen.
-                m_client.SendControl({{"type", rc::msg::kMouseWheel}, {"dx", 0.f}, {"dy", (uv.y - st.pinchLastV) * 24.f * m_settings.scrollSpeed}});
+                SetFocusedHost(targetHost);
+                targetClient->SendControl({{"type", rc::msg::kMouseWheel}, {"dx", 0.f}, {"dy", (uv.y - st.pinchLastV) * 24.f * m_settings.scrollSpeed}});
                 st.pinchLastV = uv.y;
             } else if (st.pinch == Pinch::Undecided && st.pinchTime > 0.6f) {
                 click(1);
@@ -2263,10 +3190,12 @@ void App::UpdateInput(const FrameState& frame, float dt) {
     // Smooth scrolling: thumbstick -> wheel notches.
     const float sy = std::fabs(in.thumbstick.y) > 0.2f ? in.thumbstick.y : 0.f;
     const float sx = std::fabs(in.thumbstick.x) > 0.5f ? in.thumbstick.x : 0.f;
-    if (sy != 0 || sx != 0)
-        m_client.SendControl({{"type", rc::msg::kMouseWheel},
-                              {"dx", sx * dt * 8.f * m_settings.scrollSpeed},
-                              {"dy", sy * dt * 12.f * m_settings.scrollSpeed}});
+    if (sy != 0 || sx != 0) {
+        SetFocusedHost(targetHost);
+        targetClient->SendControl({{"type", rc::msg::kMouseWheel},
+                                   {"dx", sx * dt * 8.f * m_settings.scrollSpeed},
+                                   {"dy", sy * dt * 12.f * m_settings.scrollSpeed}});
+    }
     (void)frame;
 }
 
@@ -2277,14 +3206,18 @@ void App::ReleaseDesktopButtons() {
             bool& held;
             int index;
         } buttons[] = {{st.trigger, 0}, {st.secondary, 1}, {st.stickClick, 2}};
+        StreamClient* hc = HostClient(m_buttonHost[h]);
+        if (!hc || hc->GetState() != StreamClient::State::Connected) hc = &m_client;
         for (const auto& b : buttons) {
-            if (b.held) m_client.SendControl({{"type", rc::msg::kMouseButton}, {"button", b.index}, {"down", false}});
+            if (b.held && hc->GetState() == StreamClient::State::Connected)
+                hc->SendControl({{"type", rc::msg::kMouseButton}, {"button", b.index}, {"down", false}});
             b.held = false;
         }
         st.pressHeld = false;
         st.secondaryHeld = 0;
+        m_buttonHost[h] = kPrimaryHost;
     }
-    m_dragHand = m_dragStream = -1;
+    m_dragHand = m_dragSlot = -1;
 }
 
 static void PutHead(rc::TrackingPayload& t, const Pose& p, const Vec3& lin, const Vec3& ang) {
@@ -2313,6 +3246,13 @@ static void PutGrip(Controller& c, const Pose& g, const Vec3& lin, const Vec3& a
 }
 
 void App::PoseThread() {
+#ifdef __ANDROID__
+    // Poses are sent from here a millisecond or two before SteamVR takes them: woken late, this
+    // thread would cost the game a fresh pose. Raised, and known to the runtime as app work.
+    const pid_t tid = gettid();
+    if (setpriority(PRIO_PROCESS, id_t(tid), -10) != 0) RC_LOGW("Pose thread: priority not raised");
+    m_xr.RegisterWorkerThread(int32_t(tid));
+#endif
     std::unique_lock lock(m_poseMutex);
     while (!m_poseThreadStop) {
         if (!m_heldPose) {
@@ -2361,6 +3301,9 @@ void App::SendPose(HeldPose& p) {
 // The PC's report of how long poses waited there for SteamVR. Held back by that much, they
 // would arrive just in time; the 2% that waited least are kept 1 ms early, as Wi-Fi delays
 // some packets more than others, and one that misses leaves the game a pose a frame old.
+// Later in steps of about two thirds; earlier at once only when poses actually missed
+// (lowNs < 0), by half when they were merely closer than the 1 ms: one noisy second of Wi-Fi
+// then doesn't throw away what the hold had reached.
 void App::OnPoseWait(const json& m) {
     const int64_t period = m.value("periodNs", int64_t(0));
     m_poseWaitNs = m.value("waitNs", int64_t(0));
@@ -2370,9 +3313,28 @@ void App::OnPoseWait(const json& m) {
         m_poseHoldNs = 0;
         return;
     }
-    // Later in steps, earlier at once. Each report already counts the hold it was sent with.
+    // While the PC is slipping its vsync (and for the 1 s reporting window after), poses land
+    // across a moving vsync; don't let that smeared sample yank the hold off target.
+    if (m_lastSlipEndNs && m_poseWaitAtNs < m_lastSlipEndNs + 1'200'000'000LL) return;
+    // Each report already counts the hold it was sent with. Wait wraps modulo one period on the
+    // PC, so the hold must wrap modulo one period too: clamping at a ceiling traps it a full
+    // vsync late when the target phase lies past the cap.
+    const double p = double(period);
     const double move = double(m_poseWaitLowNs) - 1e6;
-    m_poseHoldNs = std::clamp(m_poseHoldNs + (move > 0 ? 0.5 * move : move), 0.0, 0.7 * double(period));
+    const double step = move > 0 ? 0.65 * move : (m_poseWaitLowNs < 0 ? move : 0.5 * move);
+    double next = m_poseHoldNs + step;
+    if (next < 0) {
+        // Cross zero backward only when poses actually missed; otherwise stay at 0 rather than
+        // adding almost a full frame of hold for a sub-millisecond margin shortfall.
+        next = m_poseWaitLowNs < 0 ? std::min(next + p, 0.90 * p) : 0.0;
+    } else if (next >= p) {
+        next = std::fmod(next, p);
+        if (next > 0.90 * p) next = 0.0;
+    } else if (next > 0.90 * p) {
+        // Past 90% of a period risks UpdateTracking flushing the held pose early on wake jitter.
+        next = step > 0 ? 0.0 : 0.90 * p;
+    }
+    m_poseHoldNs = next;
 }
 
 void App::UpdateTracking(const FrameState& frame) {
@@ -2727,10 +3689,10 @@ void App::GenerateFrame(const FrameState& frame) {
     }
 }
 
-void App::BlitMonitor(uint8_t id, VideoDecoder& dec) {
-    Window* w = m_windows.Find("monitor-" + std::to_string(id));
+void App::BlitMonitor(uint16_t slot, VideoDecoder& dec) {
+    Window* w = m_windows.Find(MonitorWindowId(slot));
     if (!w || !w->layerBacked) return;
-    auto& sc = m_monitorLayers[id];
+    auto& sc = m_monitorLayers[slot];
     if (!sc.handle) m_xr.CreateSwapchain(dec.Width(), dec.Height(), GL_SRGB8_ALPHA8, 1, false, sc);
     if (!sc.handle) return;
     const DesktopPostProcess post = m_settings.DesktopPost();
@@ -2738,33 +3700,33 @@ void App::BlitMonitor(uint8_t id, VideoDecoder& dec) {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     m_scene.BlitExternal(dec.Texture(), sc.width, sc.height, dec.Crop(), post);
     m_xr.ReleaseImage(sc);
-    m_monitorFresh[id] = true;
-    m_monitorPost[id] = post;
+    m_monitorFresh[slot] = true;
+    m_monitorPost[slot] = post;
 }
 
 void App::LatchVideo(const FrameState& frame, bool late) {
     // Latching waits for swapchain images and blits: keep the network thread out of that.
     // (Only this thread removes decoders, so the last reference still drops on the GL thread.)
-    std::map<uint8_t, std::shared_ptr<VideoDecoder>> decoders;
+    std::map<uint16_t, std::shared_ptr<VideoDecoder>> decoders;
     {
         std::lock_guard lock(m_decoderMutex);
         decoders = m_decoders;
     }
-    for (auto& [id, dec] : decoders) {
+    for (auto& [slot, dec] : decoders) {
         if (!dec) continue;
         // Taken early, a frame would only sit in its layer while the menus are drawn, and one
         // decoded in that time would wait for the next display.
-        if (id == rc::kVrStreamId && !late) continue;
+        if (slot == rc::kVrStreamId && !late) continue;
         DecodedFrameInfo info;
         if (!dec->Latch(info)) {
-            if (id == rc::kVrStreamId) m_behindSinceNs = 0;  // no picture to take: none waited behind one either
+            if (slot == rc::kVrStreamId) m_behindSinceNs = 0;  // no picture to take: none waited behind one either
             // A still desktop sends nothing new: a moved brightness, contrast or sharpening slider
             // draws the picture it has again, so the change shows while it's being made.
-            else if (m_monitorFresh[id] && m_monitorPost[id] != m_settings.DesktopPost()) BlitMonitor(id, *dec);
+            else if (m_monitorFresh[slot] && m_monitorPost[slot] != m_settings.DesktopPost()) BlitMonitor(slot, *dec);
             continue;
         }
         const int64_t latchNs = rc::NowNs();
-        if (id == rc::kVrStreamId) {
+        if (slot == rc::kVrStreamId) {
             m_vrLatchNs = latchNs;
             const bool haveMeta = info.metadata.size() >= sizeof(rc::VrFrameMetadata);
             if (haveMeta) std::memcpy(&m_vrMeta, info.metadata.data(), sizeof(m_vrMeta));
@@ -2844,26 +3806,27 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                 if (e < -period / 2) e += period;
                 m_phaseErrors.push_back(e);
                 if (e > m_phaseMarginNs) m_flowLate++;
-                // For the log, folded the way SteerVrTiming folds lateness (frames run late far
-                // more than early): up to 80% of a period late, up to 20% early.
-                const double late = std::fmod(e + 1.2 * period, period) - 0.2 * period;
+                // For the log, folded symmetrically (-50% to +50% of a period), matching SteerVrTiming
+                // so early arrivals aren't miscounted as nearly a full period late.
+                const double late = std::fmod(e + 1.5 * period, period) - 0.5 * period;
                 m_flowSlackMs.push_back(float((m_phaseMarginNs - late) / 1e6));
             }
             CatchUpVr(*dec, info.waiting, frame);
         } else {
-            Window* w = m_windows.Find("monitor-" + std::to_string(id));
+            Window* w = m_windows.Find(MonitorWindowId(slot));
             if (!w) continue;
             w->videoTexture = dec->Texture();
             std::memcpy(w->videoCrop, dec->Crop(), sizeof(w->videoCrop));
             w->videoReady = true;
-            if (w->layerBacked) BlitMonitor(id, *dec);
+            if (w->layerBacked) BlitMonitor(slot, *dec);
             if (info.receivedNs) {
                 const int64_t displayNs = m_xr.ToMonotonicNs(frame.predictedDisplayTime);
                 rc::DesktopFrameMetadata dm{};
-                if (info.metadata.size() >= sizeof(dm) && info.decodedNs && m_client.HasClockOffset()) {
+                StreamClient* hc = HostClient(SlotHost(slot));
+                if (info.metadata.size() >= sizeof(dm) && info.decodedNs && hc && hc->HasClockOffset()) {
                     // From the PC's capture to the headset's display, as the protocol defines it.
                     std::memcpy(&dm, info.metadata.data(), sizeof(dm));
-                    const int64_t offset = m_client.ClockOffsetNs();
+                    const int64_t offset = hc->ClockOffsetNs();
                     m_latencySum += double(displayNs - (dm.pcCaptureNs - offset)) / 1e6;
                     double s[kStageCount] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};
                     s[kStageCapture] = double(dm.pcEncodeEndNs - dm.pcCaptureNs) / 1e6;
@@ -2879,7 +3842,7 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                 m_latencyCount++;
             }
         }
-        m_statsFrames += id == rc::kVrStreamId || m_mode != Mode::Vr ? 1 : 0;
+        m_statsFrames += slot == rc::kVrStreamId || m_mode != Mode::Vr ? 1 : 0;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
@@ -2903,13 +3866,14 @@ void App::LatchVideo(const FrameState& frame, bool late) {
         }
         m_stats.rttMs = m_client.Stats().rttMs;
         double decode = 0;
-        for (auto& [id, dec] : decoders) {
+        for (auto& [slot, dec] : decoders) {
             if (!dec) continue;
             const double d = dec->AverageDecodeMs();
             const double slowest = dec->TakeMaxDecodeMs();
-            if (id == rc::kVrStreamId) m_flowDecodeMaxMs = std::max(m_flowDecodeMaxMs, slowest);
-            m_client.ReportDecode(id, d, m_stats.latencyMs);
-            if ((id == rc::kVrStreamId) == vr) decode = std::max(decode, d);
+            if (slot == rc::kVrStreamId) m_flowDecodeMaxMs = std::max(m_flowDecodeMaxMs, slowest);
+            if (StreamClient* hc = HostClient(SlotHost(slot)))
+                hc->ReportDecode(SlotStreamId(slot), d, m_stats.latencyMs);
+            if ((slot == rc::kVrStreamId) == vr) decode = std::max(decode, d);
         }
         m_stats.decodeMs = decode;
         if (vr && m_serverStats.contains("vr")) {
@@ -2917,15 +3881,21 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             m_stats.targetKbps = m_serverStats["vr"].value("bitrateKbps", 0.0);
             m_stats.pcEncodeMs = m_serverStats["vr"].value("encodeMs", 0.0);
             m_stats.pcFramesLost = m_serverStats["vr"].value("framesLost", 0);
-        } else if (m_serverStats.contains("desktop")) {
+        } else {
             double mbps = 0, target = 0, encode = 0;
             int lost = 0;
-            for (const auto& d : m_serverStats["desktop"]) {
-                mbps += d.value("mbps", 0.0);
-                target += d.value("bitrateKbps", 0.0);
-                encode = std::max(encode, d.value("encodeMs", 0.0));
-                lost += d.value("framesLost", 0);
-            }
+            auto accumDesktop = [&](const json& st) {
+                if (!st.contains("desktop")) return;
+                for (const auto& d : st["desktop"]) {
+                    mbps += d.value("mbps", 0.0);
+                    target += d.value("bitrateKbps", 0.0);
+                    encode = std::max(encode, d.value("encodeMs", 0.0));
+                    lost += d.value("framesLost", 0);
+                }
+            };
+            accumDesktop(m_serverStats);
+            for (const auto& c : m_companionSlots)
+                if (c) accumDesktop(c->serverStats);
             m_stats.mbps = mbps;
             m_stats.targetKbps = target;
             m_stats.pcEncodeMs = encode;
@@ -2951,13 +3921,17 @@ void App::SteerVrTiming(const FrameState& frame) {
         m_phaseErrors.clear();
         m_arrivalSpread.clear();
         m_queueWanted = 1;
+        m_queueDrainPending = false;
+        m_slipCooldownUntilNs = 0;
         m_phaseSentNs = now;
         return;
     }
     // While the PC moves its frames later (CatchUpVr), there is nothing to steer by.
+    // Arm the first post-slip steering tick 250 ms after the slip finishes (instead of 500 ms)
+    // so phase re-centers before CatchUpVr's post-slip cooldown ends.
     if (now < m_slipUntilNs) {
         m_phaseErrors.clear();
-        m_phaseSentNs = now;
+        m_phaseSentNs = m_slipUntilNs - 250'000'000LL;
         return;
     }
     if (now - m_phaseSentNs < 500'000'000LL) return;
@@ -2981,45 +3955,73 @@ void App::SteerVrTiming(const FrameState& frame) {
         spread += d * d;
     }
     spread = std::sqrt(spread / double(m_phaseErrors.size()));
-    // How much later than the average each frame came, kept for five seconds. Frames run late
-    // far more than early (everything on the way can only add time), so one that seems most
-    // of a period early counts as the rest of it late: -20% to +80% of a period.
+    // Signed offset from the circular mean, kept up to ~3 s of active samples (270 frames at
+    // 90 Hz) with an 8 s age limit so brief CatchUpVr slips don't starve the window and drop
+    // `known` back to false. Folded symmetrically into [-50%, +50%) of a period.
     for (double e : m_phaseErrors) {
-        const double late = std::fmod(e - mean + 1.2 * period, period) - 0.2 * period;
+        const double late = std::fmod(e - mean + 1.5 * period, period) - 0.5 * period;
         m_arrivalSpread.push_back({now, float(late)});
     }
-    while (!m_arrivalSpread.empty() && now - m_arrivalSpread.front().first > 5'000'000'000LL) m_arrivalSpread.pop_front();
+    while (m_arrivalSpread.size() > 270) m_arrivalSpread.pop_front();
+    while (m_arrivalSpread.size() > 60 && now - m_arrivalSpread.front().first > 8'000'000'000LL)
+        m_arrivalSpread.pop_front();
     m_phaseErrors.clear();
-    // The margin that all but one of those frames would have made. If it stays well under a
-    // period, it replaces the picture kept waiting: frames then reach the display that much
-    // after decoding, not that plus a whole frame. Otherwise one picture waiting is what covers
-    // the late ones, with the narrow margin it always had. A PC that can't let waiting
-    // pictures run out keeps the timing it had.
-    float latest = -1e30f, second = -1e30f;
-    for (const auto& [when, late] : m_arrivalSpread) {
-        if (late > latest) {
-            second = latest;
-            latest = late;
-        } else if (late > second) {
-            second = late;
-        }
+    // The margin that covers the 98th percentile of late arrivals, plus a total-width check
+    // (p98 - p02) so genuinely chaotic arrivals spread across the whole period still keep one
+    // picture waiting instead of oscillating in 0-queue mode.
+    float p02 = 0.f, p98 = 0.f;
+    if (!m_arrivalSpread.empty()) {
+        std::vector<float> lates;
+        lates.reserve(m_arrivalSpread.size());
+        for (const auto& [when, late] : m_arrivalSpread) lates.push_back(late);
+        const size_t n = lates.size();
+        const size_t loAt = std::min(n - 1, size_t(0.02 * double(n - 1) + 0.5));
+        const size_t hiAt = std::min(n - 1, size_t(0.98 * double(n - 1) + 0.5));
+        std::nth_element(lates.begin(), lates.begin() + std::ptrdiff_t(loAt), lates.end());
+        p02 = lates[loAt];
+        std::nth_element(lates.begin() + std::ptrdiff_t(loAt), lates.begin() + std::ptrdiff_t(hiAt), lates.end());
+        p98 = lates[hiAt];
     }
-    const bool known = m_arrivalSpread.size() >= 100 && now - m_arrivalSpread.front().first > 2'000'000'000LL;
-    const double needed = double(second) + 0.5e6;
-    const double widest = 0.8 * period;
-    // Once it fits it may grow to the widest; to start fitting it has to be clearly narrower.
-    const bool fits = known && PcSlips() && needed <= (m_queueWanted == 0 ? widest : 0.75 * period);
-    m_queueWanted = fits && now >= m_queueKeptUntilNs ? 0 : 1;
+    // Known after a second and a half of frames (or 60 samples once already running at 0-queue).
+    const bool known = m_arrivalSpread.size() >= 60 &&
+                       (m_queueWanted == 0 || now - m_arrivalSpread.front().first >= 1'500'000'000LL);
+    // Keep maxMargin strictly below 0.5 * period: past half a period, early headroom shrinks below
+    // 50% (normal early frames arrive before the previous latch and trigger spurious waiting=1),
+    // and +/-period/2 phase wrapping inverts late arrivals and silences m_flowLate.
+    const double needed = std::max(0.0, double(p98)) + 0.8e6;
+    const double totalWidth = double(p98 - p02) + 0.8e6;
+    const double maxMargin = 0.45 * period;
+    // Hysteresis: slightly stricter to drop the queued picture than to keep running without one.
+    const bool fits = known && PcSlips() &&
+                      (m_queueWanted == 0 ? (needed <= 0.48 * period && totalWidth <= 0.92 * period)
+                                          : (needed <= 0.45 * period && totalWidth <= 0.86 * period));
+    const int wanted = fits && now >= m_queueKeptUntilNs ? 0 : 1;
+    const int prevQueueWanted = m_queueWanted;
+    // From one to none: the picture that was meant to wait runs out once (CatchUpVr), which
+    // isn't a late frame. Back to one: nothing to let run out.
+    if (wanted != m_queueWanted) {
+        m_queueDrainPending = wanted == 0;
+        RC_LOGI("VR frames: %s (2%%..98%% arrivals %.1f..+%.1f ms vs avg, period %.1f ms)",
+                wanted == 0 ? "no picture kept waiting" : "one picture kept waiting", double(p02) / 1e6,
+                double(p98) / 1e6, period / 1e6);
+    }
+    m_queueWanted = wanted;
+    const double prevMargin = m_phaseMarginNs;
     if (m_queueWanted == 0) {
-        // Wider at once, narrower slowly: a margin too narrow costs a repeated picture, one
-        // too wide a millisecond.
-        const double margin = std::clamp(needed, 2e6, widest);
-        m_phaseMarginNs += (margin - m_phaseMarginNs) * (margin > m_phaseMarginNs ? 0.5 : 0.15);
+        // Jump immediately to the needed margin on 1->0 transition so the first seconds without a
+        // queued picture don't miss latches and spiral into slips; afterwards widen fast, narrow slowly.
+        const double margin = std::clamp(needed, 2.5e6, maxMargin);
+        if (prevQueueWanted != 0 && margin > m_phaseMarginNs)
+            m_phaseMarginNs = margin;
+        else
+            m_phaseMarginNs += (margin - m_phaseMarginNs) * (margin > m_phaseMarginNs ? 0.75 : 0.10);
     } else {
         const double margin = std::clamp(2.5 * spread, 2e6, 0.4 * period);
         m_phaseMarginNs = m_phaseMarginNs * 0.7 + margin * 0.3;
     }
-    m_client.SendControl({{"type", rc::msg::kVrPhase}, {"shiftNs", int64_t(-mean)}});
+    // Include any margin increase right away: a wider margin needs PC frames that much earlier.
+    const double shift = -mean + (prevMargin - m_phaseMarginNs);
+    m_client.SendControl({{"type", rc::msg::kVrPhase}, {"shiftNs", int64_t(shift)}});
 }
 
 // A newer picture waiting at display after display: the stream runs a frame behind. With a
@@ -3045,6 +4047,9 @@ void App::CatchUpVr(VideoDecoder& decoder, int waiting, const FrameState& frame)
         // move this game's frames, so the decoder's own way it is, for a while.
         m_slipUntilNs = 0;
         m_behindSinceNs = 0;
+        // Let SteerVrTiming run at least once (+250 ms) and settle before another non-urgent
+        // 1-frame slip can fire; otherwise back-to-back 100 ms slips starve phase steering.
+        m_slipCooldownUntilNs = now + 600'000'000LL;
         if (std::min(m_slipLeast, waiting) >= m_slipFrom) {
             m_slipRetryNs = now + 60'000'000'000LL;
             RC_LOGW("VR frames: still %d waiting after the PC was asked to let them run out; skipping them instead "
@@ -3053,13 +4058,23 @@ void App::CatchUpVr(VideoDecoder& decoder, int waiting, const FrameState& frame)
     }
     if (waiting == 0) {
         m_behindSinceNs = 0;
+        // Nothing waiting with none wanted: the picture that was meant to wait ran out by itself.
+        if (m_queueWanted == 0) m_queueDrainPending = false;
         return;
     }
     if (now < m_slipRetryNs) return;
     // Either the one waiting is wanted, or the PC is about to be asked: no skipping.
-    decoder.HoldCatchUp(now + 1'000'000'000LL);
-    // Looked at 150 ms at a time: more waiting than wanted at four displays in five. Not at
+    decoder.HoldCatchUp(std::max(now + 1'000'000'000LL, m_slipCooldownUntilNs + 100'000'000LL));
+    // During post-slip settle grace, wait for SteerVrTiming before firing another 1-frame slip,
+    // while still letting an urgent multi-frame backlog (>= 2 waiting) drain immediately.
+    if (now < m_slipCooldownUntilNs && waiting < std::max(2, m_queueWanted + 1)) {
+        m_behindSinceNs = 0;
+        return;
+    }
+    // Looked at 100 ms at a time: more waiting than wanted at four displays in five. Not at
     // every one, or a single late frame would start the count again, as it did for the decoder.
+    // Two or more waiting at two displays running is a frame and more behind already (over
+    // 20 ms at 90 Hz): no need to watch the rest of the window.
     if (!m_behindSinceNs) {
         m_behindSinceNs = now;
         m_behindLeast = waiting;
@@ -3068,24 +4083,33 @@ void App::CatchUpVr(VideoDecoder& decoder, int waiting, const FrameState& frame)
     m_behindLeast = std::min(m_behindLeast, waiting);
     m_behindLatches++;
     if (waiting > m_queueWanted) m_behindOver++;
-    if (now - m_behindSinceNs < 150'000'000LL) return;
+    const bool urgent = m_behindLatches >= 2 && m_behindLeast >= std::max(2, m_queueWanted + 1);
+    if (!urgent && now - m_behindSinceNs < 100'000'000LL) return;
     const int over = m_behindOver, latches = m_behindLatches, least = m_behindLeast;
-    m_behindSinceNs = 0;  // the next 150 ms count anew
-    if (latches < 5 || over * 5 < latches * 4) return;
+    m_behindSinceNs = 0;  // the next 100 ms count anew
+    if (!urgent && (latches < 5 || over * 5 < latches * 4)) return;
     // With no picture meant to wait, each time one does again is a frame that came later than
-    // the margin, and a repeated picture. More than five times in 15 s is more often than the
-    // margin was sized for (a decode that takes two frames' time looks early in the spread, not
-    // late): one stays waiting for half a minute, which covers those.
-    while (!m_slips.empty() && now - m_slips.front() > 15'000'000'000LL) m_slips.pop_front();
+    // the margin, and a repeated picture. Eight times in 12 s is more often than the margin
+    // was sized for (a decode that takes two frames' time looks early in the spread, not
+    // late): one stays waiting for 15 s, which covers those, and a loading screen or a burst
+    // of Wi-Fi trouble is over by then. The one let run out right after m_queueWanted became 0
+    // doesn't count: it was meant to wait until then.
+    while (!m_slips.empty() && now - m_slips.front() > 12'000'000'000LL) m_slips.pop_front();
     if (m_queueWanted == 0) {
-        if (m_slips.size() >= 5) {
-            m_queueKeptUntilNs = now + 30'000'000'000LL;
+        if (m_queueDrainPending) {
+            m_queueDrainPending = false;
+        } else if (m_slips.size() >= 7) {
+            m_queueKeptUntilNs = now + 15'000'000'000LL;
             m_queueWanted = 1;
             m_slips.clear();
-            RC_LOGI("VR frames: a picture waited again six times in 15 s after running out; one is kept waiting for 30 s");
+            RC_LOGI("VR frames: a picture waited again eight times in 12 s after running out; one is kept waiting for 15 s");
             return;
+        } else {
+            m_slips.push_back(now);
+            // A real slip means the margin was slightly too tight: nudge it wider right away,
+            // staying strictly below 0.5 * period so early arrivals never wrap or hit the previous latch.
+            m_phaseMarginNs = std::min(m_phaseMarginNs + 0.35e6, 0.45 * double(frame.period));
         }
-        m_slips.push_back(now);
     }
     const int excess = std::max(1, least - m_queueWanted);
     const int64_t slip = int64_t(excess) * frame.period;
@@ -3093,6 +4117,7 @@ void App::CatchUpVr(VideoDecoder& decoder, int waiting, const FrameState& frame)
     const int64_t takes = int64_t(double(slip) / rc::kVrPhaseSlipRate) + 300'000'000LL;
     m_client.SendControl({{"type", rc::msg::kVrPhase}, {"slipNs", slip}});
     m_slipUntilNs = now + takes;
+    m_lastSlipEndNs = m_slipUntilNs;
     m_slipFrom = std::max(least, m_queueWanted + 1);
     m_slipLeast = m_slipFrom;
     m_flowSlips++;
@@ -3135,6 +4160,14 @@ void App::RenderEyes(const FrameState& frame, float dt) {
 
         m_scene.SetViewProjection(viewProj, v.pose.position);
         m_windows.Draw(m_scene, m_settings.DesktopPost());
+        // Luminous magnetic snap guide, pull-apart warning and snap confirmation flash seams.
+        for (const auto& sv : m_windows.SnapVisuals()) {
+            if (!sv.active || sv.intensity <= 0.01f) continue;
+            const Color outer = sv.color.WithAlpha(std::min(1.f, sv.color.a * 0.62f * sv.intensity));
+            const Color core = Color(1.f, 1.f, 1.f, std::min(1.f, 0.96f * sv.intensity));
+            m_scene.Beam(sv.a, sv.b, 0.024f + 0.014f * sv.intensity, outer, outer);
+            m_scene.Beam(sv.a, sv.b, 0.0065f + 0.0035f * sv.intensity, core, core);
+        }
         if (!m_xr.PassthroughMaskActive()) m_hands.Draw(viewProj, v.pose.position);
 
         // Lasers.
@@ -3343,12 +4376,12 @@ void App::BuildLayers(const FrameState& frame) {
             continue;
         }
         if (m_mode == Mode::Desktop) {
-            if (w->id.rfind("monitor-", 0) != 0) continue;
-            const auto it = m_monitorLayers.find(uint8_t(std::atoi(w->id.c_str() + 8)));
+            uint16_t slot = 0;
+            if (!ParseMonitorWindowId(w->id, slot)) continue;
+            const auto it = m_monitorLayers.find(slot);
             if (it == m_monitorLayers.end()) continue;
-            const uint8_t id = it->first;
             XrSwapchainGl& sc = it->second;
-            if (!sc.handle || !w->layerBacked || !w->visible || w->appear < 0.98f || !m_monitorFresh[id]) continue;
+            if (!sc.handle || !w->layerBacked || !w->visible || w->appear < 0.98f || !m_monitorFresh[slot]) continue;
             const void* next = nullptr;
             if (m_xr.LayerSettings()) {
                 XrCompositionLayerSettingsFB s{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
@@ -3397,6 +4430,10 @@ void App::CreateWindows() {
     if (!m_settings.manualPc.empty()) SetManualPc(m_settings.manualPc);
     rc::NetAddress lastAddress;
     if (rc::NetAddress::Parse(m_settings.lastPcAddress, rc::kDiscoveryPort, lastAddress)) m_discovery.AddProbeTarget(lastAddress);
+    for (const auto& sc : m_settings.savedCompanions) {
+        rc::NetAddress cAddr;
+        if (rc::NetAddress::Parse(sc.lastAddress, rc::kDiscoveryPort, cAddr)) m_discovery.AddProbeTarget(cAddr);
+    }
 }
 
 }  // namespace rv

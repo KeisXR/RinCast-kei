@@ -1,5 +1,6 @@
 #include "audio.h"
 #include "audio_sender.h"
+#include "mic_denoiser.h"
 
 #include <audioclient.h>
 #include <avrt.h>
@@ -485,14 +486,26 @@ void AudioStreamer::Run() {
 // Headset mic -> RinCast Microphone
 // ---------------------------------------------------------------------------
 
+void MicDenoiserDelete::operator()(MicDenoiser* d) const { delete d; }
+
+MicPlayer::MicPlayer() = default;
+MicPlayer::~MicPlayer() { Stop(); }
+
 bool MicPlayer::Start(const wchar_t* feedName, const wchar_t* micName) {
     Stop();
     if (!feedName) return false;
     m_feedName = feedName;
     m_micName = micName ? micName : L"";
-    if (!m_decoder.Init(rc::kAudioSampleRate, 1)) return false;
-    m_jitter.Configure(1, rc::kAudioSampleRate, 40, 400);  // grows up to 200 ms on a jittery link
-    m_lastSeq = 0;
+    m_jitter.Configure(1, rc::kAudioSampleRate, 30, 300);  // 30 ms, growing on a jittery link
+    {
+        std::lock_guard lock(m_decodeMutex);
+        m_reorder.Reset();
+        if (!m_decoder.Init(rc::kAudioSampleRate, 1)) return false;
+        if (m_denoiser)
+            m_denoiser->Reset();
+        else
+            m_denoiser.reset(new MicDenoiser());
+    }
     m_running = true;
     m_thread = std::thread([this] { Run(); });
     return true;
@@ -505,24 +518,22 @@ void MicPlayer::Stop() {
 
 void MicPlayer::PushPacket(const uint8_t* payload, size_t size) {
     if (size < sizeof(rc::AudioPacketHeader) || !m_running) return;
+    std::lock_guard lock(m_decodeMutex);
     rc::AudioPacketHeader h;
     std::memcpy(&h, payload, sizeof(h));
-    // A packet that arrives after a newer one is too late: its slot was already
-    // concealed or skipped, and playing it now would scramble the speech.
-    // (A big jump back means the headset restarted its microphone: start over.)
-    const int32_t ahead = int32_t(h.sequence - m_lastSeq);
-    if (m_lastSeq && ahead <= 0 && ahead > -500) return;
-    if (ahead <= 0) m_lastSeq = 0;
+    // Wi-Fi swaps packets now and then: the reorder buffer holds a couple back to put them
+    // in order, and turns the ones that never come into Opus concealment (up to 50 ms).
+    m_ready.clear();
+    m_reorder.Push(h.sequence, h.frameSamples, payload + sizeof(h), size - sizeof(h), m_ready);
+    const bool denoise = m_noiseSuppression.load(std::memory_order_relaxed);
     int16_t pcm[5760];
-    // Conceal up to 5 lost packets (50 ms) with Opus PLC; after longer gaps just carry on.
-    const uint32_t missing = m_lastSeq ? h.sequence - m_lastSeq - 1 : 0;
-    for (uint32_t i = 0; i < missing && i < 5; i++) {
-        const int n = m_decoder.Decode(nullptr, 0, pcm, h.frameSamples);
-        if (n > 0) m_jitter.Push(pcm, n);
+    for (const auto& pkt : m_ready) {
+        const int n = pkt.isPlc ? m_decoder.Decode(nullptr, 0, pcm, pkt.frameSamples)
+                                : m_decoder.Decode(pkt.opus.data(), int(pkt.opus.size()), pcm, 5760);
+        if (n <= 0) continue;
+        if (m_denoiser) m_denoiser->Process(pcm, n, denoise);
+        m_jitter.Push(pcm, n);
     }
-    m_lastSeq = h.sequence;
-    const int n = m_decoder.Decode(payload + sizeof(h), int(size - sizeof(h)), pcm, 5760);
-    if (n > 0) m_jitter.Push(pcm, n);
 }
 
 void MicPlayer::Run() {
@@ -570,10 +581,19 @@ void MicPlayer::Run() {
         // "RinCast Microphone", and testers found the same on Steam Streaming Microphone.
         EndpointVolume level;
         if (!m_micName.empty()) level.Open(FindEndpoint(eCapture, m_micName.c_str()).Get());
-        // Source samples are pulled from the jitter buffer in 10 ms blocks and
-        // linearly resampled to the device rate; leftovers carry over.
+        // Source samples are pulled from the jitter buffer in 10 ms blocks; leftovers carry
+        // over. At 48 kHz (what MatchMicFormats sets up) they go out as they are, at any
+        // other rate they are linearly resampled.
         std::vector<int16_t> block(480);
         size_t blockPos = block.size();
+        auto next = [&] {
+            if (blockPos >= block.size()) {
+                m_jitter.Pop(block.data(), int(block.size()));
+                blockPos = 0;
+            }
+            return block[blockPos++];
+        };
+        const bool direct = rate == rc::kAudioSampleRate;
         double pos = 0;
         int16_t prev = 0, cur = 0;
         const double step = double(rc::kAudioSampleRate) / rate;
@@ -587,17 +607,19 @@ void MicPlayer::Run() {
             if (FAILED(render->GetBuffer(frames, &out))) break;
             level.Update();
             for (UINT32 i = 0; i < frames; i++) {
-                while (pos >= 1.0) {
-                    if (blockPos >= block.size()) {
-                        m_jitter.Pop(block.data(), int(block.size()));
-                        blockPos = 0;
+                float s;
+                if (direct) {
+                    s = next();
+                } else {
+                    while (pos >= 1.0) {
+                        prev = cur;
+                        cur = next();
+                        pos -= 1.0;
                     }
-                    prev = cur;
-                    cur = block[blockPos++];
-                    pos -= 1.0;
+                    s = prev + (cur - prev) * float(pos);
+                    pos += step;
                 }
-                const float v = (prev + (cur - prev) * float(pos)) / 32768.f * level.Next();
-                pos += step;
+                const float v = s / 32768.f * level.Next();
                 uint8_t* frame = out + size_t(i) * blockAlign;
                 for (UINT c = 0; c < channels; c++) {
                     if (fmt.isFloat)

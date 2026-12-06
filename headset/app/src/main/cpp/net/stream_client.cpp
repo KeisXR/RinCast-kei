@@ -151,6 +151,7 @@ void Discovery::Run() {
                 DiscoveredPc pc;
                 pc.serverId = a.serverId;
                 pc.name = a.name;
+                pc.os = a.os;
                 pc.gpu = a.gpu;
                 pc.version = a.version;
                 pc.accountName = a.accountName;
@@ -193,6 +194,7 @@ void Discovery::Run() {
         DiscoveredPc pc;
         pc.serverId = a.serverId;
         pc.name = a.name;
+        pc.os = a.os;
         pc.gpu = a.gpu;
         pc.version = a.version;
         pc.accountName = a.accountName;
@@ -707,17 +709,35 @@ void StreamClient::Run(ConnectTarget target, json hello) {
     const int64_t sessionStart = rc::NowNs();
     int64_t lastProbe = 0;
     int64_t lastFeedback = 0;
+    // A video frame arrives as a burst of a few hundred datagrams: take whatever is queued
+    // in one go (one recvmmsg) and run the timers below once per batch, not per datagram.
+    constexpr int kBatch = 32;
+    constexpr size_t kSlot = sizeof(buf);
+    std::vector<uint8_t> batch(size_t(kBatch) * kSlot);
+    size_t sizes[kBatch];
+    rc::NetAddress froms[kBatch];
     while (m_running) {
-        const int n = m_socket.RecvFrom(buf, sizeof(buf), from, 2);
-        if (n > 0) {
-            if (n >= 4 && std::memcmp(buf, "RCRV", 4) == 0) {
-                HandleRendezvous(buf, size_t(n), target);
+        const int got = m_socket.RecvBatch(batch.data(), kSlot, sizes, froms, kBatch, 2);
+        if (got < 0 && !m_running) break;
+        // m_connection is only replaced before this loop and reset after the thread is
+        // joined, so one snapshot serves the whole batch.
+        rc::Connection* batchConn;
+        {
+            std::lock_guard lock(m_mutex);
+            batchConn = m_connection.get();
+        }
+        for (int i = 0; i < got; i++) {
+            const uint8_t* p = batch.data() + size_t(i) * kSlot;
+            const size_t n = sizes[i];
+            const rc::NetAddress& from = froms[i];
+            if (n >= 4 && std::memcmp(p, "RCRV", 4) == 0) {
+                HandleRendezvous(p, n, target);
                 continue;
             }
-            if (rc::IsHandshakeDatagram(buf, size_t(n))) {
+            if (rc::IsHandshakeDatagram(p, n)) {
                 rc::HandshakePacket late;
                 std::lock_guard lock(m_mutex);
-                if (m_connection && rc::ParseHandshake(buf, size_t(n), late) && late.type == rc::PacketType::Welcome &&
+                if (m_connection && rc::ParseHandshake(p, n, late) && late.type == rc::PacketType::Welcome &&
                     late.sessionId == m_connection->SessionId() && PathRank(from) > PathRank(m_connection->Remote())) {
                     RC_LOGI("Switching to the better path %s (was %s)", from.ToString().c_str(),
                             m_connection->Remote().ToString().c_str());
@@ -725,14 +745,7 @@ void StreamClient::Run(ConnectTarget target, json hello) {
                 }
                 continue;
             }
-            rc::Connection* c;
-            {
-                std::lock_guard lock(m_mutex);
-                c = m_connection.get();
-            }
-            if (c) c->HandleDatagram(buf, size_t(n), from);
-        } else if (n < 0 && !m_running) {
-            break;
+            if (batchConn) batchConn->HandleDatagram(p, n, from);
         }
         const int64_t now = rc::NowNs();
         rc::Connection* c;

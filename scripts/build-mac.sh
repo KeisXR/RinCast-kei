@@ -79,7 +79,8 @@ cmake -S "$root/pc/mac" -B "$build_dir" \
     -DRINCAST_CORE_TESTS=ON
 cmake --build "$build_dir" --config "$config" --parallel
 
-bin="$build_dir/rincast-streamer"
+app="$build_dir/RinCast Streamer.app"
+bin="$app/Contents/MacOS/RinCast Streamer"
 [[ -x $bin ]] || die "$bin was not built"
 if [[ $arch == universal ]]; then
     slices=$(lipo -info "$bin")
@@ -87,6 +88,21 @@ if [[ $arch == universal ]]; then
         [[ $slices == *"$slice"* ]] || die "$bin has no $slice slice"
     done
     echo "== $slices"
+fi
+
+# Generate AppIcon.icns from assets/brand/logo-512.png when macOS icon tools are present.
+icon_src="$root/assets/brand/logo-512.png"
+if [[ -f $icon_src ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+    iconset="$build_dir/AppIcon.iconset"
+    rm -rf "$iconset"
+    mkdir -p "$iconset" "$app/Contents/Resources"
+    for sz in 16 32 128 256; do
+        sips -z $sz $sz "$icon_src" --out "$iconset/icon_${sz}x${sz}.png" >/dev/null
+        dbl=$((sz * 2))
+        sips -z $dbl $dbl "$icon_src" --out "$iconset/icon_${sz}x${sz}@2x.png" >/dev/null
+    done
+    cp "$icon_src" "$iconset/icon_512x512.png"
+    iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
 fi
 
 if ((tests)); then
@@ -103,7 +119,7 @@ fi
 stage="$build_dir/package"
 rm -rf "$stage"
 mkdir -p "$stage/RinCast"
-cp "$bin" "$stage/RinCast/rincast-streamer"
+cp -R "$app" "$stage/RinCast/"
 cp "$root/pc/mac/README.md" "$stage/RinCast/README.md"
 cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$root/VERSION" "$stage/RinCast/"
 

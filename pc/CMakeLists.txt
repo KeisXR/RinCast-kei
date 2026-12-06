@@ -42,6 +42,10 @@ if(MSVC)
 endif()
 
 add_subdirectory(../shared ${CMAKE_BINARY_DIR}/shared)
+# Noise suppression for the headset microphone (streamer, audio-check, streamer-mic-tests).
+if(NOT TARGET rnnoise)
+  add_subdirectory(../third_party/rnnoise ${CMAKE_BINARY_DIR}/rnnoise EXCLUDE_FROM_ALL)
+endif()
 add_subdirectory(streamer)
 add_subdirectory(helper)
 if(EXISTS ${CMAKE_CURRENT_LIST_DIR}/driver-openvr/CMakeLists.txt)
@@ -84,9 +88,14 @@ target_link_libraries(capture-test PRIVATE rincast-core)
 # Host tests: the desktop pipeline's HDR tone map and monitor change detection.
 enable_testing()
 add_executable(streamer-desktop-tests streamer/tests/desktop_tests.cpp)
-target_include_directories(streamer-desktop-tests PRIVATE streamer/src common)
+target_include_directories(streamer-desktop-tests PRIVATE streamer/src common ../shared/include)
 target_compile_definitions(streamer-desktop-tests PRIVATE UNICODE _UNICODE NOMINMAX)
 add_test(NAME streamer-desktop COMMAND streamer-desktop-tests)
+# Host tests: noise suppression on the headset microphone.
+add_executable(streamer-mic-tests streamer/tests/mic_tests.cpp streamer/src/audio/mic_denoiser.cpp)
+target_include_directories(streamer-mic-tests PRIVATE streamer/src common ../shared/include)
+target_link_libraries(streamer-mic-tests PRIVATE rincast-core rnnoise)
+add_test(NAME streamer-mic COMMAND streamer-mic-tests)
 
 # Developer tool: frame generation quality and estimator speed on this GPU.
 add_executable(motion-bench ../tools/motion-bench/main.cpp streamer/src/stream/motion_estimator.cpp)
@@ -104,10 +113,11 @@ target_compile_definitions(encode-bench PRIVATE UNICODE _UNICODE)
 target_link_libraries(encode-bench PRIVATE rincast-core)
 
 # Developer tool: lists the virtual audio devices and how each setting resolves.
-add_executable(audio-check ../tools/audio-check/main.cpp streamer/src/audio/audio.cpp streamer/src/util.cpp streamer/src/util_common.cpp)
+add_executable(audio-check ../tools/audio-check/main.cpp streamer/src/audio/audio.cpp streamer/src/audio/mic_denoiser.cpp
+  streamer/src/util.cpp streamer/src/util_common.cpp)
 target_include_directories(audio-check PRIVATE common streamer/src ../third_party)
 target_compile_definitions(audio-check PRIVATE UNICODE _UNICODE)
-target_link_libraries(audio-check PRIVATE rincast-core avrt ole32)
+target_link_libraries(audio-check PRIVATE rincast-core rnnoise avrt ole32)
 
 # Developer tool: minimal OpenXR app that drives the RinCast runtime directly.
 if(RINCAST_BUILD_OPENXR AND EXISTS ${CMAKE_CURRENT_LIST_DIR}/../tools/xr-smoke/main.cpp)

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <thread>
+#include <type_traits>
 
 #include "rc/platform.h"
 
@@ -21,7 +23,6 @@ inline bool SeqLess(uint32_t a, uint32_t b) { return int32_t(a - b) < 0; }
 Connection::Connection(UdpSocket* socket, const NetAddress& remote, uint32_t sessionId,
                        const crypto::SessionKeys& keys, bool isServer, size_t maxDatagram)
     : m_socket(socket),
-      m_remote(remote),
       m_sessionId(sessionId),
       m_isServer(isServer),
       m_maxDatagram(std::min(maxDatagram, kMaxDatagram)) {
@@ -29,6 +30,7 @@ Connection::Connection(UdpSocket* socket, const NetAddress& remote, uint32_t ses
     m_recvKey = isServer ? keys.clientToServer : keys.serverToClient;
     m_sendDirection = isServer ? kDirServerToClient : kDirClientToServer;
     m_recvDirection = isServer ? kDirClientToServer : kDirServerToClient;
+    StoreRemote(remote);
     m_lastReceiveNs = NowNs();
 }
 
@@ -37,19 +39,53 @@ Connection::~Connection() {
     crypto::Wipe(m_recvKey.data(), m_recvKey.size());
 }
 
+static_assert(std::is_trivially_copyable_v<NetAddress>, "Connection copies NetAddress through atomic words");
+
 NetAddress Connection::Remote() const {
-    std::lock_guard lock(m_remoteMutex);
-    return m_remote;
+    uint64_t words[kRemoteWords];
+    for (;;) {
+        const uint32_t before = m_remoteSeq.load(std::memory_order_acquire);
+        if (before & 1) {  // a writer is mid-update (a few ns, unless it got preempted)
+            std::this_thread::yield();
+            continue;
+        }
+        for (size_t i = 0; i < kRemoteWords; i++) words[i] = m_remoteWords[i].load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (m_remoteSeq.load(std::memory_order_relaxed) == before) break;
+    }
+    NetAddress a;
+    std::memcpy(&a, words, sizeof(a));
+    return a;
+}
+
+void Connection::StoreRemote(const NetAddress& addr) {
+    uint64_t words[kRemoteWords] = {};
+    std::memcpy(words, &addr, sizeof(addr));
+    const uint32_t seq = m_remoteSeq.load(std::memory_order_relaxed);
+    m_remoteSeq.store(seq + 1, std::memory_order_relaxed);  // odd: readers retry
+    std::atomic_thread_fence(std::memory_order_release);
+    for (size_t i = 0; i < kRemoteWords; i++) m_remoteWords[i].store(words[i], std::memory_order_relaxed);
+    m_remoteSeq.store(seq + 2, std::memory_order_release);
 }
 
 void Connection::SetRemote(const NetAddress& addr) {
     std::lock_guard lock(m_remoteMutex);
-    m_remote = addr;
+    StoreRemote(addr);
 }
 
 ConnectionStats Connection::Stats() const {
-    std::lock_guard lock(m_statsMutex);
-    return m_stats;
+    ConnectionStats s;
+    {
+        std::lock_guard lock(m_statsMutex);
+        s = m_stats;
+    }
+    s.bytesSent = m_bytesSent.load(std::memory_order_relaxed);
+    s.bytesReceived = m_bytesReceived.load(std::memory_order_relaxed);
+    s.packetsSent = m_packetsSent.load(std::memory_order_relaxed);
+    s.packetsReceived = m_packetsReceived.load(std::memory_order_relaxed);
+    s.packetsRejected = m_packetsRejected.load(std::memory_order_relaxed);
+    s.controlRetransmits = m_controlRetransmits.load(std::memory_order_relaxed);
+    return s;
 }
 
 bool Connection::Send(PacketType type, const void* payload, size_t size) {
@@ -82,11 +118,8 @@ bool Connection::SendRaw(PacketType type, const void* a, size_t aSize, const voi
                  datagram + sizeof(header));
     const size_t total = sizeof(header) + plainSize + kMacSize;
     const bool ok = m_socket->SendTo(Remote(), datagram, total);
-    {
-        std::lock_guard lock(m_statsMutex);
-        m_stats.bytesSent += total;
-        m_stats.packetsSent++;
-    }
+    m_bytesSent.fetch_add(total, std::memory_order_relaxed);
+    m_packetsSent.fetch_add(1, std::memory_order_relaxed);
     return ok;
 }
 
@@ -175,22 +208,18 @@ bool Connection::HandleDatagram(const uint8_t* data, size_t size, const NetAddre
     if (cipherSize - kMacSize > sizeof(plain)) return false;
     if (!crypto::Open(m_recvKey, header.sequence, m_recvDirection, data, sizeof(header), data + sizeof(header),
                       cipherSize, plain)) {
-        std::lock_guard lock(m_statsMutex);
-        m_stats.packetsRejected++;
+        m_packetsRejected.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     if (!CheckReplay(header.sequence)) return true;  // authentic duplicate; ignore silently
 
     const size_t plainSize = cipherSize - kMacSize;
     m_lastReceiveNs = NowNs();
-    {
-        std::lock_guard lock(m_statsMutex);
-        m_stats.bytesReceived += size;
-        m_stats.packetsReceived++;
-    }
+    m_bytesReceived.fetch_add(size, std::memory_order_relaxed);
+    m_packetsReceived.fetch_add(1, std::memory_order_relaxed);
     // The peer roamed (NAT rebinding or relay switch): follow it.
-    if (from != Remote()) {
-        RC_LOGI("Peer address changed %s -> %s", Remote().ToString().c_str(), from.ToString().c_str());
+    if (const NetAddress current = Remote(); from != current) {
+        RC_LOGI("Peer address changed %s -> %s", current.ToString().c_str(), from.ToString().c_str());
         SetRemote(from);
     }
 
@@ -365,10 +394,7 @@ void Connection::Tick(int64_t nowNs) {
             }
         }
     }
-    if (!resend.empty()) {
-        std::lock_guard lock(m_statsMutex);
-        m_stats.controlRetransmits += resend.size();
-    }
+    if (!resend.empty()) m_controlRetransmits.fetch_add(resend.size(), std::memory_order_relaxed);
     for (const auto& p : resend) SendRaw(PacketType::Control, p.data(), p.size(), nullptr, 0);
 }
 

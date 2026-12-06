@@ -18,7 +18,7 @@ class Program {
 
     bool Build(const char* vertex, const char* fragment, const char* name);
     void Use() const { glUseProgram(m_id); }
-    GLint Uniform(const char* name) const { return glGetUniformLocation(m_id, name); }
+    GLint Uniform(const char* name) const { return m_id ? glGetUniformLocation(m_id, name) : -1; }
     GLuint Id() const { return m_id; }
 
    private:

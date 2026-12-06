@@ -7,7 +7,6 @@
 #include <mutex>
 #include <vector>
 
-#include "foveator.h"
 #include "motion_estimator.h"
 #include "rc/motion_field.h"
 
@@ -15,6 +14,10 @@
 
 #include "../vr/vr_bridge_host.h"
 #include "rc/platform.h"
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION  // Windows SDKs before 10.0.17134
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 
 namespace rcs {
 
@@ -70,6 +73,41 @@ void WarnEvery5s(const char* reason) {
     count = 0;
 }
 
+// Sleeps until targetNs (rc::NowNs): a high-resolution waitable timer to just before it, then a
+// short spin. Sleep() rounds to the system timer tick and wakes up to ~1.5 ms late, which went
+// straight into how long frames waited for the encoder. One timer per thread, kept.
+void SleepUntilNs(int64_t targetNs) {
+    struct WaitTimer {
+        HANDLE handle = nullptr;
+        bool highResolution = false;
+        WaitTimer() {
+            handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            highResolution = handle != nullptr;
+            if (!handle) handle = CreateWaitableTimerW(nullptr, TRUE, nullptr);  // before Windows 10 1803
+        }
+        ~WaitTimer() {
+            if (handle) CloseHandle(handle);
+        }
+    };
+    static thread_local WaitTimer timer;
+    // What the timer may overshoot by: the rest is spun.
+    const int64_t margin = timer.highResolution ? 400'000 : 1'500'000;
+    for (;;) {
+        const int64_t left = targetNs - rc::NowNs();
+        if (left <= margin) break;
+        const int64_t sleepNs = left - margin;
+        LARGE_INTEGER due;
+        due.QuadPart = -std::max<int64_t>(1, sleepNs / 100);  // relative, in 100 ns units
+        if (timer.handle && SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer.handle, DWORD(sleepNs / 1'000'000 + 50));
+        } else {
+            if (sleepNs < 1'000'000) break;
+            rc::SleepMs(int(sleepNs / 1'000'000));
+        }
+    }
+    while (rc::NowNs() < targetNs) YieldProcessor();
+}
+
 }  // namespace
 
 // The full-density square follows the eyes, but only moves once they look clearly elsewhere:
@@ -121,6 +159,7 @@ VrStream::~VrStream() { Stop(); }
 
 
 bool VrStream::Start() {
+    if (m_bridge) m_bridge->ResetPhase();
     m_running = true;
     m_sendThread = std::thread([this] { RunSender(); });
     m_encodeThread = std::thread([this] { RunEncoder(); });
@@ -181,10 +220,12 @@ void VrStream::WaitForEncoder(int64_t convertAvgNs) {
     // The encoder is busy: take the game's next frame so its conversion ends about when the
     // encoder is free. Taken sooner, it would wait for the encoder and arrive older. Meanwhile the
     // frame stays in the bridge, and the driver holds the game until it's taken: the game renders
-    // at the rate the encoder keeps up with, not frames that would be thrown away.
-    const int64_t readyAt = m_encodeStartNs + m_encodeAvgNs - convertAvgNs - 1'000'000;
-    const int64_t wait = std::min<int64_t>(readyAt - rc::NowNs(), 20'000'000);
-    if (wait >= 1'000'000) rc::SleepMs(int(wait / 1'000'000));
+    // at the rate the encoder keeps up with, not frames that would be thrown away. A little early
+    // still, for conversions slower than the average; the wake-up itself is precise (SleepUntilNs).
+    constexpr int64_t kSlackNs = 500'000;
+    const int64_t readyAt = m_encodeStartNs + m_encodeAvgNs - convertAvgNs - kSlackNs;
+    const int64_t now = rc::NowNs();
+    if (readyAt - now >= 200'000) SleepUntilNs(std::min<int64_t>(readyAt, now + 20'000'000));
     m_flowHeldNs += rc::NowNs() - start;
 }
 
@@ -208,8 +249,8 @@ void VrStream::Run() {
     }
 
     // Three YUV targets: one the encoder reads, one waiting for it, one being converted into.
+    // Foveated, each converts straight from the game's frame to the squeezed YUV (ConvertFoveated).
     ColorConverter converters[3];
-    Foveator foveator;
     const bool foveated = m_config.foveatedEyeWidth && m_config.foveatedEyeHeight;
     uint32_t srcWidth = 0, srcHeight = 0;  // the frame from the game
     uint32_t encWidth = 0, encHeight = 0;  // what's encoded: smaller when foveated
@@ -221,6 +262,7 @@ void VrStream::Run() {
     LONG lastProducerPid = 0;
     int64_t lastFrameNs = 0;
     bool streaming = false;
+    bool wasPaused = false;
     rcvr::ProducerKind lastProducer = rcvr::ProducerKind::None;
     std::string lastApp;
     MotionEstimator motion;
@@ -292,6 +334,7 @@ void VrStream::Run() {
         }
 
         if (m_paused) {
+            wasPaused = true;
             lastFrameIndex = fs.frameIndex;
             lastFrameNs = now;
             InterlockedExchange(&fs.state, rcvr::kSlotFree);
@@ -302,6 +345,10 @@ void VrStream::Run() {
                 m_onState("running", ProducerName(producer), app);
             }
             continue;
+        }
+        if (wasPaused) {
+            wasPaused = false;
+            m_bridge->ResetPhase();
         }
 
         ComPtr<ID3D11Texture2D> texRef = m_bridge->SlotTexture(slot);
@@ -324,11 +371,6 @@ void VrStream::Run() {
             encWidth = foveated ? m_config.foveatedEyeWidth * 2 : srcWidth;
             encHeight = foveated ? m_config.foveatedEyeHeight : srcHeight;
             convertersReady = false;
-            if (foveated && !foveator.Init(device, srcWidth / 2, srcHeight, encWidth / 2, encHeight, m_config.foveaSize)) {
-                WarnEvery5s("VR frame dropped: foveated encoding didn't start");
-                InterlockedExchange(&fs.state, rcvr::kSlotFree);
-                continue;
-            }
             bool ok = true;
             for (auto& c : converters) ok = ok && c.Init(device, encWidth, encHeight, m_config.tenBit);
             if (!ok) {
@@ -372,8 +414,10 @@ void VrStream::Run() {
         const int64_t convertStart = rc::NowNs();
         float foveaStart[2][2] = {};
         if (foveated) PlaceFovea(fs.fovTan, foveaStart);
+        // Foveated: squeezed and converted in one pass, no RGB copy of the squeezed frame between.
         const bool converted =
-            converter && (foveated ? foveator.Squeeze(ctx.Get(), tex, foveaStart) && converter->Convert(ctx.Get(), foveator.Output())
+            converter && (foveated ? converter->ConvertFoveated(ctx.Get(), tex, srcWidth / 2, srcHeight, m_config.foveaSize,
+                                                                foveaStart)
                                    : converter->Convert(ctx.Get(), tex));
         bool motionValid = false;
         if (converted && motionReady) {

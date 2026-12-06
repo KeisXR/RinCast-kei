@@ -25,6 +25,25 @@ target_include_directories(desktop-post-tests PRIVATE ../app/src/main/cpp ../../
 target_compile_definitions(desktop-post-tests PRIVATE NOMINMAX)
 add_test(NAME desktop-post COMMAND desktop-post-tests)
 
+add_executable(multi-host-tests multi_host_tests.cpp ../app/src/main/cpp/app/settings.cpp)
+target_compile_features(multi-host-tests PRIVATE cxx_std_20)
+target_include_directories(multi-host-tests PRIVATE ../app/src/main/cpp ../../shared/include ../../third_party)
+target_compile_definitions(multi-host-tests PRIVATE NOMINMAX)
+if(MSVC)
+  target_compile_options(multi-host-tests PRIVATE /utf-8)
+endif()
+add_test(NAME multi-host COMMAND multi-host-tests)
+
+# Microphone settings: noise suppression's round trip and what the PC is told.
+add_executable(mic-settings-tests mic_settings_tests.cpp ../app/src/main/cpp/app/settings.cpp)
+target_compile_features(mic-settings-tests PRIVATE cxx_std_20)
+target_include_directories(mic-settings-tests PRIVATE ../app/src/main/cpp ../../shared/include ../../third_party)
+target_compile_definitions(mic-settings-tests PRIVATE NOMINMAX)
+if(MSVC)
+  target_compile_options(mic-settings-tests PRIVATE /utf-8)
+endif()
+add_test(NAME mic-settings COMMAND mic-settings-tests)
+
 # Optional host test of the actual OpenXR mask lifecycle. GLES headers are needed
 # by xr_context.h, but no graphics libraries or headset are used by this test.
 set(RINCAST_GLES_HEADERS "" CACHE PATH "Directory containing EGL/, GLES2/, GLES3/ and KHR/ headers")
@@ -42,4 +61,11 @@ if(RINCAST_GLES_HEADERS)
     ${RINCAST_GLES_HEADERS} ../app/src/main/cpp ../../shared/include ../../third_party)
   target_compile_definitions(window-pinning-tests PRIVATE NOMINMAX)
   add_test(NAME window-pinning COMMAND window-pinning-tests)
+  add_executable(screen-snap-tests screen_snap_tests.cpp
+    ../app/src/main/cpp/ui/window.cpp)
+  target_compile_features(screen-snap-tests PRIVATE cxx_std_20)
+  target_include_directories(screen-snap-tests PRIVATE
+    ${RINCAST_GLES_HEADERS} ../app/src/main/cpp ../../shared/include ../../third_party)
+  target_compile_definitions(screen-snap-tests PRIVATE NOMINMAX)
+  add_test(NAME screen-snap COMMAND screen-snap-tests)
 endif()

@@ -71,6 +71,58 @@ static void LaserSleepTests() {
         Check(s.Asleep(), "asleep");
         Check(!s.Update(true, false, origin, Turned(0), false, false, dt), "lost tracking resets it");
     }
+    {
+        // ForceSleep puts an awake laser to sleep immediately, keeping its resting aim anchor.
+        LaserSleep s;
+        Check(!s.Update(true, true, origin, Turned(0), false, false, dt), "awake initially");
+        Check(s.ForceSleep(true, false), "ForceSleep puts awake laser to sleep");
+        Check(s.Asleep(), "Asleep() is true after ForceSleep");
+        // Micro-jitter keeps it asleep.
+        for (int i = 0; i < 10; i++) {
+            const float wobble = (i % 2 ? 1.f : -1.f) * 0.9f;
+            const Vec3 shake{0.004f * float(i % 3) - 0.004f, 0.003f * float(i % 2), 0};
+            Check(s.Update(true, true, origin + shake, Turned(wobble), false, false, dt),
+                  "stays asleep during micro-jitter after ForceSleep");
+        }
+        // Turning past threshold wakes it immediately.
+        Check(!s.Update(true, true, origin, Turned(LaserSleep::kWakeAngleDeg + 0.5f), false, false, dt),
+              "turning wakes it after ForceSleep");
+        // Put back to sleep, then move past translation threshold.
+        Check(s.ForceSleep(true, false), "ForceSleep again");
+        Check(!s.Update(true, true, origin + Vec3{0.03f, 0, 0}, Turned(LaserSleep::kWakeAngleDeg + 0.5f), false, false,
+                        dt),
+              "moving wakes it after ForceSleep");
+        // Put back to sleep, then press a button.
+        Check(s.ForceSleep(true, false), "ForceSleep before button");
+        Check(!s.Update(true, true, origin + Vec3{0.03f, 0, 0}, Turned(LaserSleep::kWakeAngleDeg + 0.5f), true, false,
+                        dt),
+              "button wakes it after ForceSleep");
+    }
+    {
+        // ForceSleep does not sleep when holding == true or enabled == false.
+        LaserSleep s;
+        Check(!s.Update(true, true, origin, Turned(0), false, false, dt), "awake initially");
+        Check(!s.ForceSleep(true, true), "ForceSleep ignored while holding");
+        Check(!s.Asleep(), "still awake while holding");
+        Check(!s.ForceSleep(false, false), "ForceSleep ignored when disabled");
+        Check(!s.Asleep(), "still awake when disabled");
+    }
+    {
+        // ForceSleep before the first Update anchors on the first Update without waking unless input/holding.
+        LaserSleep s;
+        Check(s.ForceSleep(true, false), "ForceSleep before first Update");
+        Check(s.Update(true, true, origin, Turned(0), false, false, dt),
+              "first Update anchors without waking after ForceSleep");
+        Check(s.Update(true, true, origin + Vec3{0.005f, 0, 0}, Turned(1.0f), false, false, dt),
+              "micro-jitter after initial anchor stays asleep");
+        Check(!s.Update(true, true, origin, Turned(LaserSleep::kWakeAngleDeg + 0.5f), false, false, dt),
+              "deliberate turn after initial anchor wakes it");
+
+        LaserSleep sInput;
+        Check(sInput.ForceSleep(true, false), "ForceSleep before first Update with input");
+        Check(!sInput.Update(true, true, origin, Turned(0), true, false, dt),
+              "first Update with button input wakes immediately");
+    }
 }
 
 static void ButtonTapTests() {

@@ -25,6 +25,7 @@ struct DiscoveredPc {
     bool viaUsb = false;  // it answered over a USB cable
     std::string serverId;
     std::string name;
+    std::string os;
     std::string gpu;
     std::string version;
     std::string accountName;
@@ -46,7 +47,7 @@ class Discovery {
         std::lock_guard lock(m_mutex);
         for (const auto& t : m_extraTargets)
             if (t == a) return;
-        if (m_extraTargets.size() >= 4) m_extraTargets.erase(m_extraTargets.begin());
+        if (m_extraTargets.size() >= 8) m_extraTargets.erase(m_extraTargets.begin());
         m_extraTargets.push_back(a);
         m_probeNow = true;
     }

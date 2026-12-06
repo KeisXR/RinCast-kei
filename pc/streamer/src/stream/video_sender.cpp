@@ -19,6 +19,15 @@ VideoSender::VideoSender(rc::Connection* connection, uint8_t streamId, rc::Video
     m_windowStartNs = rc::NowNs();
 }
 
+uint32_t VideoSender::PacingKbps() const {
+    const uint64_t target = m_targetKbps.load();
+    if (m_streamId == rc::kVrStreamId && m_connection->IsLanPath()) {
+        const uint64_t rate = std::max(std::clamp(target * 5, kLanPaceMinKbps, kLanPaceMaxKbps), target * 2);
+        return uint32_t(std::min<uint64_t>(rate, 0xFFFFFFFFu));
+    }
+    return uint32_t(std::min<uint64_t>(target * 3 / 2, 0xFFFFFFFFu));
+}
+
 void VideoSender::SetMaxBitrate(uint32_t kbps) {
     m_maxKbps = kbps;
     if (!m_adaptive || m_targetKbps > kbps) m_targetKbps = kbps;
@@ -40,7 +49,13 @@ void VideoSender::Send(const EncodedFrame& frame, const void* metadata, uint16_t
             m_lastRecoveryNs = rc::NowNs();
         }
     }
-    if (m_pace) m_packetizer.SetPacingKbps(uint32_t(m_targetKbps * 1.5));
+    if (!m_pace) {
+        m_packetizer.SetPacingKbps(0);  // one burst, no waiting
+    } else if (m_streamId == rc::kVrStreamId && m_connection->IsLanPath()) {
+        m_packetizer.SetPacingKbps(PacingKbps(), kLanPaceBurstNs);  // fine-grained, sub-ms waits
+    } else {
+        m_packetizer.SetPacingKbps(PacingKbps());  // internet/VPN, desktop: coarse 1.5x
+    }
     m_packetizer.SendFrame(m_streamId, m_codec, flags, index, metadata, metadataSize, frame.data.data(),
                            frame.data.size());
 

@@ -252,6 +252,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DEVICECHANGE:
             if (wp == DBT_DEVNODES_CHANGED) SetTimer(hwnd, kDisplayChangeTimer, kDisplayChangeDelayMs, nullptr);
             return TRUE;
+        case WM_INPUT: {
+            RAWINPUT raw{};
+            UINT size = sizeof(raw);
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) !=
+                    UINT(-1) &&
+                raw.header.dwType == RIM_TYPEMOUSE && raw.header.hDevice != nullptr &&
+                (raw.data.mouse.lLastX != 0 || raw.data.mouse.lLastY != 0 || raw.data.mouse.usButtonFlags != 0)) {
+                App::Get().OnPhysicalMouseActivity();
+            }
+            break;
+        }
         case WM_APP_UI: {
             std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lp));
             if (g_webview) g_webview->PostWebMessageAsJson(text->c_str());
@@ -375,6 +386,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
     g_hwnd = CreateWindowExW(0, kWindowClass, L"RinCast Streamer", WS_OVERLAPPEDWINDOW,
                              work.left + (work.right - work.left - w) / 2, work.top + (work.bottom - work.top - h) / 2,
                              w, h, nullptr, nullptr, instance, nullptr);
+    if (g_hwnd) {
+        RAWINPUTDEVICE rid{0x01 /*HID_USAGE_PAGE_GENERIC*/, 0x02 /*HID_USAGE_GENERIC_MOUSE*/, RIDEV_INPUTSINK, g_hwnd};
+        if (!RegisterRawInputDevices(&rid, 1, sizeof(rid)))
+            RC_LOGW("RegisterRawInputDevices failed (%lu)", GetLastError());
+    }
 
     App::Get().SetUiSink([](const std::string& json) {
         auto* text = new std::wstring(Widen(json));

@@ -245,6 +245,76 @@ static void TestVideoReassemblyOrder() {
         CHECK(done[0].flags == kVideoKeyframe);
         CHECK(done[0].firstFragmentNs <= done[0].completeNs);
     }
+
+    // Last fragment arriving first (with uneven tail length) and FEC recovery when fragment 0 is lost.
+    done.clear();
+    const uint16_t metaLen = 4;
+    std::vector<uint8_t> raw(2 + metaLen + 11);  // total = 17 bytes -> 3 fragments of 7, 7, 3
+    std::memcpy(raw.data(), &metaLen, 2);
+    for (size_t i = 2; i < raw.size(); i++) raw[i] = uint8_t(0x30 + i);
+    VideoFragmentHeader h2{};
+    h2.streamId = 1;
+    h2.codec = uint8_t(VideoCodec::HEVC);
+    h2.frameFlags = kVideoHasPose;
+    h2.fecGroupSize = 3;
+    h2.frameIndex = 8;
+    h2.fragmentCount = 3;
+    h2.frameSize = uint32_t(raw.size());
+    VideoParityHeader ph2{};
+    ph2.streamId = 1;
+    ph2.fecGroupSize = 3;
+    ph2.groupIndex = 0;
+    ph2.frameIndex = 8;
+    ph2.fragmentCount = 3;
+    ph2.lastFragmentSize = 3;
+    ph2.frameSize = uint32_t(raw.size());
+    std::vector<uint8_t> parity2(sizeof(ph2) + 7, 0);
+    std::memcpy(parity2.data(), &ph2, sizeof(ph2));
+    for (size_t i = 0; i < 7; i++) {
+        uint8_t v = raw[i] ^ raw[7 + i];
+        if (i < 3) v ^= raw[14 + i];
+        parity2[sizeof(ph2) + i] = v;
+    }
+    // Deliver fragment 2 (short last fragment) FIRST, then fragment 1, then parity (recovering fragment 0).
+    std::vector<uint8_t> f2(sizeof(h2) + 3);
+    h2.fragmentIndex = 2;
+    std::memcpy(f2.data(), &h2, sizeof(h2));
+    std::memcpy(f2.data() + sizeof(h2), raw.data() + 14, 3);
+    r.HandleFragment(f2.data(), f2.size());
+    std::vector<uint8_t> f1(sizeof(h2) + 7);
+    h2.fragmentIndex = 1;
+    std::memcpy(f1.data(), &h2, sizeof(h2));
+    std::memcpy(f1.data() + sizeof(h2), raw.data() + 7, 7);
+    r.HandleFragment(f1.data(), f1.size());
+    r.HandleParity(parity2.data(), parity2.size());
+    CHECK(done.size() == 1);
+    if (!done.empty()) {
+        CHECK(done[0].metadata.size() == metaLen);
+        CHECK(done[0].bitstream.size() == 11);
+        CHECK(std::memcmp(done[0].metadata.data(), raw.data() + 2, metaLen) == 0);
+        CHECK(std::memcmp(done[0].bitstream.data(), raw.data() + 2 + metaLen, 11) == 0);
+    }
+
+    // Parity packet arriving first, then fragment 0 and 2 (recovering fragment 1) on a new frame.
+    done.clear();
+    h2.frameIndex = 9;
+    ph2.frameIndex = 9;
+    std::memcpy(parity2.data(), &ph2, sizeof(ph2));
+    r.HandleParity(parity2.data(), parity2.size());
+    std::vector<uint8_t> f0(sizeof(h2) + 7);
+    h2.fragmentIndex = 0;
+    std::memcpy(f0.data(), &h2, sizeof(h2));
+    std::memcpy(f0.data() + sizeof(h2), raw.data(), 7);
+    r.HandleFragment(f0.data(), f0.size());
+    h2.fragmentIndex = 2;
+    std::memcpy(f2.data(), &h2, sizeof(h2));
+    r.HandleFragment(f2.data(), f2.size());
+    CHECK(done.size() == 1);
+    if (!done.empty()) {
+        CHECK(done[0].metadata.size() == metaLen);
+        CHECK(done[0].bitstream.size() == 11);
+        CHECK(std::memcmp(done[0].bitstream.data(), raw.data() + 2 + metaLen, 11) == 0);
+    }
 }
 
 static void TestPacing() {

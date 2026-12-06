@@ -64,14 +64,29 @@ class AmfEncoder final : public VideoEncoder {
         const AMFRate rate = AMFConstructRate(uint32_t(config.fps * 1000), 1000);
         const int64_t bps = int64_t(config.bitrateKbps) * 1000;
         const int64_t vbv = Vbv(bps);
+        // VR runs ultra-low-latency: AMF's adaptive quantization (VBAQ; CAQ on AV1) analyses each
+        // frame's variance before encoding it, an estimated 2-4 ms per frame at VR resolutions
+        // (4K+), all of it motion-to-photon latency. Kept for desktop streams
+        // and when two-pass is asked for (which already trades encode time for quality).
+        const bool vr = !config.desktop;
+        bool aq = config.adaptiveQuant && (!vr || config.twoPass), twoPass = config.twoPass;
+        if (config.adaptiveQuant && !aq)
+            RC_LOGI("AMF: adaptive quantization off for VR (adds multi-ms encode latency in ultra-low-latency mode)");
         // Optional extras: an older driver without one still encodes, just without it.
-        bool aq = config.adaptiveQuant, twoPass = config.twoPass;
         auto optional = [&](const wchar_t* name, auto value, bool& flag) {
             if (flag && m_encoder->SetProperty(name, value) != AMF_OK) {
                 RC_LOGW("AMF: %ls not supported by this driver", name);
                 flag = false;
             }
         };
+        // Latency tuning for VR; a driver that doesn't know one keeps its default.
+        auto tune = [&](const wchar_t* name, auto value) {
+            if (m_encoder->SetProperty(name, value) != AMF_OK) RC_LOGI("AMF: %ls not supported by this driver", name);
+        };
+        // One reference frame is all VR needs: nothing here uses long-term references or
+        // invalidates frames (InvalidateAfter isn't implemented for AMF; loss means a keyframe),
+        // and a smaller DPB means less motion search and reference traffic per frame.
+        constexpr int64_t kVrRefFrames = 1;
 
         switch (config.codec) {
             case rc::VideoCodec::H264:
@@ -95,6 +110,11 @@ class AmfEncoder final : public VideoEncoder {
                                                       : AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_ENABLE_VBAQ, aq);
                 optional(AMF_VIDEO_ENCODER_PREENCODE_ENABLE, int64_t(AMF_VIDEO_ENCODER_PREENCODE_ENABLED), twoPass);
+                if (vr) {
+                    tune(AMF_VIDEO_ENCODER_HIGH_MOTION_QUALITY_BOOST_ENABLE, false);
+                    tune(AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE, false);
+                    tune(AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, kVrRefFrames);
+                }
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC,
                                        AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
@@ -118,6 +138,11 @@ class AmfEncoder final : public VideoEncoder {
                                                       : AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, aq);
                 optional(AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE, true, twoPass);
+                if (vr) {
+                    tune(AMF_VIDEO_ENCODER_HEVC_HIGH_MOTION_QUALITY_BOOST_ENABLE, false);
+                    tune(AMF_VIDEO_ENCODER_HEVC_PRE_ANALYSIS_ENABLE, false);
+                    tune(AMF_VIDEO_ENCODER_HEVC_MAX_NUM_REFRAMES, kVrRefFrames);
+                }
                 if (config.tenBit) {
                     m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE, AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10);
                     m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
@@ -151,6 +176,13 @@ class AmfEncoder final : public VideoEncoder {
                 optional(AMF_VIDEO_ENCODER_AV1_AQ_MODE,
                          int64_t(aq ? AMF_VIDEO_ENCODER_AV1_AQ_MODE_CAQ : AMF_VIDEO_ENCODER_AV1_AQ_MODE_NONE), aq);
                 optional(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE, true, twoPass);
+                if (vr) {
+                    tune(AMF_VIDEO_ENCODER_AV1_HIGH_MOTION_QUALITY_BOOST, false);
+                    tune(AMF_VIDEO_ENCODER_AV1_PRE_ANALYSIS_ENABLE, false);
+                    tune(AMF_VIDEO_ENCODER_AV1_MAX_NUM_REFRAMES, kVrRefFrames);
+                    // Palette / integer-MV search is for screen content; a game's frames never use it.
+                    tune(AMF_VIDEO_ENCODER_AV1_SCREEN_CONTENT_TOOLS, false);
+                }
                 if (config.tenBit) m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
                 break;
         }
@@ -197,7 +229,9 @@ class AmfEncoder final : public VideoEncoder {
         // QueryOutput blocks for up to kQueryTimeoutMs on drivers that support it, which
         // returns the moment the frame is done; older drivers return AMF_REPEAT at once,
         // so poll those against a deadline (a fixed spin count can run out before a
-        // large frame is finished).
+        // large frame is finished). The poll yields the core (SwitchToThread) instead of
+        // sleeping: a Sleep would add up to a timer tick to every frame, and the yield lets
+        // the game's threads run first.
         const int64_t deadline = rc::NowNs() + int64_t(kQueryTimeoutMs) * 1'000'000;
         while (rc::NowNs() < deadline) {
             amf::AMFDataPtr data;

@@ -53,7 +53,10 @@ class VideoSender {
     // Bitrate the encoder should use now (changes when adaptive).
     uint32_t TargetBitrateKbps() const { return m_targetKbps.load(); }
     void SetMaxBitrate(uint32_t kbps);
-    // Internet paths: spread each frame over time instead of sending it in one burst.
+    // Spread each frame over time instead of sending it in one burst. Internet/VPN paths
+    // and desktop streams pace at 1.5x the bitrate; VR on a LAN path (Wi-Fi) only
+    // micro-paces at a high rate, so a frame leaves in ~1-2.5 ms instead of most of a
+    // frame interval, without one line-rate burst overflowing the access point.
     void SetPacing(bool pace) { m_pace = pace; }
     // Adaptive only: begin below the maximum and probe upward.
     void StartAt(uint32_t kbps) {
@@ -64,6 +67,13 @@ class VideoSender {
     uint8_t StreamId() const { return m_streamId; }
 
    private:
+    // LAN VR micro-pacing: 5x the bitrate, at least 600 Mbit/s, at most 1 Gbit/s (but
+    // never below 2x the bitrate), datagrams at most 100 us ahead of their slot.
+    static constexpr uint64_t kLanPaceMinKbps = 600'000;
+    static constexpr uint64_t kLanPaceMaxKbps = 1'000'000;
+    static constexpr int64_t kLanPaceBurstNs = 100'000;
+    uint32_t PacingKbps() const;
+
     rc::Connection* m_connection;
     rc::VideoPacketizer m_packetizer;
     const uint8_t m_streamId;

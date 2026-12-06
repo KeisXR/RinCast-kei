@@ -19,6 +19,9 @@ class LaserSleep {
     // `input`: a button, trigger, grip or stick in use. `holding`: a mouse button or a window
     // held by this hand, which never sleeps. Returns whether the laser sleeps now.
     bool Update(bool enabled, bool valid, const Vec3& origin, const Vec3& dir, bool input, bool holding, float dt);
+    // Immediately puts the laser to sleep (e.g. when the PC's physical mouse moves) unless
+    // disabled or holding. Keeps the resting aim anchor so deliberate motion wakes it.
+    bool ForceSleep(bool enabled, bool holding);
     bool Asleep() const { return m_asleep; }
     float IdleSeconds() const { return m_idle; }
 

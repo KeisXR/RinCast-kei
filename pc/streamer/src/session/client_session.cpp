@@ -15,6 +15,7 @@
 #include "../audio/audio.h"
 #include "../capture/monitor_diff.h"
 #include "../encode/encoder.h"
+#include "../input/clipboard.h"
 #include "../input/input_injector.h"
 #include "../settings.h"
 
@@ -86,7 +87,10 @@ ClientSession::ClientSession(std::unique_ptr<rc::Connection> connection, const H
 void ClientSession::ApplyInputSetting(bool announce) {
     const bool allowed = SettingsStore::Get().Snapshot().desktopInput;
     const bool was = m_inputAllowed.exchange(allowed);
-    if (!allowed && was) input::ReleaseAll();  // nothing stays held down
+    if (!allowed && was) {
+        m_mouseButtonsMask.store(0, std::memory_order_relaxed);
+        input::ReleaseAll();  // nothing stays held down
+    }
     if (announce && allowed != was) {
         SendControl({{"type", rc::msg::kNotice},
                      {"level", "info"},
@@ -120,6 +124,7 @@ void ClientSession::Close(const std::string& reason) {
     {
         std::lock_guard lock(m_mutex);
         desktop.swap(m_desktop);
+        m_desktopActive.store(false, std::memory_order_relaxed);
         vr.swap(m_vr);
         audioOut.swap(m_audio);
         mic.swap(m_mic);
@@ -130,6 +135,7 @@ void ClientSession::Close(const std::string& reason) {
     mic.reset();
     App::Get().Bridge().SetHeadsetConnected(false);
     audio::RestoreDefaults();
+    m_mouseButtonsMask.store(0, std::memory_order_relaxed);
     input::ReleaseAll();
 }
 
@@ -148,6 +154,20 @@ void ClientSession::Tick(int64_t nowNs) {
         std::lock_guard lock(m_queueMutex);
         m_queue.push_back(json{{"type", "_tick"}});
         m_queueCv.notify_one();
+    }
+    if (nowNs - m_lastClipboardPollNs >= 300'000'000LL) {
+        m_lastClipboardPollNs = nowNs;
+        std::lock_guard lock(m_queueMutex);
+        bool queued = false;
+        for (const auto& q : m_queue)
+            if (q.value("type", "") == "_clipboard") {
+                queued = true;
+                break;
+            }
+        if (!queued) {
+            m_queue.push_back(json{{"type", "_clipboard"}});
+            m_queueCv.notify_one();
+        }
     }
 }
 
@@ -183,7 +203,16 @@ void ClientSession::OnControl(const std::string& text) {
                             type == rc::msg::kKey || type == rc::msg::kText))
         return;
     if (type == rc::msg::kMouseButton) {
-        input::MouseButton(m.value("button", 0), m.value("down", false));
+        const int button = m.value("button", 0);
+        const bool down = m.value("down", false);
+        if (button >= 0 && button < 5) {
+            const uint32_t bit = 1u << button;
+            if (down)
+                m_mouseButtonsMask.fetch_or(bit, std::memory_order_relaxed);
+            else
+                m_mouseButtonsMask.fetch_and(~bit, std::memory_order_relaxed);
+        }
+        input::MouseButton(button, down);
         return;
     }
     if (type == rc::msg::kMouseWheel) {
@@ -320,7 +349,9 @@ void ClientSession::OnPacket(rc::PacketType type, const uint8_t* payload, size_t
             std::lock_guard lock(m_mutex);
             auto it = m_desktop.find(p.monitorStreamId);
             if (it != m_desktop.end()) {
-                if (m_inputAllowed) input::MoveMouse(it->second->Monitor(), p.u, p.v);
+                const bool physicalSuppressed = m_mouseButtonsMask.load(std::memory_order_relaxed) == 0 &&
+                                                rc::NowNs() < m_physicalMouseUntilNs.load(std::memory_order_relaxed);
+                if (m_inputAllowed && !physicalSuppressed) input::MoveMouse(it->second->Monitor(), p.u, p.v);
                 if (m_lastMouseMonitor != p.monitorStreamId) {
                     m_lastMouseMonitor = p.monitorStreamId;
                     for (auto& [id, s] : m_desktop) s->SetActive(true);
@@ -358,6 +389,11 @@ void ClientSession::WorkerLoop() {
     ScopedCoInit com;
 #endif
     // Greet: announce what this PC can do.
+    {
+        std::string currentClip;
+        const bool hasText = clipboard::ReadText(currentClip);
+        m_clipboard.Init(clipboard::SequenceNumber(), hasText ? currentClip : std::string());
+    }
     SendServerInfo();
     SendMonitors();
     while (!m_closed) {
@@ -453,7 +489,9 @@ void ClientSession::HandleMessage(const json& m) {
             }
             if (!monitors.empty()) RestartDesktop(monitors);
         }
-        if (before.streamAudio != after.streamAudio || before.micPassthrough != after.micPassthrough) UpdateAudio();
+        if (before.streamAudio != after.streamAudio || before.micPassthrough != after.micPassthrough ||
+            before.micNoiseSuppression != after.micNoiseSuppression)
+            UpdateAudio();  // noise suppression alone switches live, without a restart
         return;
     }
     if (type == rc::msg::kStartDesktop) return StartDesktop(m);
@@ -610,6 +648,22 @@ void ClientSession::HandleMessage(const json& m) {
         std::lock_guard lock(m_mutex);
         m_clientStats = m.value("stats", json::object());
         return;
+    } else if (type == "_clipboard") {
+        const uint64_t seq = clipboard::SequenceNumber();
+        if (!m_clipboard.initialized || seq != m_clipboard.lastSeq) {
+            std::string cur;
+            const bool hasText = clipboard::ReadText(cur);
+            std::string outText;
+            if (m_clipboard.OnLocalPoll(seq, hasText, cur, outText))
+                SendControl({{"type", rc::msg::kClipboard}, {"text", outText}});
+        }
+        return;
+    } else if (type == rc::msg::kClipboard) {
+        if (!m_inputAllowed) return;
+        const std::string text = m.value("text", "");
+        if (m_clipboard.OnRemoteText(text) && clipboard::WriteText(text))
+            m_clipboard.RecordLocalSeq(clipboard::SequenceNumber());
+        return;
     }
 }
 
@@ -674,6 +728,7 @@ void ClientSession::ApplyClientInfo(const json& m) {
         m_settings.adaptiveBitrate = s.value("adaptiveBitrate", m_settings.adaptiveBitrate);
         m_settings.streamAudio = s.value("streamAudio", m_settings.streamAudio);
         m_settings.micPassthrough = s.value("micPassthrough", m_settings.micPassthrough);
+        m_settings.micNoiseSuppression = s.value("micNoiseSuppression", m_settings.micNoiseSuppression);
     }
 }
 
@@ -772,6 +827,7 @@ void ClientSession::SendServerInfo() {
         {"account", s.cloudUserName},
         {"remote", m_remote},
         {"vrState", vrState},
+        {"clipboard", true},
     });
 }
 
@@ -831,6 +887,18 @@ void ClientSession::OnMonitorsChanged() {
         if (q.value("type", "") == "_monitors") return;
     m_queue.push_back(json{{"type", "_monitors"}});
     m_queueCv.notify_one();
+}
+
+void ClientSession::OnPhysicalMouseActivity() {
+    if (m_closed || !m_desktopActive.load(std::memory_order_relaxed)) return;
+    if (m_mouseButtonsMask.load(std::memory_order_relaxed) != 0) return;
+    const int64_t nowNs = rc::NowNs();
+    m_physicalMouseUntilNs.store(nowNs + 120'000'000LL, std::memory_order_relaxed);
+    int64_t prev = m_lastPhysicalMouseSentNs.load(std::memory_order_relaxed);
+    if ((prev == 0 || nowNs - prev >= 200'000'000LL) &&
+        m_lastPhysicalMouseSentNs.compare_exchange_strong(prev, nowNs, std::memory_order_relaxed)) {
+        SendControl({{"type", rc::msg::kPhysicalMouse}});
+    }
 }
 
 void ClientSession::OnSettingsChanged() {
@@ -941,6 +1009,7 @@ void ClientSession::StartDesktop(const json& m) {
     for (auto& [id, ds] : created) ds->Start();
     std::lock_guard lock(m_mutex);
     m_desktop = std::move(created);
+    m_desktopActive.store(!m_desktop.empty(), std::memory_order_relaxed);
 }
 
 void ClientSession::StopDesktop() {
@@ -948,6 +1017,7 @@ void ClientSession::StopDesktop() {
     {
         std::lock_guard lock(m_mutex);
         old.swap(m_desktop);
+        m_desktopActive.store(false, std::memory_order_relaxed);
     }
     // Said, so the log shows whether a monitor's encoder was still running next to VR's.
     if (!old.empty()) RC_LOGI("Desktop: stopped %zu monitor stream(s)", old.size());
@@ -1055,7 +1125,10 @@ void ClientSession::StartVr() {
     cfg.bitrateKbps = uint32_t((st.vrBitrateMbps > 0 ? st.vrBitrateMbps : pc.vrBitrateMbps) * 1000);
     if (m_slowPath) cfg.bitrateKbps = std::min<uint32_t>(cfg.bitrateKbps, 60000);
     cfg.fecPercent = m_slowPath ? std::max(pc.fecPercent, 12) : pc.fecPercent;
-    cfg.pace = true;  // see the VR note: spread on Wi-Fi too, the send thread absorbs the wait
+    // Paced on every path, but differently (VideoSender): internet/VPN at 1.5x the bitrate over
+    // most of a frame interval; LAN/Wi-Fi only micro-paced (~1 Gbit/s, a frame leaves in ~2 ms)
+    // so it doesn't hit the access point as one line-rate burst nor wait ~8 ms to leave the PC.
+    cfg.pace = true;
     cfg.adaptive = m_slowPath || (st.adaptiveBitrate && pc.adaptiveBitrate);  // see above
     if (m_slowPath) cfg.startBitrateKbps = std::min<uint32_t>(cfg.bitrateKbps, 12000);
     cfg.foveated = pc.foveatedEncoding;
@@ -1115,10 +1188,15 @@ void ClientSession::FollowSteamVrResolution() {
     bool match;
     {
         std::lock_guard lock(m_mutex);
-        match = m_settings.matchSteamVr && !m_slowPath && m_vr;
+        match = m_settings.matchSteamVr && !m_slowPath && m_vr && !m_vr->Paused();
+    }
+    if (!match) {
+        m_vrSeenWidth = m_vrSeenHeight = 0;
+        m_vrSeenTicks = 0;
+        return;
     }
     uint32_t w = 0, h = 0;
-    if (!match || !App::Get().Bridge().SteamVrEyeSize(w, h)) return;
+    if (!App::Get().Bridge().SteamVrEyeSize(w, h)) return;
     const auto similar = [](uint32_t a, uint32_t b) {
         const uint32_t d = a > b ? a - b : b - a;
         return d <= std::max<uint32_t>(16, std::max(a, b) / 20);
@@ -1216,6 +1294,22 @@ void ClientSession::UpdateAudio() {
     const auto route = audio::ResolveRoute(pc.audioDevices);
     const bool streamAudio = pc.streamAudio && st.streamAudio;
     const bool mic = pc.micPassthrough && st.micPassthrough && route.micFeed;
+    const bool micNs = pc.micNoiseSuppression && st.micNoiseSuppression;
+    // "Also play on this PC" keeps the user's speakers: capture the default device instead.
+    const wchar_t* speaker = pc.playOnPcToo ? nullptr : route.speaker;
+    const int bitrate = m_slowPath ? 96000 : 192000;
+
+    // Every settings change in the PC's UI comes here: restart the devices only when what
+    // they play or record changed.
+    auto name = [](bool on, const wchar_t* n) { return std::wstring(on ? L"1:" : L"0:") + (on && n ? n : L"") + L"|"; };
+    std::wstring config = name(streamAudio, speaker) + name(mic, route.micFeed) + name(mic, route.mic) +
+                          name(pc.switchDefaultAudio, nullptr) + std::to_wstring(bitrate);
+    if (config == m_audioConfig) {
+        std::lock_guard lock(m_mutex);
+        if (m_mic) m_mic->SetNoiseSuppression(micNs);
+        return;
+    }
+    m_audioConfig = std::move(config);
 
     std::unique_ptr<AudioStreamer> oldAudio;
     std::unique_ptr<MicPlayer> oldMic;
@@ -1228,21 +1322,20 @@ void ClientSession::UpdateAudio() {
     oldMic.reset();
     audio::RestoreDefaults();
 
-    // "Also play on this PC" keeps the user's speakers: capture the default device instead.
-    const wchar_t* speaker = pc.playOnPcToo ? nullptr : route.speaker;
-    RC_LOGI("Audio (%s): speaker %s, microphone %s", pc.audioDevices.c_str(),
+    RC_LOGI("Audio (%s): speaker %s, microphone %s%s", pc.audioDevices.c_str(),
             speaker ? Narrow(speaker).c_str() : "default device",
-            mic ? Narrow(route.mic).c_str() : "off");
+            mic ? Narrow(route.mic).c_str() : "off", mic && micNs ? " (noise suppression)" : "");
     if (pc.switchDefaultAudio) audio::SwitchDefaults(route, streamAudio && speaker, mic);
 
     std::unique_ptr<AudioStreamer> a;
     std::unique_ptr<MicPlayer> mp;
     if (streamAudio) {
         a = std::make_unique<AudioStreamer>();
-        a->Start(m_connection.get(), speaker, m_slowPath ? 96000 : 192000);
+        a->Start(m_connection.get(), speaker, bitrate);
     }
     if (mic) {
         mp = std::make_unique<MicPlayer>();
+        mp->SetNoiseSuppression(micNs);
         mp->Start(route.micFeed, route.mic);
     }
     std::lock_guard lock(m_mutex);

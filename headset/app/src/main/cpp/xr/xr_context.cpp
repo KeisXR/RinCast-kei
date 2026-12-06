@@ -425,19 +425,38 @@ void XrContext::HandleStateChange(XrSessionState state) {
     if (state == XR_SESSION_STATE_READY) {
         XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
         bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-        if (XR_SUCCEEDED(xrBeginSession(m_session, &bi))) m_running = true;
+        std::vector<int32_t> workers;
+        const bool began = XR_SUCCEEDED(xrBeginSession(m_session, &bi));
+        {
+            std::lock_guard lock(m_workerThreadsMutex);
+            if (began) m_running = true;
+            workers = m_workerThreads;
+        }
 #ifdef __ANDROID__
-        if (HasExtension(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME)) {
-            if (auto set = GetProc<PFN_xrSetAndroidApplicationThreadKHR>(m_instance, "xrSetAndroidApplicationThreadKHR"))
+        if (began && HasExtension(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME)) {
+            if (auto set = GetProc<PFN_xrSetAndroidApplicationThreadKHR>(m_instance, "xrSetAndroidApplicationThreadKHR")) {
                 set(m_session, XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, gettid());
+                for (int32_t tid : workers) {
+                    const XrResult r = set(m_session, XR_ANDROID_THREAD_TYPE_APPLICATION_WORKER_KHR, uint32_t(tid));
+                    if (XR_SUCCEEDED(r))
+                        RC_LOGI("Thread %d registered as an application worker", int(tid));
+                    else
+                        RC_LOGW("Thread %d: xrSetAndroidApplicationThreadKHR failed (%s)", int(tid), XrResultString(r));
+                }
+            }
         }
 #endif
         // Rate requests before the session runs may be ignored.
         if (m_requestedHz > 0) SetRefreshRate(m_requestedHz);
-        SetPerformanceLevels();
+        m_perfApplied = -1;  // a new session: whatever was asked before has to be asked again
+        SetPerformanceLevels(m_highPerformance);
     } else if (state == XR_SESSION_STATE_STOPPING) {
         xrEndSession(m_session);
-        m_running = false;
+        {
+            std::lock_guard lock(m_workerThreadsMutex);
+            m_running = false;
+        }
+        m_perfApplied = -1;
     }
 }
 
@@ -682,18 +701,54 @@ float XrContext::RefreshRate() const {
     return hz;
 }
 
-// Sustained low, always. It is a range the headset scales within, not a fixed clock: on a Quest
-// CPU levels 2 to 4 and GPU 1 to 4, raised as soon as the work needs it. Sustained high pins the
-// CPU at 4 and keeps the GPU at 3 or more, the same ceilings with a far higher floor, and the
+// Sustained low by default. It is a range the headset scales within, not a fixed clock: on a
+// Quest CPU levels 2 to 4 and GPU 1 to 4, raised as soon as the work needs it. Sustained high pins
+// the CPU at 4 and keeps the GPU at 3 or more, the same ceilings with a far higher floor, and the
 // headsets ran hot with it while streaming. It is also what a Quest app gets that asks for
-// nothing, so this is asked for as soon as the session runs.
-void XrContext::SetPerformanceLevels() {
-    if (!HasExtension(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) || !m_running) return;
+// nothing, so this is asked for as soon as the session runs. Sustained high only while the caller
+// says it is worth the heat (a VR stream: the decoder's and the compositor's wake-ups are slower
+// from a low clock floor). Asked of the runtime only when the level changes or a session starts.
+void XrContext::SetPerformanceLevels(bool highPerformance) {
+    m_highPerformance = highPerformance;
+    if (!HasExtension(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) || !m_running || !m_session) return;
+    const int level = highPerformance ? 1 : 0;
+    if (m_perfApplied == level) return;
     auto set = GetProc<PFN_xrPerfSettingsSetPerformanceLevelEXT>(m_instance, "xrPerfSettingsSetPerformanceLevelEXT");
     if (!set) return;
-    set(m_session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT);
-    set(m_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT);
-    RC_LOGI("Performance level: sustained low");
+    const XrPerfSettingsLevelEXT xrLevel =
+        highPerformance ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT : XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
+    const XrResult cpu = set(m_session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, xrLevel);
+    const XrResult gpu = set(m_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, xrLevel);
+    // Remembered even when refused, so a refusal isn't asked again every frame.
+    m_perfApplied = level;
+    if (XR_SUCCEEDED(cpu) && XR_SUCCEEDED(gpu))
+        RC_LOGI("Performance level: sustained %s", highPerformance ? "high" : "low");
+    else
+        RC_LOGW("Performance level: sustained %s refused (CPU %s, GPU %s)", highPerformance ? "high" : "low",
+                XrResultString(cpu), XrResultString(gpu));
+}
+
+void XrContext::RegisterWorkerThread(int32_t tid) {
+#ifdef __ANDROID__
+    if (tid <= 0) return;
+    bool ready = false;
+    {
+        std::lock_guard lock(m_workerThreadsMutex);
+        if (std::find(m_workerThreads.begin(), m_workerThreads.end(), tid) == m_workerThreads.end())
+            m_workerThreads.push_back(tid);
+        ready = m_running && m_session != XR_NULL_HANDLE;
+    }
+    if (!ready || !HasExtension(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME)) return;
+    auto set = GetProc<PFN_xrSetAndroidApplicationThreadKHR>(m_instance, "xrSetAndroidApplicationThreadKHR");
+    if (!set) return;
+    const XrResult r = set(m_session, XR_ANDROID_THREAD_TYPE_APPLICATION_WORKER_KHR, uint32_t(tid));
+    if (XR_SUCCEEDED(r))
+        RC_LOGI("Thread %d registered as an application worker", int(tid));
+    else
+        RC_LOGW("Thread %d: xrSetAndroidApplicationThreadKHR failed (%s)", int(tid), XrResultString(r));
+#else
+    (void)tid;
+#endif
 }
 
 void XrContext::SetRefreshRate(float hz) {

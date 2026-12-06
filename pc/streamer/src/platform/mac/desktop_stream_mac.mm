@@ -212,6 +212,7 @@ void DesktopStream::Run() {
             }
             if (!m_running) break;
             if (lost) {
+                if (m_onModeChanged) m_onModeChanged();
                 m_sender.RequestKeyframe();
                 while (m_running && !initAll()) rc::SleepMs(1000);
                 continue;

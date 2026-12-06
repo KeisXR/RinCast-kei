@@ -43,6 +43,7 @@ class Keyboard {
         std::function<void()> hide;
         std::function<void()> recenter;
         std::function<void()> saved;  // Config changed
+        std::function<void(int hand, float amplitude, float durationS)> haptic;
     };
 
     bool Init(const Assets& assets, Output out);
@@ -64,6 +65,10 @@ class Keyboard {
     void OpenPicker(const std::string& page);
     // Its first size, back in front of you and level (the settings' reset).
     void ResetPlace();
+    // Routes top-bar undo/cut/copy/paste/select-all to Cmd (VK_WIN) on macOS instead of Ctrl.
+    void SetMacMode(bool mac) { m_macMode = mac; }
+    // Focused host changed: re-assert IME state before the next romaji keystroke.
+    void OnFocusChanged() { m_pcImeOn = false; }
 
    private:
     struct Item {
@@ -129,6 +134,8 @@ class Keyboard {
     bool ShiftHeld() const;
     void Flash(const std::string& msg, float secs = 2.5f);
     void Sound(bool big);
+    void SoundHover();
+    void Haptic(int hand, float amplitude, float durationS) const;
 
     // ---- sending (type_text, the virtual keyboard's taps)
     void Tap(uint16_t vk, bool withMods, bool withShift);
@@ -204,6 +211,7 @@ class Keyboard {
     std::string m_lastChar, m_msg;
     float m_msgUntil = 0;
     bool m_visible = false;
+    bool m_macMode = false;
     float m_now = 0;
 
     // romaji, Korean, Vietnamese

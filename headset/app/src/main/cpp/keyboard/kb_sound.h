@@ -27,6 +27,7 @@ class ClickPlayer {
     void SetOpen(bool open);
     // sound: "deep" (Original) or "light"; big: Space and Enter.
     void Play(const std::string& sound, bool big);
+    void PlayHover();
 
    private:
     bool Open();
@@ -43,6 +44,7 @@ class ClickPlayer {
     std::atomic<bool> m_running{false};
 #endif
     std::vector<int16_t> m_clicks[4];  // deep key, deep big, light key, light big
+    std::vector<int16_t> m_hover;
     std::mutex m_lock;
     struct Voice {
         const std::vector<int16_t>* pcm;

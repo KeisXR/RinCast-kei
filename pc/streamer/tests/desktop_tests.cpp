@@ -6,6 +6,7 @@
 
 #include "capture/hdr_tonemap.h"
 #include "capture/monitor_diff.h"
+#include "input/clipboard_sync.h"
 
 using namespace rcs;
 
@@ -107,10 +108,41 @@ static void TestMonitorDiff() {
     Check(!d.changed, "no streams, nothing to restart");
 }
 
+static void TestClipboardSync() {
+    ClipboardSyncState st;
+    std::string out;
+
+    // Initial poll captures existing text without sending it out.
+    Check(!st.OnLocalPoll(10, true, "old", out), "first poll initializes without echoing stale text");
+    Check(!st.OnLocalPoll(10, true, "old", out), "unchanged sequence does not trigger sync");
+
+    // Local copy triggers a single send.
+    Check(st.OnLocalPoll(11, true, "hello", out) && out == "hello", "new local sequence sends text");
+    Check(!st.OnLocalPoll(11, true, "hello", out), "same sequence after send does not resend");
+    Check(!st.OnLocalPoll(12, true, "hello", out), "same text on new sequence is suppressed");
+
+    // Remote text writes and absorbs the resulting local OS sequence bump.
+    Check(st.OnRemoteText("from mac"), "new remote text is accepted");
+    Check(!st.OnRemoteText("from mac"), "duplicate remote text is ignored");
+    st.RecordLocalSeq(13);
+    Check(!st.OnLocalPoll(13, true, "from mac", out), "local poll after writing remote text does not echo");
+
+    // Copying original text again after an intermediate change still syncs.
+    Check(st.OnLocalPoll(14, true, "hello", out) && out == "hello", "re-copying earlier text after change syncs");
+
+    // Empty / non-text / oversized payloads are rejected.
+    Check(!st.OnLocalPoll(15, false, "", out), "non-text clipboard change does not sync");
+    Check(!st.OnRemoteText(""), "empty remote clipboard is rejected");
+    const std::string tooBig(rc::kMaxClipboardBytes + 1, 'a');
+    Check(!st.OnRemoteText(tooBig), "oversized remote clipboard is rejected");
+    Check(!st.OnLocalPoll(16, true, tooBig, out), "oversized local clipboard is rejected");
+}
+
 int main() {
     TestSdrWhite();
     TestToneMap();
     TestMonitorDiff();
+    TestClipboardSync();
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

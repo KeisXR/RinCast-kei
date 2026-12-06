@@ -14,6 +14,8 @@ namespace {
 // For each pixel of the squeezed frame, the place in the full one it shows: along each axis of
 // an eye, [0, a) and [a + F, 1] are at density s, [a, a + F) at full density (rc::VrFoveationMetadata).
 // Squeezed parts average the pixels they cover instead of picking one, or fine detail would shimmer.
+// The VR stream does this inside its YUV conversion (ColorConverter::ConvertFoveated, the same math in
+// one pass, without this RGB copy): keep the two in step.
 const char* kShader = R"(
 Texture2D src : register(t0);
 SamplerState samp : register(s0);

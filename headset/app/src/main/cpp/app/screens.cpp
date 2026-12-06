@@ -13,7 +13,9 @@
 #ifdef __ANDROID__
 #endif
 #include "app.h"
+#include "multi_host.h"
 #include "rc/project.h"
+#include "shortcuts.h"
 #include "strings.h"
 
 namespace rv::screens {
@@ -176,9 +178,45 @@ struct PcEntry {
     bool lan = false;
     bool online = false;
     bool busy = false;
+    bool isMac = false;
     DiscoveredPc lanInfo;
     CloudPc cloudInfo;
 };
+
+static const char* HostIcon(HostOs os) { return os == HostOs::MacOS ? "laptop_windows" : "desktop_windows"; }
+
+static std::vector<PcEntry> BuildHostEntries(App& app, bool skipConnected) {
+    std::vector<PcEntry> entries;
+    for (const auto& pc : app.Lan().List()) {
+        if (skipConnected && app.IsHostConnectedOrConnecting(pc.serverId)) continue;
+        PcEntry e;
+        e.id = pc.serverId;
+        e.name = pc.name;
+        e.lan = true;
+        e.online = true;
+        e.busy = pc.busy;
+        e.isMac = DetectHostOs(pc.os) == HostOs::MacOS;
+        e.detail = pc.viaUsb ? Tr("pcDetail.usb") : pc.viaVpn ? Tr("pcDetail.vpn") : Tr("pcDetail.lan");
+        e.lanInfo = pc;
+        entries.push_back(std::move(e));
+    }
+    for (const auto& pc : app.Account().Pcs()) {
+        if (skipConnected && app.IsHostConnectedOrConnecting(pc.id)) continue;
+        bool dup = false;
+        for (const auto& e : entries)
+            if (e.id == pc.id) dup = true;
+        if (dup) continue;
+        PcEntry e;
+        e.id = pc.id;
+        e.name = pc.name;
+        e.online = pc.online;
+        e.busy = pc.busy;
+        e.detail = pc.online ? Tr("pcDetail.remote") : Tr("pcDetail.offlineHint");
+        e.cloudInfo = pc;
+        entries.push_back(std::move(e));
+    }
+    return entries;
+}
 
 // One line of big type, then what to do about it, at the top left of the page. Returns where
 // the page can go on.
@@ -214,9 +252,13 @@ void PageComputers(Ui& ui, const Rect& body) {
 
     // ---- connected ----
     if (Connected(app)) {
-        const Rect row{body.x - 8, body.y - 8, body.w + 16, kPcRowH};
+        static float lastConnectedH = 600.f;
+        const float scroll =
+            ui.BeginScroll("pcs-connected", {body.x - 12, body.y - 10, body.w + 24, body.h + 16}, lastConnectedH);
+        const float startY = body.y - scroll;
+        const Rect row{body.x - 8, startY - 8, body.w + 16, kPcRowH};
         const bool slowLink = PoorLatency(app.CurrentStats());
-        PcText(ui, row, "desktop_windows", app.Client().ServerName(),
+        PcText(ui, row, HostIcon(app.HostOsOf(kPrimaryHost)), app.Client().ServerName(),
                slowLink ? (app.Client().IsVpn() ? Tr("net.slowVpn") : app.Client().IsRemote() ? Tr("net.slowInternet") : Tr("net.slowLocal"))
                         : app.Client().IsVpn() ? Tr("net.throughVpn") : app.Client().IsRemote() ? Tr("net.overInternet") : Tr("net.connected"),
                slowLink ? kWarn : kGood);
@@ -230,6 +272,7 @@ void PageComputers(Ui& ui, const Rect& body) {
         if (b.Add(ui, "pc-steamvr", app.VrRunning() ? Tr("btn.backToVr") : Tr("btn.startSteamvr"))) app.LaunchSteamVr();
         const auto st = app.CurrentStats();
         Column c{body.x, row.Bottom() + 100, body.w};
+        c.started = true;
         struct Line {
             const char* name;
             std::string value;
@@ -244,6 +287,63 @@ void PageComputers(Ui& ui, const Rect& body) {
             c.y += 52;
         }
         ui.Divider(c.x, c.y, c.w);
+
+        Section(ui, c, Tr("computers.subScreens"));
+        const auto hosts = app.ConnectedHosts();
+        bool anyCompanion = false;
+        for (const auto& h : hosts) {
+            if (h.hostIndex == kPrimaryHost) continue;
+            anyCompanion = true;
+            const Rect subRow{body.x - 8, c.y, body.w + 16, kPcRowH};
+            const bool isConnected = h.state == StreamClient::State::Connected;
+            const std::string detail = isConnected ? Tr("net.connected")
+                                     : !h.problem.empty() ? h.problem
+                                     : !h.statusText.empty() ? h.statusText : "…";
+            const Color detailCol = isConnected ? kGood : !h.problem.empty() ? kWarn : kMuted;
+            PcText(ui, subRow, HostIcon(h.os), h.name, detail, detailCol);
+            const std::string btnId = "sub-disc#" + std::to_string(h.hostIndex);
+            if (ui.Button(btnId.c_str(), PcAction(subRow, 170), Tr("computers.disconnectSub")))
+                app.DisconnectCompanion(h.hostIndex, true);
+            c.y += kPcRowH + 8;
+        }
+        const auto candidates = hosts.size() <= size_t(kMaxCompanions) ? BuildHostEntries(app, true) : std::vector<PcEntry>{};
+        for (const auto& e : candidates) {
+            const Rect candRow{body.x - 8, c.y, body.w + 16, kPcRowH};
+            const std::string detail = e.busy ? Tr("pcDetail.busy") : e.detail;
+            PcText(ui, candRow, e.isMac ? "laptop_windows" : "desktop_windows", e.name, detail,
+                   e.busy ? kWarn : kMuted, e.online);
+            const std::string btnId = "sub-add#" + e.id;
+            const float bw = std::max(180.f, ButtonWidth(ui, Tr("computers.addScreen")));
+            if (e.online) {
+                if (ui.Button(btnId.c_str(), PcAction(candRow, bw), Tr("computers.addScreen"), "add",
+                              ButtonStyle::Primary, !e.busy)) {
+                    if (e.lan) app.ConnectCompanionLan(e.lanInfo);
+                    else app.ConnectCompanionCloud(e.cloudInfo);
+                }
+            } else {
+                R.TextIn(Tr("pcDetail.offline"), PcAction(candRow, bw), 21, kMuted, Face::SemiBold, Align::Right);
+            }
+            c.y += kPcRowH + 8;
+        }
+        if (!anyCompanion && candidates.empty()) {
+            const float hh = R.WrapText(Tr("computers.noSubScreens"), {c.x, c.y, c.w, 120}, 20, kMuted, Face::Medium, 28);
+            c.y += hh + 14;
+        }
+        c.y += 8;
+        ui.Divider(c.x, c.y, c.w);
+        c.y += 18;
+        bool autoSub = app.Settings().autoReconnectCompanions;
+        if (CheckRow(ui, c, "auto-sub", Tr("computers.autoReconnectSubs"), autoSub, Tr("computers.autoReconnectSubsHint"))) {
+            app.Settings().autoReconnectCompanions = autoSub;
+            app.SaveSettings();
+        }
+        bool clipSync = app.Settings().clipboardSync;
+        if (CheckRow(ui, c, "clip-sync", Tr("computers.clipboardSync"), clipSync, Tr("computers.clipboardSyncHint"))) {
+            app.Settings().clipboardSync = clipSync;
+            app.SaveSettings();
+        }
+        ui.EndScroll();
+        lastConnectedH = std::max(0.f, c.y - startY + 16.f);
         return;
     }
 
@@ -280,32 +380,7 @@ void PageComputers(Ui& ui, const Rect& body) {
     }
 
     // ---- PC list ----
-    std::vector<PcEntry> entries;
-    for (const auto& pc : app.Lan().List()) {
-        PcEntry e;
-        e.id = pc.serverId;
-        e.name = pc.name;
-        e.lan = true;
-        e.online = true;
-        e.busy = pc.busy;
-        e.detail = pc.viaUsb ? Tr("pcDetail.usb") : pc.viaVpn ? Tr("pcDetail.vpn") : Tr("pcDetail.lan");
-        e.lanInfo = pc;
-        entries.push_back(e);
-    }
-    for (const auto& pc : app.Account().Pcs()) {
-        bool dup = false;
-        for (auto& e : entries)
-            if (e.id == pc.id) dup = true;
-        if (dup) continue;
-        PcEntry e;
-        e.id = pc.id;
-        e.name = pc.name;
-        e.online = pc.online;
-        e.busy = pc.busy;
-        e.detail = pc.online ? Tr("pcDetail.remote") : Tr("pcDetail.offlineHint");
-        e.cloudInfo = pc;
-        entries.push_back(e);
-    }
+    std::vector<PcEntry> entries = BuildHostEntries(app, false);
 
     const float searching = app.TimeOnHomeWithoutPcs(entries.empty());
     static bool enteringAddress = false, addressValid = true;
@@ -455,7 +530,7 @@ void PageComputers(Ui& ui, const Rect& body) {
             }
         }
         ui.HoverFill(row, ui.IsHot(id.c_str()) ? 1.f : 0.f);
-        PcText(ui, row, "desktop_windows", e.name, detail, e.busy ? kWarn : kMuted, e.online);
+        PcText(ui, row, e.isMac ? "laptop_windows" : "desktop_windows", e.name, detail, e.busy ? kWarn : kMuted, e.online);
         // Looks like a button; the whole row takes the click, which is easier to hit.
         const Rect action = PcAction(row, armed ? 220 : 170);
         if (e.online) {
@@ -753,7 +828,7 @@ bool PageDesktop(Ui& ui, const Rect& body) {
     HeadsetSettings& s = app.Settings();
     bool changed = false;
     const float gap = 44, w = (body.w - gap) / 2;
-    const float distanceBefore = s.screenDistance;
+    const float distanceBefore = s.screenDistance, curvatureBefore = s.curvature;
     // The keyboard's settings made the page longer than it is: it scrolls, with the stick (see PageGeneral).
     static float contentBottom = 0;
     const float scroll = ui.BeginScroll("desktop", body, std::max(0.f, contentBottom - body.y), false);
@@ -777,6 +852,10 @@ bool PageDesktop(Ui& ui, const Rect& body) {
     if (b.Add(ui, "arrange", Tr("btn.recenter"))) app.Recenter();
     l.y += 64;
     changed |= CheckRow(ui, l, "pin-default", Tr("desktop.pinDefault"), s.pinWindowsByDefault, Tr("desktop.pinDefaultHint"));
+    l.y += 8;
+    changed |= CheckRow(ui, l, "screen-linking", Tr("desktop.linking"), s.screenLinking, Tr("desktop.linkingHint"));
+    l.y += 8;
+    changed |= CheckRow(ui, l, "level-snap", Tr("desktop.levelSnap"), s.levelSnap, Tr("desktop.levelSnapHint"));
     l.y += 8;
     // The PC's picture, adjusted here: shows at once, also on a desktop that isn't changing.
     Section(ui, l, Tr("desktop.pictureSection"));
@@ -823,7 +902,7 @@ bool PageDesktop(Ui& ui, const Rect& body) {
     KeyboardSettings(ui, l, c);
     contentBottom = std::max(l.y, c.y) + scroll;
     ui.EndScroll();
-    if (changed) app.UpdateScreenShape(distanceBefore);
+    if (changed) app.UpdateScreenShape(distanceBefore, curvatureBefore);
     return changed;
 }
 
@@ -931,6 +1010,8 @@ bool PageGeneral(Ui& ui, const Rect& body) {
         s.micVolume = mv;
         changed = true;
     }
+    changed |= CheckRow(ui, l, "mic-ns", Tr("general.micNoiseSuppression"), s.micNoiseSuppression,
+                        Tr("general.micNoiseSuppressionHint"), mic);
     Section(ui, l, Tr("general.controllersSection"));
     changed |= CheckRow(ui, l, "haptics", Tr("general.haptics"), s.haptics);
     l.y += 8;
@@ -1312,42 +1393,61 @@ void BuildAudioPopup(Ui& ui, const Rect& r) {
         s.micVolume = mv;
         changed = true;
     }
+    changed |= CheckRow(ui, c, "mic-ns", Tr("general.micNoiseSuppression"), s.micNoiseSuppression, {}, mic);
+    if (app.HasCompanions()) {
+        c.y -= 4;
+        ui.Divider(c.x, c.y, c.w);
+        c.y += 10;
+        if (CheckRow(ui, c, "comp-audio", Tr("audio.companionSound"), s.companionAudio)) changed = true;
+        float cv = s.companionVolume;
+        if (BarRow(ui, c, "comp-vol", Tr("audio.companionVolume"), cv, 0, 1, 0.05f, Percent(s.companionVolume),
+                   s.companionAudio)) {
+            s.companionVolume = cv;
+            changed = true;
+        }
+        const auto hosts = app.ConnectedHosts();
+        const float gap = 8.f;
+        const float bw = (c.w - gap * float(std::max<size_t>(1, hosts.size()) - 1)) / float(std::max<size_t>(1, hosts.size()));
+        float bx = c.x;
+        for (const auto& h : hosts) {
+            const bool muted = app.HostAudioMuted(h.hostIndex);
+            const std::string bid = "host-mute#" + std::to_string(h.hostIndex);
+            const std::string label = muted ? (h.name + " (" + Tr("audio.hostMuted") + ")") : h.name;
+            if (ui.Button(bid.c_str(), {bx, c.y + 4, bw, 42}, label, muted ? nullptr : "volume_up",
+                          muted ? ButtonStyle::Secondary : ButtonStyle::Primary)) {
+                app.SetHostAudioMuted(h.hostIndex, !muted);
+            }
+            bx += bw + gap;
+        }
+    }
     if (changed) app.ApplyStreamSettings();
 }
 
 void BuildShortcutsPopup(Ui& ui, const Rect& r) {
     App& app = *g_app;
-    PopupTitle(ui, r, "keyboard_tab", Tr("shortcuts.title"));
-    // Windows virtual-key codes, as the PC's input injection takes them.
-    constexpr uint16_t kTab = 0x09, kShift = 0x10, kCtrl = 0x11, kAlt = 0x12, kEsc = 0x1B, kWin = 0x5B;
-    struct Shortcut {
-        const char* id;
-        const char* label;
-        const char* keys;
-        uint16_t chord[3];  // 0: unused
-    };
-    const Shortcut shortcuts[] = {
-        {"alttab", "shortcut.altTab", "Alt+Tab", {kAlt, kTab}},
-        {"wintab", "shortcut.winTab", "Win+Tab", {kWin, kTab}},
-        {"wind", "shortcut.showDesktop", "Win+D", {kWin, 'D'}},
-        {"lock", "shortcut.lock", "Win+L", {kWin, 'L'}},
-        {"copy", "shortcut.copy", "Ctrl+C", {kCtrl, 'C'}},
-        {"paste", "shortcut.paste", "Ctrl+V", {kCtrl, 'V'}},
-        {"undo", "shortcut.undo", "Ctrl+Z", {kCtrl, 'Z'}},
-        {"taskmgr", "shortcut.taskManager", "Ctrl+Shift+Esc", {kCtrl, kShift, kEsc}},
-    };
+    PopupTitle(ui, {r.x, r.y, r.w - (app.HasCompanions() ? 250.f : 0.f), r.h}, "keyboard_tab", Tr("shortcuts.title"));
+    if (app.HasCompanions()) {
+        const std::string targetLabel = Trf("shortcuts.target", {{"name", app.FocusedHostName()}});
+        if (ui.Button("sc-target", {r.Right() - 266, r.y + 16, 246, 42}, targetLabel,
+                      HostIcon(app.FocusedHostOs()), ButtonStyle::Secondary)) {
+            app.CycleFocusedHost();
+        }
+    }
+    size_t count = 0;
+    const DesktopShortcut* shortcuts = ShortcutsForOs(app.FocusedHostOs(), count);
     const int cols = 4;
     const float pad = 20, cellGap = 8;
     const float cw = (r.w - 2 * pad - (cols - 1) * cellGap) / cols, chh = 100;
-    for (int i = 0; i < int(std::size(shortcuts)); i++) {
-        const Shortcut& sc = shortcuts[i];
+    for (int i = 0; i < int(count); i++) {
+        const DesktopShortcut& sc = shortcuts[i];
         const Rect cell{r.x + pad + (i % cols) * (cw + cellGap), r.y + 74 + (i / cols) * (chh + cellGap), cw, chh};
-        ui.NextLabel(std::string(Tr(sc.label)) + ", " + sc.keys);
+        ui.NextLabel(std::string(Tr(sc.labelKey)) + ", " + sc.keysText);
         const bool clicked = ui.Row(sc.id, cell);
         ui.R().RectBorder(cell, Color(0, 0, 0, 0), kRadius, kLine, 1.5f);
-        ui.R().TextIn(Tr(sc.label), {cell.x + 6, cell.y + 16, cell.w - 12, 36}, 20, kText, Face::SemiBold, Align::Center);
-        ui.R().TextIn(sc.keys, {cell.x + 6, cell.y + 56, cell.w - 12, 28}, 17, kMuted, Face::Medium, Align::Center);
-        if (clicked && app.Settings().desktopInput) app.SendKeyChord(sc.chord, sc.chord[2] ? 3 : 2);
+        ui.R().TextIn(Tr(sc.labelKey), {cell.x + 6, cell.y + 16, cell.w - 12, 36}, 20, kText, Face::SemiBold, Align::Center);
+        ui.R().TextIn(sc.keysText, {cell.x + 6, cell.y + 56, cell.w - 12, 28}, 17, kMuted, Face::Medium, Align::Center);
+        if (clicked && app.Settings().desktopInput)
+            app.SendKeyChord(sc.chord, sc.chord[2] ? 3 : sc.chord[1] ? 2 : 1);
     }
 }
 
@@ -1355,38 +1455,96 @@ void BuildMonitorsPopup(Ui& ui, const Rect& r) {
     App& app = *g_app;
     UiRenderer& R = ui.R();
     PopupTitle(ui, r, "monitor", Tr("dock.screens"));
-    const auto& monitors = app.Monitors();
-    float y = r.y + 70;
-    if (monitors.empty()) {
-        R.TextIn(Tr("monitors.none"), {r.x + 28, y, r.w - 56, 60}, 20, kMuted);
-        y += 72;
-    }
-    for (const MonitorInfo& m : monitors) {
-        const Rect row{r.x + 16, y, r.w - 32, 64};
-        const std::string id = "mon#" + m.id;
-        bool shown = app.MonitorShown(m.id);
-        const std::string name = !m.name.empty() ? m.name : Trf("monitors.name", {{"n", std::to_string(m.index + 1)}});
-        ui.NextLabel(name);
-        // The whole row toggles; the box at its left says how it is.
-        if (ui.Check(id.c_str(), row, std::string(), shown)) {
-            app.SetMonitorShown(m.id, shown);
-            if (shown && !app.MonitorsVisible()) app.ShowMonitors(true);
+    const auto hosts = app.ConnectedHosts();
+    const bool showHeaders = app.HasCompanions();
+    static float lastH = 260.f;
+    const Rect area{r.x + 12, r.y + 68, r.w - 24, r.h - 68 - 84};
+    const float scroll = ui.BeginScroll("mon-popup", area, lastH);
+    const float startY = area.y - scroll;
+    float y = startY;
+    for (const auto& h : hosts) {
+        if (showHeaders) {
+            R.Icon(HostIcon(h.os), area.x + 22, y + 18, 24, kAccent);
+            const std::string status = h.state == StreamClient::State::Connected ? ""
+                                     : !h.problem.empty() ? (" — " + h.problem)
+                                     : !h.statusText.empty() ? (" — " + h.statusText) : "";
+            const float maxNameW = h.hostIndex != kPrimaryHost ? area.w - 170 : area.w - 50;
+            R.TextIn(h.name + status, {area.x + 42, y + 4, maxNameW, 28}, 19, kText, Face::SemiBold);
+            if (h.hostIndex != kPrimaryHost) {
+                const std::string bid = "host-disc#" + std::to_string(h.hostIndex);
+                if (ui.Button(bid.c_str(), {area.Right() - 124, y + 1, 116, 32}, Tr("computers.disconnectSub")))
+                    app.DisconnectCompanion(h.hostIndex, true);
+            }
+            y += 38;
         }
-        R.Icon("desktop_windows", row.x + 80, row.y + 32, 30, shown ? kText : kFaint);
-        const float tx = row.x + 108;
-        float nameW = std::min(R.Measure(name, 21, Face::SemiBold), row.Right() - tx - 140);
-        R.TextIn(name, {tx, row.y + 6, nameW, 30}, 21, shown ? kText : kMuted, Face::SemiBold);
-        if (m.primary) {
-            const std::string badge = Tr("monitors.primary");
-            const float bw = R.Measure(badge, 16, Face::SemiBold) + 18;
-            const Rect b{tx + nameW + 10, row.y + 10, bw, 24};
-            R.RectFill(b, kAccent.WithAlpha(0.22f), 12);
-            R.TextIn(badge, b, 16, kAccent, Face::SemiBold, Align::Center);
+        if (h.monitors.empty()) {
+            R.TextIn(Tr("monitors.none"), {area.x + 16, y, area.w - 32, 44}, 19, kMuted);
+            y += 48;
+            continue;
         }
-        const std::string detail = shown ? PixelSize(m.width, m.height) : PixelSize(m.width, m.height) + " · " + Tr("monitors.hidden");
-        R.TextIn(detail, {tx, row.y + 36, row.Right() - tx - 16, 24}, 17, kMuted);
-        y += 72;
+        for (const MonitorInfo& m : h.monitors) {
+            const Rect row{area.x + 4, y, area.w - 8, 64};
+            const std::string id = "mon#" + h.hostKey + "#" + m.id;
+            bool shown = app.MonitorShown(h.hostKey, m.id);
+            const bool streaming = shown && app.MonitorStreaming(h.hostKey, m.id);
+            const float recenterW = streaming ? 54.f : 0.f;
+            const Rect checkArea{row.x, row.y, row.w - recenterW, row.h};
+            const std::string name = !m.name.empty() ? m.name : Trf("monitors.name", {{"n", std::to_string(m.index + 1)}});
+            ui.NextLabel(name);
+            // The row toggles; the box at its left says how it is, and the right button brings it in front.
+            if (ui.Check(id.c_str(), checkArea, std::string(), shown)) {
+                app.SetMonitorShown(h.hostKey, m.id, shown);
+                if (shown && !app.MonitorsVisible()) app.ShowMonitors(true);
+            }
+            if (streaming) {
+                const Rect rb{row.Right() - 48, row.y + 10, 44, 44};
+                const std::string rbid = "mon-recenter#" + h.hostKey + "#" + m.id;
+                ui.NextLabel(Tr("btn.recenter"));
+                if (ui.IconButton(rbid.c_str(), rb, "center_focus_strong", false)) {
+                    app.RecenterMonitor(h.hostKey, m.id);
+                }
+            }
+            R.Icon(HostIcon(h.os), row.x + 80, row.y + 32, 30, shown ? kText : kFaint);
+            const float tx = row.x + 108;
+            float nameW = std::min(R.Measure(name, 21, Face::SemiBold), checkArea.Right() - tx - 108);
+            R.TextIn(name, {tx, row.y + 6, nameW, 30}, 21, shown ? kText : kMuted, Face::SemiBold);
+            if (m.primary) {
+                const std::string badge = Tr("monitors.primary");
+                const float bw = R.Measure(badge, 16, Face::SemiBold) + 18;
+                const Rect b{tx + nameW + 10, row.y + 10, bw, 24};
+                R.RectFill(b, kAccent.WithAlpha(0.22f), 12);
+                R.TextIn(badge, b, 16, kAccent, Face::SemiBold, Align::Center);
+            }
+            const std::string detail = shown ? PixelSize(m.width, m.height) : PixelSize(m.width, m.height) + " · " + Tr("monitors.hidden");
+            R.TextIn(detail, {tx, row.y + 36, checkArea.Right() - tx - 8, 24}, 17, kMuted);
+            y += 68;
+        }
     }
+    if (hosts.size() <= size_t(kMaxCompanions)) {
+        std::vector<DiscoveredPc> lanCandidates;
+        for (const auto& pc : app.Lan().List()) {
+            if (!app.IsHostConnectedOrConnecting(pc.serverId) && !pc.busy) lanCandidates.push_back(pc);
+        }
+        if (!lanCandidates.empty()) {
+            ui.Divider(area.x + 12, y + 4, area.w - 24);
+            R.Text(Tr("monitors.addHost"), area.x + 16, y + 14, 18, kMuted, Face::SemiBold);
+            y += 42;
+            for (const auto& pc : lanCandidates) {
+                const Rect row{area.x + 4, y, area.w - 8, 56};
+                R.Icon(HostIcon(DetectHostOs(pc.os)), row.x + 24, row.y + 28, 28, kText);
+                const float bw = 156;
+                R.TextIn(pc.name, {row.x + 52, row.y + 12, row.w - 64 - bw, 32}, 20, kText, Face::SemiBold);
+                const std::string bid = "mon-add#" + pc.serverId;
+                if (ui.Button(bid.c_str(), {row.Right() - bw - 8, row.y + 7, bw, 42}, Tr("computers.addScreen"),
+                              "add", ButtonStyle::Primary)) {
+                    app.ConnectCompanionLan(pc);
+                }
+                y += 62;
+            }
+        }
+    }
+    ui.EndScroll();
+    lastH = std::max(0.f, y - startY);
     ButtonRow b{r.x + 28, r.Bottom() - 74};
     if (b.Add(ui, "showall", Tr("monitors.showAll"))) app.ShowAllMonitors();
     if (b.Add(ui, "resetlayout", Tr("monitors.resetLayout"))) app.ResetMonitorLayout();
@@ -1569,15 +1727,15 @@ void Build(App& app, WindowManager& wm) {
     };
     Window* home = make("home", 1240, 860, 1.34f, true, BuildMain);
     home->visible = true;
-    home->pinnable = true;
     // 0.84 m for every 1000 px, as it was before it had more buttons.
     Window* dock = make("dock", kDockCanvasW, kDockCanvasH, 0.84f * kDockCanvasW / 1000.f, false, BuildDock);
     dock->showChrome = true;
     dock->movementAnchor = true;
-    // Opens above the dock (App::UpdateDockPopup places and sizes it).
+    // Opens above the dock (App::UpdateDockPopup places and sizes it). Gripping it moves the dock.
     Window* popup = make("dock-popup", 560, 360, 0.47f, false, BuildDockPopup);
     popup->showChrome = false;
     popup->movable = false;
+    popup->grabRedirectId = "dock";
     // The keyboard (keyboard/keyboard.h) sizes, draws and points for itself: both hands at once,
     // its own handles, and the clear space around it lets the ray through.
     Window* kb = make("keyboard", 1600, 700, 0.6f, true, nullptr);
@@ -1587,7 +1745,6 @@ void Build(App& app, WindowManager& wm) {
     kb->showChrome = false;
     Window* stats = make("stats", 420, 740, 0.32f, false, BuildStats);
     stats->showChrome = true;
-    stats->pinnable = true;
     Window* notices = make("notices", 800, 104, 0.68f, false, BuildNotices);
     notices->showChrome = false;
     notices->movable = false;

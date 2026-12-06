@@ -50,6 +50,13 @@ android {
             minifyEnabled false
             signingConfig signingConfigs.release
         }
+        // Release-optimized native build signed with the debug key for local testing
+        // (installs over debug APKs without losing app data or requiring release secrets).
+        profile {
+            initWith release
+            signingConfig signingConfigs.debug
+            matchingFallbacks = ["release"]
+        }
     }
 
     // Two builds of the same app. The Quest 1 one also carries Meta's own OpenXR loader, which the

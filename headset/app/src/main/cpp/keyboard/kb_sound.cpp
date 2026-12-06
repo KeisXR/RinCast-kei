@@ -1,6 +1,7 @@
 #include "kb_sound.h"
 
 #include <algorithm>
+#include <cmath>
 
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <pulse/error.h>
@@ -22,6 +23,21 @@ void ClickPlayer::Load(const Assets& assets) {
         m_clicks[i].resize(raw.size() / 2);
         std::copy_n(raw.data(), m_clicks[i].size() * 2, reinterpret_cast<uint8_t*>(m_clicks[i].data()));
     }
+
+    // Subtle 10 ms damped resonant UI tick at 48 kHz for key hover/selection feedback.
+    constexpr int kSampleRate = 48000;
+    constexpr int kHoverSamples = 480;
+    constexpr float kTwoPi = 6.2831853071795864769f;
+    m_hover.resize(kHoverSamples);
+    for (int i = 0; i < kHoverSamples; i++) {
+        const float t = float(i) / float(kSampleRate);
+        const float attack = std::min(1.0f, t / 0.0004f);
+        const float decay = std::exp(-t / 0.0018f);
+        const float tail = i >= kHoverSamples - 48 ? float(kHoverSamples - 1 - i) / 48.0f : 1.0f;
+        const float osc = 0.78f * std::sin(kTwoPi * 2400.0f * t) + 0.22f * std::sin(kTwoPi * 4200.0f * t);
+        const float v = 3000.0f * attack * decay * tail * osc;
+        m_hover[i] = int16_t(std::clamp(int(std::lround(v)), -32768, 32767));
+    }
 }
 
 void ClickPlayer::SetOpen(bool open) {
@@ -35,6 +51,17 @@ void ClickPlayer::Play(const std::string& sound, bool big) {
     if (!m_stream && !Open()) return;
     std::lock_guard<std::mutex> l(m_lock);
     m_voices.push_back({&m_clicks[i], 0});
+}
+
+void ClickPlayer::PlayHover() {
+    if (m_hover.empty()) return;
+    if (!m_stream && !Open()) return;
+    std::lock_guard<std::mutex> l(m_lock);
+    int hoverVoices = 0;
+    for (const Voice& v : m_voices)
+        if (v.pcm == &m_hover) hoverVoices++;
+    if (hoverVoices >= 2 || m_voices.size() >= 8) return;
+    m_voices.push_back({&m_hover, 0});
 }
 
 void ClickPlayer::Render(int16_t* out, int frames) {

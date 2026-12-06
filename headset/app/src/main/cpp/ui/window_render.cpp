@@ -1,45 +1,96 @@
 #include "window.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace rv {
 
+void WindowManager::EnsureResizeCornerTextures() {
+    if (m_resizeLeftRt.fbo && m_resizeRightRt.fbo) return;
+    constexpr int kSize = 64;
+    auto drawCorner = [&](RenderTarget& rt, bool left) {
+        if (!rt.fbo) rt.Create(kSize, kSize, GL_SRGB8_ALPHA8, false, true);
+        glBindFramebuffer(GL_FRAMEBUFFER, rt.fbo);
+        glViewport(0, 0, kSize, kSize);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        m_r->Begin(kSize, kSize);
+        const Color white(1.0f, 1.0f, 1.0f, 1.0f);
+        constexpr float kStroke = 3.5f;
+        constexpr float kRadius = kStroke * 0.5f;
+        constexpr float kTop = 10.0f;
+        constexpr float kHorizLen = 34.0f;
+        constexpr float kVertLen = 22.0f;
+        if (left) {
+            m_r->RectFill({10.0f, kTop, kHorizLen, kStroke}, white, kRadius);
+            m_r->RectFill({10.0f, kTop, kStroke, kVertLen}, white, kRadius);
+        } else {
+            m_r->RectFill({kSize - 10.0f - kHorizLen, kTop, kHorizLen, kStroke}, white, kRadius);
+            m_r->RectFill({kSize - 10.0f - kStroke, kTop, kStroke, kVertLen}, white, kRadius);
+        }
+        m_r->End();
+        glBindTexture(GL_TEXTURE_2D, rt.color.id);
+        glGenerateMipmap(GL_TEXTURE_2D);
+    };
+    drawCorner(m_resizeLeftRt, true);
+    drawCorner(m_resizeRightRt, false);
+}
+
 void WindowManager::RenderChrome(Window& w, HitZone hover) {
-    const int cw = 600, ch = 60;
-    if (!w.chromeRt.fbo) w.chromeRt.Create(cw, ch, GL_SRGB8_ALPHA8, false, true);
+    if (w.resizable) EnsureResizeCornerTextures();
+    const ChromePillLayout layout = ComputeChromeLayout(w);
+    if (layout.items.empty() || layout.pillPanelWidthM <= 0.0f) return;
+
+    // Fixed physical pixel density (1400 px/m) with uniform 1:1 aspect so circles and icons
+    // are never horizontally stretched or squished at any window width.
+    constexpr float kPxPerM = 1400.0f;
+    const int ch = std::max(48, int(std::round(w.ChromeHeightM() * kPxPerM)));
+    const int cw = std::max(ch, int(std::round(layout.pillPanelWidthM * kPxPerM)));
+    if (!w.chromeRt.fbo || w.chromeRt.color.width != cw || w.chromeRt.color.height != ch) {
+        w.chromeRt.Destroy();
+        w.chromeRt.Create(cw, ch, GL_SRGB8_ALPHA8, false, true);
+    }
+
     glBindFramebuffer(GL_FRAMEBUFFER, w.chromeRt.fbo);
     glViewport(0, 0, cw, ch);
     glClearColor(0, 0, 0, 0);
     glClear(GL_COLOR_BUFFER_BIT);
     m_r->Begin(cw, ch);
-    // Fixed physical size for the handle regardless of window width.
-    const float pxPerM = cw / w.widthM;
-    const float handleW = std::min(cw * 0.5f, 0.16f * pxPerM);
-    const bool handleHot = hover == HitZone::Handle;
-    if (!ReducedChrome(w))  // (as in Raycast)
-        m_r->RectFill({cw / 2.f - handleW / 2, ch / 2.f - 5, handleW, 10}, handleHot ? Color(1, 1, 1, 1) : Color(1, 1, 1, 0.7f), 2);
-    if (w.pinnable) {
-        const bool hot = hover == HitZone::Pin;
-        const Color pinColor = w.pinned ? Color(0.42f, 0.7f, 1.f, 1.f) : Color(1, 1, 1, hot ? 1.f : 0.55f);
-        if (hot || w.pinned)
-            m_r->RectFill({cw * WindowManager::kPinLeft, 4, cw * (WindowManager::kPinRight - WindowManager::kPinLeft), ch - 8.f}, Color(0.12f, 0.2f, 0.32f, hot ? 0.85f : 0.55f), 8);
-        m_r->Icon("push_pin", cw * 0.8f, ch / 2.f, 34, pinColor);
+
+    const float s = w.ChromeScale();
+    const float pillW = (layout.pillX1 - layout.pillX0) * kPxPerM;
+    const float pillH = 0.052f * s * kPxPerM;
+    const float pillX = cw * 0.5f - pillW * 0.5f;
+    const float pillY = (ch - pillH) * 0.5f;
+    const float pillRadius = pillH * 0.5f;
+
+    // Soft translucent dark glass pill with crisp 1.5px border.
+    m_r->RectBorder({pillX, pillY, pillW, pillH}, Color(0.08f, 0.09f, 0.12f, 0.86f), pillRadius,
+                    Color(1.0f, 1.0f, 1.0f, 0.16f), 1.5f * s);
+
+    for (const ChromeItem& item : layout.items) {
+        const float cx = cw * 0.5f + item.cx * kPxPerM;
+        const float cy = ch * 0.5f;
+        const bool hot = hover == item.zone;
+        if (item.zone == HitZone::Handle) {
+            const float capW = std::min((item.x1 - item.x0) * kPxPerM * 0.78f, 0.084f * s * kPxPerM);
+            const float capH = 8.0f * s;
+            m_r->RectFill({cx - capW * 0.5f, cy - capH * 0.5f, capW, capH},
+                          hot ? Color(1.0f, 1.0f, 1.0f, 0.98f) : Color(1.0f, 1.0f, 1.0f, 0.62f), capH * 0.5f);
+            continue;
+        }
+        if (hot) {
+            const Color bg = item.danger ? Color(0.85f, 0.22f, 0.20f, 0.85f) : Color(1.0f, 1.0f, 1.0f, 0.16f);
+            m_r->Circle(cx, cy, pillH * 0.40f, bg);
+        } else if (item.active) {
+            m_r->Circle(cx, cy, pillH * 0.40f, Color(0.18f, 0.72f, 1.0f, 0.22f));
+        }
+        const Color iconCol = hot ? Color(1.0f, 1.0f, 1.0f, 1.0f)
+                                  : (item.active ? Color(0.45f, 0.86f, 1.0f, 0.96f) : Color(1.0f, 1.0f, 1.0f, 0.80f));
+        if (item.icon) m_r->Icon(item.icon, cx, cy, 34.0f * s, iconCol);
     }
-    if (w.closable) {
-        const bool hot = hover == HitZone::Close;
-        const float left = cw * WindowManager::kCloseLeft, width = cw * (WindowManager::kCloseRight - WindowManager::kCloseLeft);
-        if (hot) m_r->RectFill({left, 4, width, ch - 8.f}, Color(0.66f, 0.13f, 0.1f, 0.85f), 8);
-        m_r->Icon("close", left + width / 2, ch / 2.f, 34, Color(1, 1, 1, hot ? 1.f : 0.55f));
-    }
-    if (w.resizable) {  // always there, so it can be found: faint until pointed at
-        const Color c = hover == HitZone::None ? Color(1, 1, 1, 0.3f) : Color(1, 1, 1, 0.6f);
-        const float s = std::min(48.f, 0.05f * pxPerM);
-        m_r->RectFill({6, 4, s, 8}, hover == HitZone::ResizeLeft ? Color(1, 1, 1, 0.95f) : c, 1);
-        m_r->RectFill({6, 4, 8, s * 0.6f}, hover == HitZone::ResizeLeft ? Color(1, 1, 1, 0.95f) : c, 1);
-        m_r->RectFill({cw - 6 - s, 4, s, 8}, hover == HitZone::ResizeRight ? Color(1, 1, 1, 0.95f) : c, 1);
-        m_r->RectFill({cw - 14.f, 4, 8, s * 0.6f}, hover == HitZone::ResizeRight ? Color(1, 1, 1, 0.95f) : c, 1);
-    }
+
     m_r->End();
     glBindTexture(GL_TEXTURE_2D, w.chromeRt.color.id);
     glGenerateMipmap(GL_TEXTURE_2D);
@@ -50,16 +101,11 @@ void WindowManager::RenderCanvases(float dt, float time) {
         Window& w = *wp;
         if (w.appear < 0.01f && !w.visible) continue;
         if (w.canvasLayer) continue;
-        if (w.showChrome && w.chromeShow > 0.01f) RenderChrome(w, m_chromeHover[w.id]);
+        if (HasVisibleChrome(w) && w.chromeShow > 0.01f) RenderChrome(w, m_chromeHover[w.id]);
         w.canvasRedrawn = false;
         if (w.kind != WindowKind::Ui || !w.build) continue;
         const int rw = int(w.canvasW * w.rtScale), rh = int(w.canvasH * w.rtScale);
         const bool resized = w.rt.color.width != rw || w.rt.color.height != rh;
-        // Drawn every frame only while it can change from one to the next: pointed at (hover,
-        // clicks, scrolling, typing), a moment after, while something on it animates (needsRedraw
-        // from the last drawing) and while it fades in or out. Otherwise ten times a second, soon
-        // enough for news from the PC. All of them every frame, supersampled and mipmapped, kept
-        // the GPU busy for nothing.
         const PointerState p = m_pointers.count(w.id) ? m_pointers[w.id] : PointerState{};
         const auto active = [](const PointerState& s) { return s.hovering || s.down || s.pressed || s.released; };
         const bool pointed = active(p) || (w.twoHands && (active(w.hands[0]) || active(w.hands[1])));
@@ -138,14 +184,32 @@ void WindowManager::Draw(SceneRenderer& scene, const DesktopPostProcess& videoPo
                 scene.Panel(p);
             }
         }
-        if (w->showChrome && w->chromeRt.fbo && (w->movable || w->resizable) && w->chromeShow > 0.01f) {
-            PanelDraw c;
-            c.pose = w->ChromePose();
-            c.width = w->widthM * s;
-            c.height = w->ChromeHeightM() * s;
-            c.texture = w->chromeRt.color.id;
-            c.opacity = w->appear * w->chromeShow;
-            scene.Panel(c);
+        if (HasVisibleChrome(*w) && w->chromeShow > 0.01f) {
+            const ChromePillLayout layout = ComputeChromeLayout(*w);
+            if (w->chromeRt.fbo && layout.pillPanelWidthM > 0.0f) {
+                PanelDraw c;
+                c.pose = w->ChromePose();
+                c.width = layout.pillPanelWidthM * s;
+                c.height = w->ChromeHeightM() * s;
+                c.texture = w->chromeRt.color.id;
+                c.opacity = w->appear * w->chromeShow;
+                scene.Panel(c);
+            }
+            if (w->resizable && m_resizeLeftRt.fbo && m_resizeRightRt.fbo) {
+                const HitZone hover = m_chromeHover.count(w->id) ? m_chromeHover.at(w->id) : HitZone::None;
+                const float cornerW = layout.resizeLeftX1 - (-w->widthM * 0.5f);
+                for (bool left : {true, false}) {
+                    const HitZone targetZone = left ? HitZone::ResizeLeft : HitZone::ResizeRight;
+                    const float alpha = hover == targetZone ? 0.95f : (hover != HitZone::None ? 0.45f : 0.28f);
+                    PanelDraw rc;
+                    rc.pose = ResizeCornerPose(*w, left, cornerW);
+                    rc.width = cornerW * s;
+                    rc.height = w->ChromeHeightM() * s;
+                    rc.texture = (left ? m_resizeLeftRt : m_resizeRightRt).color.id;
+                    rc.opacity = alpha * w->appear * w->chromeShow;
+                    scene.Panel(rc);
+                }
+            }
         }
     }
     // What's drawn next (lasers, cursors) lies on the windows and mustn't fight them for depth.

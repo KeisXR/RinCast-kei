@@ -4,16 +4,18 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../gfx/gl.h"
 #include "../gfx/scene.h"
+#include "screen_snap.h"
 #include "ui.h"
 
 namespace rv {
 
 enum class WindowKind { Ui, Video };
-enum class HitZone { None, Content, Handle, ResizeLeft, ResizeRight, Close, Tilt, Pin };
+enum class HitZone { None, Content, Handle, ResizeLeft, ResizeRight, Close, Tilt, Pin, Recenter, Unlink };
 
 struct Window {
     std::string id;
@@ -21,30 +23,34 @@ struct Window {
     WindowKind kind = WindowKind::Ui;
     bool visible = false;
     float baseWidthM = 0;  // before the interface size setting
-    float appear = 0;           // 0..1 animated visibility
-    Pose pose;                  // centre of the content area
-    float widthM = 1.0f;        // content width in meters
-    float aspect = 0.75f;       // content height / width
+    float appear = 0;      // 0..1 animated visibility
+    Pose pose;             // centre of the content area
+    float widthM = 1.0f;   // content width in meters
+    float aspect = 0.75f;  // content height / width
     float minWidthM = 0.35f, maxWidthM = 5.f;
-    float curveRadius = 0;      // meters, 0 = flat
+    float curveRadius = 0;       // meters, 0 = flat
     bool movable = true;
     bool resizable = true;
-    bool showChrome = true;     // handle bar under the window
+    bool showChrome = true;      // handle / chrome pill under the window
     bool pinnable = false;
-    bool pinned = false;        // follows the desktop menu bar; still independently movable
-    bool closable = false;      // a close (hide) button on the handle bar (WindowManager::onClose)
+    bool pinned = false;         // legacy dock-pinning; kept for backwards compatibility
+    bool closable = false;       // a close (hide) button on the chrome pill (WindowManager::onClose)
+    bool recenterable = false;   // a recenter button on the chrome pill (WindowManager::onRecenter)
     bool movementAnchor = false; // the desktop menu bar
-    bool layerBacked = false;   // content shown by a compositor layer (hole punched)
-    bool canvasLayer = false;   // UI drawn by the app into a compositor layer of its own, not the eye images
-    bool removed = false;       // Remove() was called; freed at the next Update()
+    int snapGroup = 0;           // 0 = unlinked; >0 = shared cluster ID among linked video windows
+    Window* grabProxy = nullptr; // optional redirect target when gripped
+    std::string grabRedirectId;  // optional window id to grab instead when gripped (e.g. dock-popup -> dock)
+    bool layerBacked = false;    // content shown by a compositor layer (hole punched)
+    bool canvasLayer = false;    // UI drawn by the app into a compositor layer of its own, not the eye images
+    bool removed = false;        // Remove() was called; freed at the next Update()
     // A window that does its own pointing (the keyboard): it gets both hands every frame, so one
     // can hold Shift while the other types, and says what each part of its canvas is. None lets
     // the ray through; Handle, ResizeRight and Tilt move, size and turn it like its chrome would.
     bool twoHands = false;
     PointerState hands[2];
     std::function<HitZone(Vec2 canvasPx)> zoneAt;
-    float roll = 0;             // radians, turned around the way it faces (the keyboard's tilt handle)
-    float chromeShow = 1;       // 0..1 animated: an unlinked window's cut-down bar shows only while pointed at
+    float roll = 0;        // radians, turned around the way it faces (the keyboard's tilt handle)
+    float chromeShow = 1;  // 0..1 animated: fades in when hovered or resizing
 
     // UI content (kind == Ui)
     int canvasW = 900, canvasH = 680;
@@ -52,6 +58,7 @@ struct Window {
     std::function<void(Ui&, const Rect&)> build;
     RenderTarget rt;
     RenderTarget chromeRt;
+    int chromeHash = 0;
     bool needsRedraw = true;
     uint64_t lastHash = 0;
     // When the canvas was last drawn and pointed at (WindowManager::RenderCanvases), the time
@@ -66,8 +73,13 @@ struct Window {
     bool videoReady = false;
 
     float HeightM() const { return widthM * aspect; }
-    float ChromeGapM() const { return std::max(0.022f, widthM * 0.025f); }
-    float ChromeHeightM() const { return std::max(0.045f, widthM * 0.05f); }
+    // PC monitors are big and sit further away than menus: their chrome (the pill and resize
+    // corners under them) is drawn larger so it is as easy to read and hit. A fixed physical size
+    // all the same: it doesn't stretch as the screen is resized.
+    static constexpr float kVideoChromeScale = 1.5f;
+    float ChromeScale() const { return kind == WindowKind::Video ? kVideoChromeScale : 1.0f; }
+    float ChromeGapM() const { return 0.022f * ChromeScale(); }
+    float ChromeHeightM() const { return 0.060f * ChromeScale(); }
     Pose ChromePose() const;
 };
 
@@ -75,9 +87,41 @@ struct WindowHit {
     Window* window = nullptr;
     HitZone zone = HitZone::None;
     float distance = 1e9f;
-    Vec2 uv;          // content uv (0..1, top-left origin)
-    Vec3 point;       // world hit
+    Vec2 uv;      // content uv (0..1, top-left origin)
+    Vec3 point;   // world hit
     Vec3 normal;
+};
+
+struct SnapVisual {
+    bool active = false;
+    Vec3 a, b;
+    Color color;
+    float intensity = 0;
+};
+
+struct ChromeButton {
+    HitZone zone = HitZone::None;
+    const char* icon = nullptr;
+    bool danger = false;   // subtle red hover highlight (Close / Unlink)
+    bool active = false;   // accent tint when active
+};
+
+struct ChromeItem {
+    HitZone zone = HitZone::None;
+    const char* icon = nullptr;
+    float x0 = 0, x1 = 0;  // physical meters from ChromePose() center
+    float cx = 0;
+    bool danger = false;
+    bool active = false;
+};
+
+struct ChromePillLayout {
+    float pillX0 = 0, pillX1 = 0;     // physical meters
+    float pillPanelWidthM = 0;        // pill width + anti-aliasing margin (meters)
+    float resizeLeftX1 = 0;           // -w.widthM/2 .. resizeLeftX1
+    float resizeRightX0 = 0;          // resizeRightX0 .. +w.widthM/2
+    bool hasHandle = false;
+    std::vector<ChromeItem> items;
 };
 
 class WindowManager {
@@ -87,29 +131,60 @@ class WindowManager {
     // Apply an anchor's translation and rotation without changing any relative layout.
     void FollowAnchorMove(const Window& anchor, const Pose& before);
     Window* Find(const std::string& id);
+    const Window* Find(const std::string& id) const;
     void Remove(const std::string& id);
     std::vector<std::unique_ptr<Window>>& All() { return m_windows; }
 
-    // What a point on a window's handle bar is, from its left (u = 0) to its right edge (u = 1).
-    // The close button sits on the left, mirroring the pin on the right; both stay clear of the
-    // resize corners and the handle in the middle.
-    static constexpr float kCloseLeft = 0.13f, kCloseRight = 0.27f;
-    static constexpr float kPinLeft = 0.73f, kPinRight = 0.87f;
-    static HitZone ChromeZoneAt(const Window& w, float u);
+    // Data-driven chrome pill button list & physical-meter layout.
+    std::vector<ChromeButton> ChromeButtons(const Window& w) const;
+    ChromePillLayout ComputeChromeLayout(const Window& w) const;
+    HitZone ChromeZoneAt(const Window& w, float u) const;
+
+    // Magnetic screen-to-screen cluster management & animations.
+    bool IsLinked(const Window& w) const;
+    void UnlinkWindow(Window& w);
+    std::vector<Window*> ClusterMembers(const Window& w) const;
+    // `targetCurveRadius` < 0 keeps the window's curve radius.
+    void AnimateWindowTo(Window& w, const Pose& targetPose, float targetWidthM, float durationS = 0.18f,
+                         float targetCurveRadius = -1.0f);
+    // Where `w` will settle (the active animation's target if one is running, else its current pose/width).
+    Pose SettledPose(const Window& w) const;
+    float SettledWidthM(const Window& w) const;
+    float SettledCurveRadius(const Window& w) const;
+    // The frame `members` are seen through as one display (ClusterViewFrame), from where they settle.
+    Pose ViewFrame(const std::vector<Window*>& members) const;
+    std::vector<SnapVisual> SnapVisuals() const;
+    // Magnetic screen linking on or off (the "link screens" setting). Turning it off drops every
+    // link (onSnapChange fires) and no snap preview pulls a dragged screen anywhere.
+    void SetSnapEnabled(bool enabled);
+    bool SnapEnabled() const { return m_snapEnabled; }
+    // Level snap (the "snap level" setting): a window held by the grip settles level when its tilt
+    // comes within 5 degrees, and leaves it past 7. Off: it tilts exactly as the hand does.
+    void SetLevelSnapEnabled(bool enabled) { m_levelSnapEnabled = enabled; }
+    bool LevelSnapEnabled() const { return m_levelSnapEnabled; }
+    // Scales `w`'s whole linked cluster (or `w` alone) by `k` about `pivot`: positions, widths and
+    // curve radii together, one rigid body. `k` is limited so no member leaves its width range;
+    // returns the factor applied.
+    float ScaleCluster(Window& w, float k, const Vec3& pivot);
 
     // Called from Update() when the close button is pressed; the window stays where it is (the
     // owner decides whether to hide or remove it).
     std::function<void(Window&)> onClose;
-    // Called from Update() when a move, resize or tilt of a window ends (the trigger let go).
+    // Called from Update() when the recenter button is pressed.
+    std::function<void(Window&)> onRecenter;
+    // Called from Update() when a move, resize or tilt of a window ends (the trigger/grip let go).
     std::function<void(Window&, HitZone)> onDragEnd;
+    // Called when magnetic screen cluster membership changes (snap confirm or unlink).
+    std::function<void()> onSnapChange;
 
     // Places a window in front of the head at `distance`, offset in head-yaw space.
     static Pose PlaceInFront(const Pose& head, float distance, float yawOffsetDeg = 0, float heightOffset = 0,
                              float pitchDeg = 0);
-    // `headOrientation` is used when the window is right above or below the head.
-    static Quat FaceTowards(const Vec3& position, const Vec3& target, const Quat* headOrientation = nullptr);
+    // `headOrientation` or `refUp` is used when the window is right above or below the head.
+    static Quat FaceTowards(const Vec3& position, const Vec3& target, const Quat* headOrientation = nullptr,
+                            const Vec3* refUp = nullptr);
 
-    WindowHit Raycast(const Vec3& origin, const Vec3& dir);
+    WindowHit Raycast(const Vec3& origin, const Vec3& dir) const;
 
     struct HandRay {
         bool valid = false;
@@ -124,6 +199,7 @@ class WindowManager {
         bool isHand = false;     // a tracked hand: no grip, windows move by their handle
         bool gripDown = false;
         bool gripPressed = false;
+        bool detachPressed = false;  // B/Y tap while gripping a linked screen to unlink
     };
     // Handles move/resize and routes pointers to UI windows.
     // Returns per hand the hit (for laser drawing / video pointer).
@@ -150,15 +226,28 @@ class WindowManager {
         return h;
     }
     int HapticHand() const { return m_hapticHand; }
+    float HapticStrength() const { return m_hapticStrength; }
+    float HapticDuration() const { return m_hapticDuration; }
 
    private:
     void RenderChrome(Window& w, HitZone hover);
+    void EnsureResizeCornerTextures();
     void PurgeRemoved();
-    // Applies `mover`'s move to the rest of its linked group: the dock and every pinned window.
+    void TriggerHaptic(int hand, float strength = 0.15f, float duration = 0.015f);
+    Window* ResolveGrabTarget(Window* w);
+    Pose ResizeCornerPose(const Window& w, bool left, float cornerWidthM) const;
+    // Applies `mover`'s move to the rest of its legacy dock/pinned group.
     void MoveGroup(const Window& mover, const Pose& before);
-    // With controllers the grip moves a window from anywhere on it, so an unlinked window's bar
-    // is cut down to its pin and resize edges. Hands have no grip and keep the handle.
-    bool ReducedChrome(const Window& w) const { return m_controllers && w.pinnable && !w.pinned; }
+    // Applies `mover`'s rigid delta and proportional width scale to the rest of its snapGroup cluster.
+    // A size change scales every member's curve radius too (the mover's included), so the cluster
+    // keeps one shape instead of each screen bending on its own.
+    void MoveCluster(Window& mover, const Pose& before, float widthBefore, const Window* skip = nullptr);
+    // Evaluates magnetic screen-to-screen snap preview with hysteresis and applies tactile detent pull.
+    void UpdateSnapPreview(Window& w, Pose& targetPose, float& desiredWidth, const Vec3& headPos);
+    // With controllers the grip moves any window from anywhere on it, so the center handle bar is hidden
+    // on all non-twoHands windows; tracked hands have no grip and keep the handle bar.
+    bool ReducedChrome(const Window& w) const { return m_controllers && !w.twoHands; }
+    bool HasVisibleChrome(const Window& w) const;
 
     UiRenderer* m_r = nullptr;
     SceneRenderer* m_scene = nullptr;
@@ -168,25 +257,75 @@ class WindowManager {
     std::vector<Window*> m_order;
     std::unordered_map<std::string, PointerState> m_pointers;
     std::unordered_map<std::string, HitZone> m_chromeHover;
+    RenderTarget m_resizeLeftRt;
+    RenderTarget m_resizeRightRt;
 
     struct Drag {
         Window* window = nullptr;
         int hand = -1;
         HitZone zone = HitZone::None;
         float distance = 1;
-        Vec3 offsetLocal;     // window centre relative to the grab point, in window space
+        Vec3 offsetLocal;      // window centre relative to the grab point, in window space
         float startWidth = 1;
         float startSpan = 1;
+        float unpreviewedWidthM = 1;
         float angle0 = 0, roll0 = 0;  // tilting
-        bool grip = false;    // held by the grip, not the trigger
-        bool rigid = false;   // follows the controller's aim in 6DoF, at `offset` from it
-        bool group = false;   // a linked window's handle: the whole group moves with it
+        bool grip = false;     // held by the grip, not the trigger
+        bool rigid = false;    // follows the controller's aim in 6DoF, at `offset` from it
+        bool group = false;    // legacy dock/pinned group move
+        bool cluster = false;  // linked video snapGroup cluster move
+        bool rollSnapped = true;
+        Pose pivot;            // a linked cluster's corner resize scales about its middle (ViewFrame)
         Pose offset;
+        std::vector<Window*> detachIgnore;
     } m_drag;
+
+    struct SnapPreviewState {
+        bool active = false;
+        Window* target = nullptr;
+        SnapEdge edge = SnapEdge::None;
+        Pose snappedPose;
+        float snappedWidthM = 1.0f;
+        float snappedCurveRadius = 0.0f;
+        Vec3 seamA, seamB;
+    } m_snapPreview;
+
+    struct PullApartState {
+        Window* anchor = nullptr;
+        Window* pullWindow = nullptr;
+        int hand = -1;
+        Pose aimOffset;
+        Pose clusterRelPose;
+        Vec3 seamA, seamB;
+        float pullDist = 0.0f;
+        bool hapticWarned = false;
+    } m_pullApart;
+
+    struct WindowAnim {
+        Window* window = nullptr;
+        Pose startPose, targetPose;
+        float startWidth = 1.0f, targetWidth = 1.0f;
+        float startRadius = 0.0f, targetRadius = 0.0f;
+        float elapsed = 0.0f;
+        float duration = 0.18f;
+    };
+    std::vector<WindowAnim> m_anims;
+
+    Vec3 m_snapFlashA, m_snapFlashB;
+    Color m_snapFlashColor;
+    float m_snapFlashTimer = 0.0f;
+    float m_snapFlashDuration = 0.35f;
+    float m_snapVisualTime = 0.0f;
+
+    int m_nextSnapGroup = 1;
+    bool m_snapEnabled = true;
+    bool m_levelSnapEnabled = true;
     bool m_gripGrabbed[2] = {false, false};
     bool m_controllers = false;  // a controller is pointing (not only tracked hands)
     bool m_hapticPending = false;
     int m_hapticHand = 1;
+    float m_hapticStrength = 0.15f;
+    float m_hapticDuration = 0.015f;
     int m_pressHand = -1;  // the hand whose press on a UI window is still held (it owns the pointer)
 };
 

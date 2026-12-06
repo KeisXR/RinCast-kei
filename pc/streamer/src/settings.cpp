@@ -57,6 +57,7 @@ json Settings::ToJson(bool forUi) const {
         {"desktopFps", desktopFps},
         {"streamAudio", streamAudio},
         {"micPassthrough", micPassthrough},
+        {"micNoiseSuppression", micNoiseSuppression},
         {"switchDefaultAudio", switchDefaultAudio},
         {"playOnPcToo", playOnPcToo},
         {"audioDevices", audioDevices},
@@ -102,6 +103,7 @@ void Settings::FromJson(const json& j) {
     get("desktopFps", desktopFps);
     get("streamAudio", streamAudio);
     get("micPassthrough", micPassthrough);
+    get("micNoiseSuppression", micNoiseSuppression);
     get("switchDefaultAudio", switchDefaultAudio);
     get("playOnPcToo", playOnPcToo);
     get("audioDevices", audioDevices);

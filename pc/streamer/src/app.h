@@ -56,6 +56,8 @@ class App {
     void OnVrStateChanged(const std::string& state, const std::string& producer, const std::string& app);
     // The monitors' layout or a mode changed (Windows: WM_DISPLAYCHANGE, debounced in main.cpp).
     void OnDisplayChanged();
+    // A physical mouse or touchpad moved or clicked on this PC (Windows: WM_INPUT).
+    void OnPhysicalMouseActivity();
 
     // UI bridge. The sink posts JSON to the web UI (marshalled to the UI thread).
     using UiSink = std::function<void(const std::string& json)>;

@@ -14,7 +14,7 @@ namespace rv {
 // around the dock wherever the dock is placed next time: in front of the user on connecting,
 // facing whichever way they face, or after recentering.
 inline void CaptureMonitorLayout(MonitorLayout& out, const Pose& dock, const Pose& monitor, float widthM,
-                                 float curveRadius) {
+                                 float curveRadius, int snapGroup = 0) {
     const Pose rel = dock.Inverse() * monitor;
     const Quat q = Normalize(rel.orientation);
     out.hasLayout = true;
@@ -27,6 +27,7 @@ inline void CaptureMonitorLayout(MonitorLayout& out, const Pose& dock, const Pos
     out.orientation[1] = q.y;
     out.orientation[2] = q.z;
     out.orientation[3] = q.w;
+    out.snapGroup = snapGroup > 0 ? snapGroup : 0;
 }
 
 // Where a saved monitor goes for the dock at `dock`.

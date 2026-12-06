@@ -10,7 +10,18 @@ bool LaserSleep::Update(bool enabled, bool valid, const Vec3& origin, const Vec3
         return false;
     }
     const Vec3 d = Normalize(dir);
-    bool moved = !m_have || input || holding;
+    if (!m_have) {
+        m_origin = origin;
+        m_dir = d;
+        m_have = true;
+        // ForceSleep may have put the laser to sleep before the first Update; anchor without
+        // waking unless there is active input or a hold.
+        if (m_asleep && !input && !holding) return true;
+        m_idle = 0;
+        m_asleep = false;
+        return false;
+    }
+    bool moved = input || holding;
     if (!moved) {
         // Against where it came to rest, not the last frame: a slow, steady turn adds up and
         // wakes it, the shake of a hand held still doesn't.
@@ -20,13 +31,19 @@ bool LaserSleep::Update(bool enabled, bool valid, const Vec3& origin, const Vec3
     if (moved) {
         m_origin = origin;
         m_dir = d;
-        m_have = true;
         m_idle = 0;
         m_asleep = false;
         return false;
     }
     m_idle += dt;
     if (m_idle >= kSleepAfterS) m_asleep = true;
+    return m_asleep;
+}
+
+bool LaserSleep::ForceSleep(bool enabled, bool holding) {
+    if (!enabled || holding) return m_asleep;
+    m_asleep = true;
+    m_idle = kSleepAfterS;
     return m_asleep;
 }
 
