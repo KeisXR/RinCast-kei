@@ -851,8 +851,6 @@ bool PageDesktop(Ui& ui, const Rect& body) {
     ButtonRow b{l.x, l.y};
     if (b.Add(ui, "arrange", Tr("btn.recenter"))) app.Recenter();
     l.y += 64;
-    changed |= CheckRow(ui, l, "pin-default", Tr("desktop.pinDefault"), s.pinWindowsByDefault, Tr("desktop.pinDefaultHint"));
-    l.y += 8;
     changed |= CheckRow(ui, l, "screen-linking", Tr("desktop.linking"), s.screenLinking, Tr("desktop.linkingHint"));
     l.y += 8;
     changed |= CheckRow(ui, l, "level-snap", Tr("desktop.levelSnap"), s.levelSnap, Tr("desktop.levelSnapHint"));
@@ -1159,7 +1157,9 @@ void PageAccount(Ui& ui, const Rect& body) {
 void PageHelp(Ui& ui, const Rect& body) {
     App& app = *g_app;
     UiRenderer& R = ui.R();
-    Column l{body.x, body.y, body.w};
+    static float contentBottom = 0;
+    const float scroll = ui.BeginScroll("help", body, std::max(0.f, contentBottom - body.y), false);
+    Column l{body.x, body.y - scroll, body.w};
     Section(ui, l, Tr("help.section"));
     struct Line {
         const char* input;
@@ -1167,17 +1167,18 @@ void PageHelp(Ui& ui, const Rect& body) {
     };
     // With menuSwitchesMode the left menu twice switches sides, and the menu is A and B held.
     const bool switching = app.Settings().menuSwitchesMode;
-    const Line lines[] = {{"help.input1", "help.action1"},
-                          {"help.input2", "help.action2"},
-                          {"help.input3", "help.action3"},
-                          {"help.input4", "help.action4"},
-                          {"help.inputBack", "help.actionBack"},
-                          {"help.input5", "help.action5"},
-                          {"help.input6", "help.action6"},
-                          {"help.input7", "help.action7"},
-                          {switching ? "help.input8Switch" : "help.input8", "help.action8"},
-                          {switching ? "help.input9" : nullptr, "help.action9"}};
-    for (const Line& line : lines) {
+    const Line helpLines[] = {{"help.input1", "help.action1"},
+                              {"help.input2", "help.action2"},
+                              {"help.input3", "help.action3"},
+                              {"help.input4", "help.action4"},
+                              {"help.inputBack", "help.actionBack"},
+                              {"help.input5", "help.action5"},
+                              {"help.input6", "help.action6"},
+                              {"help.input7", "help.action7"},
+                              {"help.inputKeyboard", "help.actionKeyboard"},
+                              {switching ? "help.input8Switch" : "help.input8", "help.action8"},
+                              {switching ? "help.input9" : nullptr, "help.action9"}};
+    for (const Line& line : helpLines) {
         if (!line.input) continue;
         ui.Divider(l.x, l.y, l.w);
         R.Text(Tr(line.action), l.x, l.y + 10, 21, kText);
@@ -1199,6 +1200,8 @@ void PageHelp(Ui& ui, const Rect& body) {
         R.Text(std::string("'") + t.title + "' by Scott Buckley - released under CC-BY 4.0. www.scottbuckley.com.au", l.x, l.y, 18, kMuted);
         l.y += 26;
     }
+    contentBottom = l.y + scroll;
+    ui.EndScroll();
 }
 
 void BuildMain(Ui& ui, const Rect& r) {
@@ -1711,7 +1714,7 @@ void Build(App& app, WindowManager& wm) {
     g_app = &app;
     auto make = [&](const char* id, int w, int h, float widthM, bool resizable,
                     std::function<void(Ui&, const Rect&)> build) {
-        Window* win = wm.Create(id, WindowKind::Ui, app.Settings().pinWindowsByDefault);
+        Window* win = wm.Create(id, WindowKind::Ui, false);
         win->canvasW = w;
         win->canvasH = h;
         win->widthM = widthM;
@@ -1727,7 +1730,6 @@ void Build(App& app, WindowManager& wm) {
     // 0.84 m for every 1000 px, as it was before it had more buttons.
     Window* dock = make("dock", kDockCanvasW, kDockCanvasH, 0.84f * kDockCanvasW / 1000.f, false, BuildDock);
     dock->showChrome = true;
-    dock->movementAnchor = true;
     // Opens above the dock (App::UpdateDockPopup places and sizes it). Gripping it moves the dock.
     Window* popup = make("dock-popup", 560, 360, 0.47f, false, BuildDockPopup);
     popup->showChrome = false;

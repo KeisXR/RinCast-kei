@@ -285,6 +285,13 @@ bool XrContext::CreateSession(bool preferStage) {
     rs.poseInReferenceSpace = {};
     rs.poseInReferenceSpace.orientation.w = 1;
     XR_CHECK(xrCreateReferenceSpace(m_session, &rs, &m_viewSpace));
+    {
+        XrReferenceSpaceCreateInfo ls{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+        ls.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+        ls.poseInReferenceSpace = {};
+        ls.poseInReferenceSpace.orientation.w = 1;
+        if (XR_FAILED(xrCreateReferenceSpace(m_session, &ls, &m_localSpace))) m_localSpace = XR_NULL_HANDLE;
+    }
 
     // Eye swapchains.
     uint32_t viewCount = 0;
@@ -387,6 +394,7 @@ bool XrContext::CreateAppSpace() {
     }
     m_appSpace = space;
     m_appSpaceType = rs.referenceSpaceType;
+    m_haveLocalInApp = false;
     RC_LOGI("App space: %s", m_appSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE ? "stage" : m_appSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT ? "local floor" : "local");
     return true;
 }
@@ -409,6 +417,7 @@ void XrContext::Shutdown() {
     if (m_passthrough) GetProc<PFN_xrDestroyPassthroughFB>(m_instance, "xrDestroyPassthroughFB")(m_passthrough);
     if (m_appSpace) xrDestroySpace(m_appSpace);
     if (m_viewSpace) xrDestroySpace(m_viewSpace);
+    if (m_localSpace) xrDestroySpace(m_localSpace);
     if (m_session) xrDestroySession(m_session);
     if (m_instance) xrDestroyInstance(m_instance);
     if (m_display != EGL_NO_DISPLAY) {
@@ -475,7 +484,10 @@ bool XrContext::PollEvents() {
                 const XrVector3f& p = e->poseInPreviousSpace.position;
                 RC_LOGI("Reference space %d moved by %.2f m (recentered)%s", int(e->referenceSpaceType),
                         std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z), e->referenceSpaceType == m_appSpaceType ? ", SteamVR's too" : "");
-                m_spaceGeneration++;
+                m_recenterGeneration++;
+                if (e->changeTime > 0 && e->changeTime > m_recenterChangeTime) m_recenterChangeTime = e->changeTime;
+                m_lastRecenterEventNs = rc::NowNs();
+                m_haveLocalInApp = false;
                 break;
             }
             case XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB: {
@@ -635,6 +647,30 @@ bool XrContext::BeginFrame(FrameState& frame) {
     }
     frame.headValid = LocateSpace(m_viewSpace, fs.predictedDisplayTime, frame.head);
     if (!frame.headValid) frame.head = {frame.eyes[0].pose.orientation, (frame.eyes[0].pose.position + frame.eyes[1].pose.position) * 0.5f};
+    if (m_localSpace != XR_NULL_HANDLE && m_appSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE) {
+        XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+        std::lock_guard lock(m_spaceMutex);
+        if (m_appSpace && XR_SUCCEEDED(xrLocateSpace(m_localSpace, m_appSpace, fs.predictedDisplayTime, &loc)) &&
+            (loc.locationFlags & (XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) ==
+                (XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+            const Pose cur = ToPose(loc.pose);
+            if (m_haveLocalInApp) {
+                const float posJump = Length(cur.position - m_lastLocalInApp.position);
+                const Quat& prev = m_lastLocalInApp.orientation;
+                const float qDot = std::fabs(cur.orientation.x * prev.x + cur.orientation.y * prev.y +
+                                             cur.orientation.z * prev.z + cur.orientation.w * prev.w);
+                const int64_t nowNs = rc::NowNs();
+                if ((posJump > 0.12f || qDot < 0.9945f) && nowNs - m_lastRecenterEventNs > 500'000'000LL) {
+                    RC_LOGI("LOCAL space shifted inside STAGE (%.2f m) without event; triggering recenter", posJump);
+                    m_recenterGeneration++;
+                    m_recenterChangeTime = 0;
+                    m_lastRecenterEventNs = nowNs;
+                }
+            }
+            m_lastLocalInApp = cur;
+            m_haveLocalInApp = true;
+        }
+    }
     return true;
 }
 

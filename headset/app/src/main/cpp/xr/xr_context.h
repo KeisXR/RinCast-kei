@@ -134,6 +134,8 @@ class XrContext {
     bool HandTracking() const { return m_handTracking; }
     // Recentering / boundary changes: incremented whenever the app space moves.
     int SpaceGeneration() const { return m_spaceGeneration; }
+    int RecenterGeneration() const { return m_recenterGeneration; }
+    XrTime RecenterChangeTime() const { return m_recenterChangeTime; }
     int64_t ToMonotonicNs(XrTime t) const;
     XrTime FromMonotonicNs(int64_t ns) const;
     bool HeadsetMounted() const { return m_mounted; }
@@ -159,10 +161,16 @@ class XrContext {
     XrReferenceSpaceType m_appSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     bool m_preferStage = false;
     XrSpace m_viewSpace = XR_NULL_HANDLE;
+    XrSpace m_localSpace = XR_NULL_HANDLE;
     XrSessionState m_state = XR_SESSION_STATE_UNKNOWN;
     bool m_running = false;
     bool m_mounted = true;
     int m_spaceGeneration = 0;
+    int m_recenterGeneration = 0;
+    XrTime m_recenterChangeTime = 0;
+    int64_t m_lastRecenterEventNs = 0;
+    bool m_haveLocalInApp = false;
+    Pose m_lastLocalInApp;
     std::vector<std::string> m_extensions;
     std::string m_runtimeName;
     uint32_t m_recommendedWidth = 0, m_recommendedHeight = 0;

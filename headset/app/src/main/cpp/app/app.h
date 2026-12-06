@@ -298,6 +298,8 @@ class App {
     StreamClient* HostClient(int hostIndex);
     const StreamClient* HostClient(int hostIndex) const;
     void UpdateDockPopup();
+    void SummonDock(int hand = -1);
+    static Pose DefaultLayoutAnchor(const Pose& head);
     std::string PcKey() const;
     std::map<std::string, MonitorLayout>& SavedMonitors() { return m_settings.monitorLayouts[PcKey()]; }
     Window* MonitorWindow(const std::string& hostKey, const std::string& monitorId);
@@ -363,7 +365,11 @@ class App {
     float m_time = 0;
     int64_t m_lastFrameNs = 0;
     Pose m_head;
+    bool m_haveHead = false;
     int m_spaceGeneration = 0;
+    int m_recenterGeneration = 0;
+    Pose m_layoutAnchor;
+    bool m_haveLayoutAnchor = false;
 
     // Network -> main thread
     std::mutex m_netMutex;
@@ -403,6 +409,7 @@ class App {
     float m_storageNoticeAt = 0;      // app time to check storage once at (0/-1: done or n/a)
     bool m_requestedStorage = false;  // asked for the storage permission this session
     float m_abHeld = 0;
+    float m_xyHeld = 0;     // X+Y on left hand, for the keyboard
     float m_gripsHeld = 0;  // both grips, for the keyboard
     float m_sticksHeld = 0;  // both thumbsticks held in, for the performance overlay
     std::string m_spokenProblem;
@@ -602,6 +609,7 @@ class App {
     uint32_t m_pointerSeq = 0;
     LaserSleep m_laserSleep[2];  // a resting laser leaves the PC's own mouse alone
     ButtonTaps m_backForwardTaps;  // X (left) / A (right) tap: back / forward
+    EmptySpaceClick m_emptySpaceClick;
     // A PC mouse button held by a laser: that hand keeps the mouse, across monitors of that host
     // and past their edges, until it lets go.
     int m_dragHand = -1, m_dragSlot = -1;

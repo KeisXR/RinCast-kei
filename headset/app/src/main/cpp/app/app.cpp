@@ -501,6 +501,8 @@ void App::DisconnectNow() {
     m_lastClipboardHost = -1;
     m_autoCompanionUntil = 0;
     m_dockPopup = DockPopup::None;
+    m_haveLayoutAnchor = false;
+    m_emptySpaceClick.Reset();
     EnterMode(Mode::Home);
 }
 
@@ -676,9 +678,33 @@ void App::ExitVr(bool byUser) {
     EnterMode(Mode::Desktop);
 }
 
+Pose App::DefaultLayoutAnchor(const Pose& head) {
+    return WindowManager::PlaceInFront(head, 0.9f, 0, -0.50f, 0);
+}
+
 // Brings the currently shown screens (keeping linked clusters and relative arrangement intact)
-// right in front of the user's current gaze, with the dock tucked underneath.
+// right in front of the user's current gaze, along with the dock and auxiliary panels.
 void App::Recenter() {
+    m_windows.CancelDrag();
+    m_layoutAnchor = DefaultLayoutAnchor(m_head);
+    m_haveLayoutAnchor = true;
+
+    auto placePanel = [&](const char* id, const Pose& target, bool animate) {
+        Window* pw = m_windows.Find(id);
+        if (!pw) return;
+        m_placed.insert(id);
+        if (animate && pw->visible) m_windows.AnimateWindowTo(*pw, target, pw->widthM, 0.20f);
+        else pw->pose = target;
+    };
+    if (Window* kb = m_windows.Find("keyboard")) kb->roll = 0;
+    placePanel("dock", m_layoutAnchor, true);
+    placePanel("home", WindowManager::PlaceInFront(m_head, 1.3f, 0, -0.05f), false);
+    placePanel("keyboard", m_keyboard.PlaceInFront(m_head), true);
+    placePanel("stats", WindowManager::PlaceInFront(m_head, 1.1f, 38.f, 0.18f, 0), true);
+    placePanel("notices", WindowManager::PlaceInFront(m_head, 1.0f, 0, 0.40f, 0), false);
+    placePanel("launch", WindowManager::PlaceInFront(m_head, 1.0f, 0, -0.18f, 0), false);
+    placePanel("vr-overlay", WindowManager::PlaceInFront(m_head, 0.95f, 0, -0.12f, 0), true);
+
     std::vector<Window*> shown;
     for (auto& [slot, d] : m_desktopStreams) {
         Window* w = m_windows.Find(MonitorWindowId(slot));
@@ -687,51 +713,53 @@ void App::Recenter() {
     }
     if (!m_monitorsLaidOut || shown.empty()) {
         LayoutMonitors(true);
-        LayoutHome(true);
         return;
     }
     // The screens' middle, seen as one display (two linked ones: their seam), comes straight ahead.
     const Pose groupFrame = m_windows.ViewFrame(shown);
+    if (!std::isfinite(groupFrame.position.x) || !std::isfinite(groupFrame.position.y) ||
+        !std::isfinite(groupFrame.position.z)) {
+        LayoutMonitors(true);
+        return;
+    }
     const Pose targetCenter = WindowManager::PlaceInFront(m_head, m_settings.screenDistance, 0, 0.04f);
     const Pose delta = targetCenter * groupFrame.Inverse();
-    Window* dock = m_windows.Find("dock");
-    const Pose dockTarget = WindowManager::PlaceInFront(m_head, 0.9f, 0, -0.50f, 0);
-    if (dock) {
-        m_windows.AnimateWindowTo(*dock, dockTarget, dock->widthM, 0.20f);
-        m_placed.insert("dock");
-    }
     for (auto& [slot, d] : m_desktopStreams) {
         Window* w = m_windows.Find(MonitorWindowId(slot));
-        if (!w || !w->visible) continue;
+        if (!w) continue;
         const Pose targetPose = delta * m_windows.SettledPose(*w);
         const float width = m_windows.SettledWidthM(*w), radius = m_windows.SettledCurveRadius(*w);
-        m_windows.AnimateWindowTo(*w, targetPose, width, 0.20f, radius);
-        if (dock && !d.hostKey.empty() && !d.monitorId.empty())
-            CaptureMonitorLayout(m_settings.monitorLayouts[d.hostKey][d.monitorId], dockTarget, targetPose, width,
+        if (w->visible) m_windows.AnimateWindowTo(*w, targetPose, width, 0.20f, radius);
+        else w->pose = targetPose;
+        if (!d.hostKey.empty() && !d.monitorId.empty())
+            CaptureMonitorLayout(m_settings.monitorLayouts[d.hostKey][d.monitorId], m_layoutAnchor, targetPose, width,
                                  radius, w->snapGroup);
     }
+    for (auto& [key, p] : m_monitorPlacements) p.pose = delta * p.pose;
     SaveSettings();
-    LayoutHome(true);
 }
 
 void App::RecenterWindow(Window& w) {
     auto members = m_windows.ClusterMembers(w);
     if (members.empty()) return;
+    if (!m_haveLayoutAnchor) {
+        m_layoutAnchor = DefaultLayoutAnchor(m_head);
+        m_haveLayoutAnchor = true;
+    }
     const Pose targetAnchor = WindowManager::PlaceInFront(m_head, m_settings.screenDistance, 0, 0.02f);
     // A linked cluster is recentered as one display: the middle of it (for two screens, the seam)
     // comes straight ahead, facing the user, rather than the screen whose button was pressed.
     const Pose delta = targetAnchor * m_windows.ViewFrame(members).Inverse();
-    Window* dock = m_windows.Find("dock");
     for (Window* m : members) {
         const Pose targetPose = delta * m_windows.SettledPose(*m);
         const float width = m_windows.SettledWidthM(*m), radius = m_windows.SettledCurveRadius(*m);
         m_windows.AnimateWindowTo(*m, targetPose, width, 0.20f, radius);
         uint16_t slot = 0;
-        if (dock && ParseMonitorWindowId(m->id, slot)) {
+        if (ParseMonitorWindowId(m->id, slot)) {
             if (auto it = m_desktopStreams.find(slot);
                 it != m_desktopStreams.end() && !it->second.hostKey.empty() && !it->second.monitorId.empty()) {
                 CaptureMonitorLayout(m_settings.monitorLayouts[it->second.hostKey][it->second.monitorId],
-                                     m_windows.SettledPose(*dock), targetPose, width, radius, m->snapGroup);
+                                     m_layoutAnchor, targetPose, width, radius, m->snapGroup);
             }
         }
     }
@@ -776,6 +804,7 @@ void App::FollowSpaceChange(const Pose& before, const Pose& after) {
     // aren't streaming now: they're all in the old space's coordinates.
     for (auto& w : m_windows.All()) w->pose = delta * w->pose;
     for (auto& [key, p] : m_monitorPlacements) p.pose = delta * p.pose;
+    if (m_haveLayoutAnchor) m_layoutAnchor = delta * m_layoutAnchor;
 }
 
 // What tells a monitor apart across reconnections. Not the stream id: that is its place in the
@@ -815,7 +844,7 @@ void App::PlaceMonitors() {
         if (!w) continue;
         auto it = m_monitorPlacements.find(MonitorKey(d));
         if (it == m_monitorPlacements.end()) {
-            w->pinned = m_settings.pinWindowsByDefault;  // (the window may have shown another monitor)
+            w->pinned = false;
             fresh.push_back(w);
             continue;
         }
@@ -823,7 +852,7 @@ void App::PlaceMonitors() {
         w->pose = p.pose;
         // Turned on its side since: as tall as it was wide.
         w->widthM = (w->aspect > 1.f) == (p.aspect > 1.f) ? p.widthM : p.widthM * p.aspect;
-        w->pinned = p.pinned;
+        w->pinned = false;
         shape(*w);
         if (w->curveRadius > 0 && p.curveRadius > 0) w->curveRadius = p.curveRadius;
         const Vec3 to = w->pose.position - m_head.position;
@@ -1003,20 +1032,21 @@ void App::ToggleWindow(const std::string& id, bool show) {
     Window* w = m_windows.Find(id);
     if (!w) return;
     if (show && !w->visible) {
-        const Pose before = w->pose;
-        // Re-open in front of the user if it's far behind them.
-        const Vec3 toWin = Normalize(w->pose.position - m_head.position);
-        // Transient panels always open where the user is looking; the dock, stats and
-        // overlays keep their own slot so they never stack on top of each other.
+        // Re-open in front of the user if it's far behind them or drifted away.
+        const Vec3 deltaPos = w->pose.position - m_head.position;
+        const float dist = Length(deltaPos);
+        const bool badPos = dist < 0.05f || dist > 3.0f;
+        const Vec3 toWin = badPos ? Vec3{0, 0, 1} : deltaPos * (1.f / dist);
+        // Transient panels always open where the user is looking; the dock and stats keep
+        // their own slot while nearby in view so they never stack on top of each other.
         const bool transient = id == "home" || id == "keyboard" || id == "vr-overlay" || id == "notices" || id == "launch";
-        const bool followsDock = w->pinnable && w->pinned;
-        if ((transient && !followsDock) || !m_placed.count(id) || (!followsDock && Dot(toWin, m_head.Forward()) < 0.3f)) {
+        if (transient || !m_placed.count(id) || badPos || Dot(toWin, m_head.Forward()) < 0.3f) {
             if (id == "keyboard") {
                 w->roll = 0;
                 w->pose = m_keyboard.PlaceInFront(m_head);
             }
             else if (id == "dock")
-                w->pose = WindowManager::PlaceInFront(m_head, 0.9f, 0, -0.50f, 0);
+                w->pose = DefaultLayoutAnchor(m_head);
             else if (id == "stats")
                 w->pose = WindowManager::PlaceInFront(m_head, 1.1f, 38.f, 0.18f, 0);
             else if (id == "notices")
@@ -1029,7 +1059,6 @@ void App::ToggleWindow(const std::string& id, bool show) {
                 w->pose = WindowManager::PlaceInFront(m_head, 1.3f, 0, -0.05f, 0);
             m_placed.insert(id);
             w->appear = 0;
-            m_windows.FollowAnchorMove(*w, before);
         }
     }
     w->visible = show;
@@ -1354,15 +1383,17 @@ void App::StartDesktopStreams(int hostIndex) {
 }
 
 void App::CaptureMonitorLayouts(bool save) {
-    Window* dock = m_windows.Find("dock");
-    if (!dock || !m_monitorsLaidOut) return;
-    const Pose dockPose = m_windows.SettledPose(*dock);
+    if (!m_monitorsLaidOut) return;
+    if (!m_haveLayoutAnchor) {
+        m_layoutAnchor = DefaultLayoutAnchor(m_head);
+        m_haveLayoutAnchor = true;
+    }
     bool any = false;
     for (auto& [slot, d] : m_desktopStreams) {
         Window* w = m_windows.Find(MonitorWindowId(slot));
         const std::string placedKey = d.hostKey + "/" + d.monitorId;
         if (!w || d.hostKey.empty() || d.monitorId.empty() || !m_placedMonitors.count(placedKey)) continue;
-        CaptureMonitorLayout(m_settings.monitorLayouts[d.hostKey][d.monitorId], dockPose, m_windows.SettledPose(*w),
+        CaptureMonitorLayout(m_settings.monitorLayouts[d.hostKey][d.monitorId], m_layoutAnchor, m_windows.SettledPose(*w),
                              m_windows.SettledWidthM(*w), m_windows.SettledCurveRadius(*w), w->snapGroup);
         any = true;
     }
@@ -1370,8 +1401,8 @@ void App::CaptureMonitorLayouts(bool save) {
 }
 
 void App::OnWindowDragEnd(Window& w) {
-    // A monitor moved or resized, or the dock that the arrangement is kept around.
-    if (w.id == "dock" || w.id.rfind("monitor-", 0) == 0) CaptureMonitorLayouts(true);
+    // A monitor moved or resized (the dock moves independently of monitors).
+    if (w.id.rfind("monitor-", 0) == 0) CaptureMonitorLayouts(true);
 }
 
 void App::OnWindowClose(Window& w) {
@@ -1444,6 +1475,32 @@ void App::UpdateDockPopup() {
     popup->visible = true;
 }
 
+void App::SummonDock(int hand) {
+    if (m_mode != Mode::Desktop) return;
+    Window* dock = m_windows.Find("dock");
+    if (!dock) return;
+    const Pose target = DefaultLayoutAnchor(m_head);
+    const Vec3 toDock = dock->pose.position - m_head.position;
+    const float dist = Length(toDock);
+    const bool inView = m_placed.count("dock") && dist > 0.1f && dist < 3.0f &&
+                        Dot(toDock * (1.f / dist), m_head.Forward()) >= 0.55f;
+    if (!dock->visible) {
+        if (!inView) {
+            dock->pose = target;
+            m_placed.insert("dock");
+        }
+        dock->appear = 0;
+        dock->visible = true;
+    } else if (!inView) {
+        m_windows.AnimateWindowTo(*dock, target, dock->widthM, 0.20f);
+        m_placed.insert("dock");
+    } else {
+        return;
+    }
+    if (hand >= 0 && m_settings.haptics) m_input.Vibrate(hand, 0.2f, 0.015f);
+    if (m_settings.uiSounds) Platform::PlaySound(Platform::Sound::Click);
+}
+
 // ---------------------------------------------------------------------------
 // Modes
 // ---------------------------------------------------------------------------
@@ -1454,6 +1511,7 @@ void App::EnterMode(Mode m) {
     const Mode prev = m_mode;
     m_mode = m;
     m_modeTime = 0;
+    m_emptySpaceClick.Reset();
     ApplyPerformanceLevels();
     switch (m) {
         case Mode::Home:
@@ -2306,7 +2364,7 @@ void App::ConfigureDesktopStreams(int hostIndex, const json& streams) {
         if (swappedMonitor) m_placedMonitors.erase(old->second.hostKey + "/" + old->second.monitorId);
         const std::string windowId = MonitorWindowId(slot);
         Window* existing = m_windows.Find(windowId);
-        Window* w = existing ? existing : m_windows.Create(windowId, WindowKind::Video, m_settings.pinWindowsByDefault);
+        Window* w = existing ? existing : m_windows.Create(windowId, WindowKind::Video, false);
         w->closable = true;
         const float aspect = float(d.height) / float(std::max(1, d.width));
         if (existing && !swappedMonitor && std::fabs(existing->aspect - aspect) > 1e-3f) {
@@ -2421,21 +2479,17 @@ void App::LayoutHome(bool force) {
 }
 
 void App::LayoutMonitors(bool force) {
-    Window* dock = m_windows.Find("dock");
-    // The head the default arc is around: the user's, when everything is placed anew. A monitor
-    // shown later goes where it would have been then, around the dock where it is now (the
-    // inverse of how the dock is placed, PlaceInFront(head, 0.9, 0, -0.5)).
-    Pose head = m_head;
-    if (force) {
-        if (dock) {
-            dock->pose = WindowManager::PlaceInFront(m_head, 0.9f, 0, -0.50f, 0);
-            m_placed.insert("dock");
-        }
-        m_placedMonitors.clear();
-    } else if (dock && m_placed.count("dock")) {
-        head = {dock->pose.orientation, dock->pose.Transform({0, 0, 0.9f}) + Vec3{0, 0.5f, 0}};
+    if (force || !m_haveLayoutAnchor) {
+        m_layoutAnchor = DefaultLayoutAnchor(m_head);
+        m_haveLayoutAnchor = true;
     }
+    if (force) m_placedMonitors.clear();
     if (m_desktopStreams.empty()) return;
+    // The head the default arc is around: the user's, when everything is placed anew. A monitor
+    // shown later goes where it would have been then, around the layout anchor (the inverse of
+    // DefaultLayoutAnchor).
+    const Pose head = force ? m_head
+                            : Pose{m_layoutAnchor.orientation, m_layoutAnchor.Transform({0, 0, 0.9f}) + Vec3{0, 0.5f, 0}};
 
     const float distance = m_settings.screenDistance;
     const float width = 1.45f * distance / 1.35f;
@@ -2453,17 +2507,16 @@ void App::LayoutMonitors(bool force) {
             anyPlaced = true;
             continue;
         }
-        if (const auto pit = m_monitorPlacements.find(MonitorKey(d)); pit != m_monitorPlacements.end())
-            w->pinned = pit->second.pinned;
+        w->pinned = false;
         const MonitorLayout* layout = nullptr;
-        if (dock && !d.hostKey.empty() && !d.monitorId.empty()) {
+        if (!d.hostKey.empty() && !d.monitorId.empty()) {
             if (const auto pc = m_settings.monitorLayouts.find(d.hostKey); pc != m_settings.monitorLayouts.end())
                 if (const auto it = pc->second.find(d.monitorId); it != pc->second.end() && it->second.hasLayout)
                     layout = &it->second;
         }
         if (layout) {
-            // Where it was left, around the dock; flat or curved as the setting is now.
-            w->pose = RestoreMonitorPose(*layout, dock->pose);
+            // Where it was left, around the layout anchor; flat or curved as the setting is now.
+            w->pose = RestoreMonitorPose(*layout, m_layoutAnchor);
             w->widthM = std::clamp(layout->widthM, w->minWidthM, w->maxWidthM);
             w->curveRadius = curve > 0 ? (layout->curveRadius > 0 ? layout->curveRadius : curve) : 0.f;
             w->snapGroup = m_settings.screenLinking ? layout->snapGroup : 0;
@@ -2591,15 +2644,25 @@ void App::Frame() {
     const int64_t wokeNs = rc::NowNs();
     g_lastFrame = frame;
     g_haveFrame = true;
-    const bool firstFrame = m_head.position.y == 0 && m_head.position.x == 0;
-    m_head = frame.head;
+    const bool firstFrame = !m_haveHead;
     const Pose headBefore = m_head;  // in the space before a change, for FollowSpaceChange
+    m_head = frame.head;
+    m_haveHead = true;
     if (firstFrame) LayoutHome(true);
     if (m_xr.SpaceGeneration() != m_spaceGeneration) {
         m_spaceGeneration = m_xr.SpaceGeneration();
         // With nothing placed yet there's no arrangement to keep.
         if (firstFrame) Recenter();
         else FollowSpaceChange(headBefore, m_head);
+    }
+    if (m_xr.RecenterGeneration() != m_recenterGeneration) {
+        const XrTime changeAt = m_xr.RecenterChangeTime();
+        const bool waitingForChange = changeAt > 0 && frame.predictedDisplayTime < changeAt &&
+                                      (changeAt - frame.predictedDisplayTime) < 1'000'000'000LL;
+        if (!waitingForChange) {
+            m_recenterGeneration = m_xr.RecenterGeneration();
+            Recenter();
+        }
     }
 
     m_input.Update(frame.predictedDisplayTime);
@@ -2939,8 +3002,10 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         if (before < 0.5f && m_gripsHeld >= 0.5f && m_mode == Mode::Desktop) ToggleWindow("keyboard", !IsVisible("keyboard"));
     }
     // X (left) or A (right) tapped on its own: the PC's back or forward button, used below.
+    // Holding X or A on its own toggles the keyboard in Desktop mode.
     // Grip stays free for grabbing screens (feat/window-free-placement).
     bool backForwardTapped[2];
+    bool keyboardHold[2];
     {
         bool pressed[2], chorded[2], usable[2];
         for (int h = 0; h < 2; h++) {
@@ -2949,7 +3014,24 @@ void App::UpdateInput(const FrameState& frame, float dt) {
             chorded[h] = in.secondary;
             usable[h] = in.active && !in.isHand;
         }
-        m_backForwardTaps.Update(pressed, chorded, usable, dt, backForwardTapped);
+        m_backForwardTaps.Update(pressed, chorded, usable, dt, backForwardTapped, keyboardHold);
+    }
+    // Left X + Y held, or X / A long-pressed on its own: toggle the virtual keyboard.
+    {
+        const HandInput& left = m_input.Hand(0);
+        const bool xyHeld = left.active && !left.isHand && left.primary && left.secondary &&
+                            !m_windows.Dragging() && !m_windows.GripGrabbed(0);
+        const float before = m_xyHeld;
+        m_xyHeld = xyHeld ? m_xyHeld + dt : 0.f;
+        int kbHand = -1;
+        if (before < 0.45f && m_xyHeld >= 0.45f) kbHand = 0;
+        else if (keyboardHold[1] && !m_windows.Dragging() && !m_windows.GripGrabbed(1)) kbHand = 1;
+        else if (keyboardHold[0] && !m_windows.Dragging() && !m_windows.GripGrabbed(0)) kbHand = 0;
+        if (kbHand >= 0 && m_mode == Mode::Desktop) {
+            ToggleWindow("keyboard", !IsVisible("keyboard"));
+            if (m_settings.haptics) m_input.Vibrate(kbHand, 0.3f, 0.025f);
+            if (m_settings.uiSounds) Platform::PlaySound(Platform::Sound::Click);
+        }
     }
     // One-handed route to the same menu for the right hand: hold A and B.
     {
@@ -2995,6 +3077,26 @@ void App::UpdateInput(const FrameState& frame, float dt) {
     if (uiClicked && m_settings.uiSounds) Platform::PlaySound(Platform::Sound::Click);
     if (m_settings.haptics && uiClicked)
         m_input.Vibrate(m_windows.HapticHand(), 0.35f, 0.025f);
+
+    // Click empty space outside all windows in Desktop mode to summon/open the dock.
+    {
+        bool usable[2], onEmpty[2], triggerDown[2], triggerPressed[2], triggerReleased[2], emptyClicked[2];
+        for (int h = 0; h < 2; h++) {
+            usable[h] = m_mode == Mode::Desktop && m_rays[h].valid && !m_windows.Dragging() &&
+                        !m_windows.GripGrabbed(h) && m_dragHand != h;
+            onEmpty[h] = m_hits[h].window == nullptr;
+            triggerDown[h] = m_rays[h].triggerDown;
+            triggerPressed[h] = m_rays[h].triggerPressed;
+            triggerReleased[h] = m_rays[h].triggerReleased;
+        }
+        m_emptySpaceClick.Update(usable, onEmpty, triggerDown, triggerPressed, triggerReleased, dt, emptyClicked);
+        for (int h = 1; h >= 0; h--) {
+            if (emptyClicked[h]) {
+                SummonDock(h);
+                break;
+            }
+        }
+    }
 
     // A laser resting on the desktop lets the PC's own mouse be (desktopLaserAutoSleep). It
     // wakes at once when it moves, a button is used, or it comes to a panel of ours.

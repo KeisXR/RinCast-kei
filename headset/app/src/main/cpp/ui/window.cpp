@@ -313,6 +313,13 @@ void WindowManager::UpdateSnapPreview(Window& w, Pose& targetPose, float& desire
     }
 }
 
+void WindowManager::CancelDrag() {
+    m_drag = {};
+    m_snapPreview = {};
+    m_pullApart = {};
+    m_gripGrabbed[0] = m_gripGrabbed[1] = false;
+}
+
 // Removal is deferred: a window can be removed from inside another window's content
 // (for example the Disconnect button), while the window list is being iterated. The
 // window is hidden right away and freed at the start of the next Update().
