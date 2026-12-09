@@ -126,7 +126,7 @@ class StreamClient {
     void SendHandSkeleton(const rc::HandSkeletonPayload& h);
     void SendPointer(const rc::PointerPayload& p);
     void SendAudio(const uint8_t* data, size_t size);
-    void SendFeedback();
+    void SendFeedback(bool urgentOnly = false);
 
     rc::ConnectionStats Stats();
     int64_t ClockOffsetNs();  // PC - headset
@@ -170,7 +170,7 @@ class StreamClient {
         float TakeQueueMs();  // average over the frames since the last call; -1 without any
     };
     struct StreamRx {
-        std::unique_ptr<rc::VideoReassembler> reassembler;
+        std::shared_ptr<rc::VideoReassembler> reassembler;
         DelayTracker delay;
         bool keyframeRequested = false;
         double decodeMs = 0;

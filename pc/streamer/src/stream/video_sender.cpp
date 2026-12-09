@@ -45,6 +45,7 @@ void VideoSender::Send(const EncodedFrame& frame, const void* metadata, uint16_t
         m_sent[index % std::size(m_sent)] = {index, frame.timestamp};
         if (frame.keyframe) m_lastKeyframe = index;
         if (frame.keyframe || recovery) {
+            m_recoveryInFlight = false;
             m_lastRecovery = index;
             m_lastRecoveryNs = rc::NowNs();
         }
@@ -91,19 +92,35 @@ bool VideoSender::BeginFrame(VideoEncoder& encoder) {
     bool known = false;
     {
         std::lock_guard lock(m_lossMutex);
-        if (!m_lossPending) return keyframe;
+        if (!m_lossPending) {
+            if (keyframe) {
+                m_recoveryInFlight = true;
+                m_lastRecoveryNs = rc::NowNs();
+            }
+            return keyframe;
+        }
         m_lossPending = false;
         good = m_lossGoodFrame;
         const SentFrame& s = m_sent[good % std::size(m_sent)];
         // Frames before the newest keyframe can't be referenced any more.
         known = good != 0 && s.index == good && good >= m_lastKeyframe;
         timestamp = s.timestamp;
+        if (keyframe) {
+            m_recoveryInFlight = true;
+            m_lastRecoveryNs = rc::NowNs();
+            return true;
+        }
     }
-    if (keyframe) return true;
     if (known && encoder.InvalidateAfter(timestamp)) {
+        std::lock_guard lock(m_lossMutex);
+        m_recoveryInFlight = true;
+        m_lastRecoveryNs = rc::NowNs();
         m_nextIsRecovery = true;
         return false;
     }
+    std::lock_guard lock(m_lossMutex);
+    m_recoveryInFlight = true;
+    m_lastRecoveryNs = rc::NowNs();
     return true;
 }
 
@@ -111,11 +128,11 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& fb) {
     if (fb.requestKeyframe) {
         std::lock_guard lock(m_lossMutex);
         // The headset asks again until it gets something to resume from. If a keyframe
-        // or recovery frame is already on its way (it hasn't completed anything that
-        // new yet), this request predates it: answering again would only send another
-        // one. If that frame got lost, the headset completes newer frames, or the
-        // timeout passes, and the request counts again.
-        const bool inFlight = m_lastRecovery != 0 && int32_t(fb.lastCompleteFrame - m_lastRecovery) < 0 &&
+        // or recovery frame is already being encoded/sent or in transit (the headset hasn't
+        // completed anything that new yet), this request predates it: answering again would
+        // only send another one.
+        const bool inFlight = (m_recoveryInFlight ||
+                               (m_lastRecovery != 0 && int32_t(fb.lastCompleteFrame - m_lastRecovery) < 0)) &&
                               rc::NowNs() - m_lastRecoveryNs < 300'000'000LL;
         if (!inFlight) {
             m_lossPending = true;
@@ -125,8 +142,8 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& fb) {
     {
         std::lock_guard lock(m_statsMutex);
         m_stats.framesLost += fb.framesLost;
-        m_stats.clientDecodeMs = fb.decodeMs;
-        m_stats.clientLatencyMs = fb.totalLatencyMs;
+        if (fb.decodeMs > 0) m_stats.clientDecodeMs = fb.decodeMs;
+        if (fb.totalLatencyMs > 0) m_stats.clientLatencyMs = fb.totalLatencyMs;
     }
     if (!m_adaptive) return;
 
@@ -137,8 +154,10 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& fb) {
     // measures; loss and arrival spread (for headsets that don't measure it) back it up.
     const int64_t now = rc::NowNs();
     const uint32_t total = fb.fragmentsReceived + fb.fragmentsLost;
-    const double lossRate = total ? double(fb.fragmentsLost) / total : 0;
     const bool measured = fb.queueDelayMs >= 0;
+    // Urgent keyframe-only feedback carries no traffic/delay stats; don't disturb congestion control.
+    if (total == 0 && !measured && fb.framesLost == 0) return;
+    const double lossRate = total ? double(fb.fragmentsLost) / total : 0;
     if (measured) m_queueMs = m_queueMs < 0 ? fb.queueDelayMs : m_queueMs * 0.6 + fb.queueDelayMs * 0.4;
     if (fb.receivedKbps) m_receivedKbps = m_receivedKbps ? m_receivedKbps * 0.7 + fb.receivedKbps * 0.3 : fb.receivedKbps;
     if (m_baselineNetworkMs < 0 || fb.networkMs < m_baselineNetworkMs) m_baselineNetworkMs = fb.networkMs;
@@ -178,7 +197,7 @@ void VideoSender::OnFeedback(const rc::VideoFeedbackPayload& fb) {
                 queueHigh ? "path overloaded" : "congestion", target, q, lossRate * 100, m_receivedKbps);
     } else if (!congested && q < 5 && now - m_lastIncreaseNs > 500'000'000LL &&
                now - m_lastDecreaseNs > 2'000'000'000LL) {
-        target = std::min(m_maxKbps, uint32_t(target * 1.05) + 500);
+        target = std::min(m_maxKbps.load(), uint32_t(target * 1.05) + 500);
         m_lastIncreaseNs = now;
     }
     m_targetKbps = target;

@@ -13,6 +13,7 @@
 #include <ctime>
 #include <unistd.h>
 
+#include "app/refresh_rates.h"
 #include "rc/platform.h"
 
 #define XR_CHECK(call)                                                                   \
@@ -225,7 +226,9 @@ bool XrContext::CreateInstance(android_app* app, const std::vector<const char*>&
     ci.applicationInfo.applicationVersion = 1;
     strcpy(ci.applicationInfo.engineName, "RinCast");
     ci.applicationInfo.engineVersion = 1;
-    ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 34);
+    // Request OpenXR 1.0.63 so Meta Horizon OS v2.7+ enumerates Quest 3 extended refresh rates
+    // (144/180/200/207 Hz) via xrEnumerateDisplayRefreshRatesFB while staying 1.0-compatible.
+    ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 63);
     ci.enabledExtensionCount = uint32_t(enabled.size());
     ci.enabledExtensionNames = enabled.data();
     XR_CHECK(xrCreateInstance(&ci, &m_instance));
@@ -285,6 +288,13 @@ bool XrContext::CreateSession(bool preferStage) {
     rs.poseInReferenceSpace = {};
     rs.poseInReferenceSpace.orientation.w = 1;
     XR_CHECK(xrCreateReferenceSpace(m_session, &rs, &m_viewSpace));
+    {
+        XrReferenceSpaceCreateInfo ls{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+        ls.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+        ls.poseInReferenceSpace = {};
+        ls.poseInReferenceSpace.orientation.w = 1;
+        if (XR_FAILED(xrCreateReferenceSpace(m_session, &ls, &m_localSpace))) m_localSpace = XR_NULL_HANDLE;
+    }
 
     // Eye swapchains.
     uint32_t viewCount = 0;
@@ -309,10 +319,20 @@ bool XrContext::CreateSession(bool preferStage) {
         m_refreshRates.resize(rc);
         enumRates(m_session, rc, &rc, m_refreshRates.data());
         m_refreshRates.resize(rc);
-        std::string list;
-        for (float r : m_refreshRates) list += (list.empty() ? "" : ", ") + std::to_string(int(std::lround(r)));
-        if (m_refreshRates.empty()) RC_LOGW("Refresh rates: the headset listed none, so only 72 Hz is offered");
-        else RC_LOGI("Refresh rates: %s Hz", list.c_str());
+        m_refreshRates = NormalizeRefreshRates(std::move(m_refreshRates));
+        if (m_refreshRates.empty()) {
+            RC_LOGW("Refresh rates: the headset listed none, so only 72 Hz is offered");
+        } else if (m_refreshRates.size() > 16) {
+            std::string curated;
+            for (float r : SelectRefreshRateOptions(m_refreshRates, 0.f))
+                curated += (curated.empty() ? "" : ", ") + std::to_string(int(std::lround(r)));
+            RC_LOGI("Refresh rates: %d..%d Hz (%zu rates; UI shows %s Hz)", int(std::lround(m_refreshRates.front())),
+                    int(std::lround(m_refreshRates.back())), m_refreshRates.size(), curated.c_str());
+        } else {
+            std::string list;
+            for (float r : m_refreshRates) list += (list.empty() ? "" : ", ") + std::to_string(int(std::lround(r)));
+            RC_LOGI("Refresh rates: %s Hz", list.c_str());
+        }
         if (const std::string forced = RefreshRateOverride(); !forced.empty())
             RC_LOGW("Refresh rate: the developer setting debug.oculus.refreshRate = %s sets the display's rate, "
                     "whatever this app asks for", forced.c_str());
@@ -387,6 +407,7 @@ bool XrContext::CreateAppSpace() {
     }
     m_appSpace = space;
     m_appSpaceType = rs.referenceSpaceType;
+    m_haveLocalInApp = false;
     RC_LOGI("App space: %s", m_appSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE ? "stage" : m_appSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT ? "local floor" : "local");
     return true;
 }
@@ -409,6 +430,7 @@ void XrContext::Shutdown() {
     if (m_passthrough) GetProc<PFN_xrDestroyPassthroughFB>(m_instance, "xrDestroyPassthroughFB")(m_passthrough);
     if (m_appSpace) xrDestroySpace(m_appSpace);
     if (m_viewSpace) xrDestroySpace(m_viewSpace);
+    if (m_localSpace) xrDestroySpace(m_localSpace);
     if (m_session) xrDestroySession(m_session);
     if (m_instance) xrDestroyInstance(m_instance);
     if (m_display != EGL_NO_DISPLAY) {
@@ -425,29 +447,25 @@ void XrContext::HandleStateChange(XrSessionState state) {
     if (state == XR_SESSION_STATE_READY) {
         XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
         bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-        std::vector<int32_t> workers;
         const bool began = XR_SUCCEEDED(xrBeginSession(m_session, &bi));
         {
             std::lock_guard lock(m_workerThreadsMutex);
-            if (began) m_running = true;
-            workers = m_workerThreads;
+            if (began) {
+                m_running = true;
+                m_workersDirty = !m_workerThreads.empty();
+            }
         }
 #ifdef __ANDROID__
         if (began && HasExtension(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME)) {
             if (auto set = GetProc<PFN_xrSetAndroidApplicationThreadKHR>(m_instance, "xrSetAndroidApplicationThreadKHR")) {
                 set(m_session, XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, gettid());
-                for (int32_t tid : workers) {
-                    const XrResult r = set(m_session, XR_ANDROID_THREAD_TYPE_APPLICATION_WORKER_KHR, uint32_t(tid));
-                    if (XR_SUCCEEDED(r))
-                        RC_LOGI("Thread %d registered as an application worker", int(tid));
-                    else
-                        RC_LOGW("Thread %d: xrSetAndroidApplicationThreadKHR failed (%s)", int(tid), XrResultString(r));
-                }
             }
         }
 #endif
+        if (began) ApplyPendingWorkers();
         // Rate requests before the session runs may be ignored.
         if (m_requestedHz > 0) SetRefreshRate(m_requestedHz);
+        m_thermalThrottled = false;
         m_perfApplied = -1;  // a new session: whatever was asked before has to be asked again
         SetPerformanceLevels(m_highPerformance);
     } else if (state == XR_SESSION_STATE_STOPPING) {
@@ -455,12 +473,15 @@ void XrContext::HandleStateChange(XrSessionState state) {
         {
             std::lock_guard lock(m_workerThreadsMutex);
             m_running = false;
+            m_workersDirty = !m_workerThreads.empty();
         }
+        m_thermalThrottled = false;
         m_perfApplied = -1;
     }
 }
 
 bool XrContext::PollEvents() {
+    ApplyPendingWorkers();
     XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
     while (xrPollEvent(m_instance, &ev) == XR_SUCCESS) {
         switch (ev.type) {
@@ -475,20 +496,36 @@ bool XrContext::PollEvents() {
                 const XrVector3f& p = e->poseInPreviousSpace.position;
                 RC_LOGI("Reference space %d moved by %.2f m (recentered)%s", int(e->referenceSpaceType),
                         std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z), e->referenceSpaceType == m_appSpaceType ? ", SteamVR's too" : "");
-                m_spaceGeneration++;
+                m_recenterGeneration++;
+                if (e->changeTime > 0 && e->changeTime > m_recenterChangeTime) m_recenterChangeTime = e->changeTime;
+                m_lastRecenterEventNs = rc::NowNs();
+                m_haveLocalInApp = false;
                 break;
             }
             case XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB: {
                 const auto* e = reinterpret_cast<XrEventDataDisplayRefreshRateChangedFB*>(&ev);
-                // Away from the rate asked for, without being asked: the headset's own doing.
-                m_rateLoweredBySystem = m_targetHz > 0 && std::fabs(e->fromDisplayRefreshRate - m_targetHz) < 0.5f &&
-                                        e->toDisplayRefreshRate < m_targetHz - 0.5f;
+                // Away from the rate asked for, without being asked: the headset's own doing
+                // (also catch multi-step drops such as 90 -> 72 -> 60 Hz).
+                m_rateLoweredBySystem = m_targetHz > 0 && e->toDisplayRefreshRate < m_targetHz - 0.5f &&
+                                        e->toDisplayRefreshRate < e->fromDisplayRefreshRate - 0.5f;
                 if (m_rateLoweredBySystem)
                     RC_LOGW("Refresh rate: the headset lowered it from %.0f to %.0f Hz itself (heat: %s; Meta's first step "
                             "against heat is 72 Hz)", e->fromDisplayRefreshRate, e->toDisplayRefreshRate, ThermalStatus());
                 else
                     RC_LOGI("Refresh rate changed from %.0f to %.0f Hz (heat: %s)", e->fromDisplayRefreshRate,
                             e->toDisplayRefreshRate, ThermalStatus());
+                SetPerformanceLevels(m_highPerformance);
+                break;
+            }
+            case XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT: {
+                const auto* e = reinterpret_cast<XrEventDataPerfSettingsEXT*>(&ev);
+                const bool throttled = e->toLevel >= XR_PERF_SETTINGS_NOTIF_LEVEL_WARNING_EXT;
+                if (throttled != m_thermalThrottled) {
+                    m_thermalThrottled = throttled;
+                    RC_LOGW("Perf notification: domain=%d sub=%d level %d -> %d (thermalThrottled=%d)",
+                            int(e->domain), int(e->subDomain), int(e->fromLevel), int(e->toLevel), int(throttled));
+                }
+                SetPerformanceLevels(m_highPerformance);
                 break;
             }
             case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
@@ -556,17 +593,32 @@ void XrContext::DestroySwapchain(XrSwapchainGl& sc) {
 }
 
 GLuint XrContext::AcquireImage(XrSwapchainGl& sc) {
+    sc.hasAcquired = false;
+    if (!sc.handle || sc.fbos.empty()) return 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     uint32_t index = 0;
-    xrAcquireSwapchainImage(sc.handle, &ai, &index);
+    const XrResult ar = xrAcquireSwapchainImage(sc.handle, &ai, &index);
+    if (XR_FAILED(ar) || index >= sc.fbos.size()) {
+        RC_LOGW("xrAcquireSwapchainImage failed (%s)", XrResultString(ar));
+        return 0;
+    }
     XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-    wi.timeout = XR_INFINITE_DURATION;
-    xrWaitSwapchainImage(sc.handle, &wi);
+    wi.timeout = 100'000'000LL;
+    const XrResult wr = xrWaitSwapchainImage(sc.handle, &wi);
+    if (XR_FAILED(wr) || wr == XR_TIMEOUT_EXPIRED) {
+        RC_LOGW("xrWaitSwapchainImage failed/timed out (%s)", XrResultString(wr));
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        xrReleaseSwapchainImage(sc.handle, &ri);
+        return 0;
+    }
     sc.acquired = index;
+    sc.hasAcquired = true;
     return sc.fbos[index];
 }
 
 void XrContext::ReleaseImage(XrSwapchainGl& sc) {
+    if (!sc.hasAcquired) return;
+    sc.hasAcquired = false;
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     xrReleaseSwapchainImage(sc.handle, &ri);
 }
@@ -635,13 +687,39 @@ bool XrContext::BeginFrame(FrameState& frame) {
     }
     frame.headValid = LocateSpace(m_viewSpace, fs.predictedDisplayTime, frame.head);
     if (!frame.headValid) frame.head = {frame.eyes[0].pose.orientation, (frame.eyes[0].pose.position + frame.eyes[1].pose.position) * 0.5f};
+    if (m_localSpace != XR_NULL_HANDLE && m_appSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE) {
+        XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+        std::lock_guard lock(m_spaceMutex);
+        if (m_appSpace && XR_SUCCEEDED(xrLocateSpace(m_localSpace, m_appSpace, fs.predictedDisplayTime, &loc)) &&
+            (loc.locationFlags & (XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) ==
+                (XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+            const Pose cur = ToPose(loc.pose);
+            if (m_haveLocalInApp) {
+                const float posJump = Length(cur.position - m_lastLocalInApp.position);
+                const Quat& prev = m_lastLocalInApp.orientation;
+                const float qDot = std::fabs(cur.orientation.x * prev.x + cur.orientation.y * prev.y +
+                                             cur.orientation.z * prev.z + cur.orientation.w * prev.w);
+                const int64_t nowNs = rc::NowNs();
+                if ((posJump > 0.12f || qDot < 0.9945f) && nowNs - m_lastRecenterEventNs > 500'000'000LL) {
+                    RC_LOGI("LOCAL space shifted inside STAGE (%.2f m) without event; triggering recenter", posJump);
+                    m_recenterGeneration++;
+                    m_recenterChangeTime = 0;
+                    m_lastRecenterEventNs = nowNs;
+                }
+            }
+            m_lastLocalInApp = cur;
+            m_haveLocalInApp = true;
+        }
+    }
     return true;
 }
 
-void XrContext::BindEye(int eye) {
+bool XrContext::BindEye(int eye) {
     const GLuint fbo = AcquireImage(m_eyes[eye]);
+    if (!fbo) return false;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glViewport(0, 0, m_eyes[eye].width, m_eyes[eye].height);
+    return true;
 }
 
 void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrCompositionLayerBaseHeader*>& underlays,
@@ -711,43 +789,58 @@ float XrContext::RefreshRate() const {
 void XrContext::SetPerformanceLevels(bool highPerformance) {
     m_highPerformance = highPerformance;
     if (!HasExtension(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) || !m_running || !m_session) return;
-    const int level = highPerformance ? 1 : 0;
+    const bool cpuHigh = highPerformance && !m_thermalThrottled && !m_rateLoweredBySystem;
+    const int level = cpuHigh ? 1 : 0;
     if (m_perfApplied == level) return;
     auto set = GetProc<PFN_xrPerfSettingsSetPerformanceLevelEXT>(m_instance, "xrPerfSettingsSetPerformanceLevelEXT");
     if (!set) return;
-    const XrPerfSettingsLevelEXT xrLevel =
-        highPerformance ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT : XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
-    const XrResult cpu = set(m_session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, xrLevel);
-    const XrResult gpu = set(m_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, xrLevel);
+    const XrPerfSettingsLevelEXT cpuLevel =
+        cpuHigh ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT : XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
+    const XrResult cpu = set(m_session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, cpuLevel);
+    // RinCast composites lightweight textured quads on the headset; keeping GPU at sustained_low
+    // saves thermal headroom so Meta does not step the display down to 72 Hz on long sessions.
+    const XrResult gpu = set(m_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT);
     // Remembered even when refused, so a refusal isn't asked again every frame.
     m_perfApplied = level;
     if (XR_SUCCEEDED(cpu) && XR_SUCCEEDED(gpu))
-        RC_LOGI("Performance level: sustained %s", highPerformance ? "high" : "low");
+        RC_LOGI("Performance level: CPU sustained %s, GPU sustained low", cpuHigh ? "high" : "low");
     else
-        RC_LOGW("Performance level: sustained %s refused (CPU %s, GPU %s)", highPerformance ? "high" : "low",
+        RC_LOGW("Performance level: CPU sustained %s (CPU %s, GPU %s)", cpuHigh ? "high" : "low",
                 XrResultString(cpu), XrResultString(gpu));
 }
 
 void XrContext::RegisterWorkerThread(int32_t tid) {
 #ifdef __ANDROID__
     if (tid <= 0) return;
-    bool ready = false;
-    {
-        std::lock_guard lock(m_workerThreadsMutex);
-        if (std::find(m_workerThreads.begin(), m_workerThreads.end(), tid) == m_workerThreads.end())
-            m_workerThreads.push_back(tid);
-        ready = m_running && m_session != XR_NULL_HANDLE;
+    std::lock_guard lock(m_workerThreadsMutex);
+    if (std::find(m_workerThreads.begin(), m_workerThreads.end(), tid) == m_workerThreads.end()) {
+        m_workerThreads.push_back(tid);
+        m_workersDirty = true;
     }
-    if (!ready || !HasExtension(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME)) return;
-    auto set = GetProc<PFN_xrSetAndroidApplicationThreadKHR>(m_instance, "xrSetAndroidApplicationThreadKHR");
-    if (!set) return;
-    const XrResult r = set(m_session, XR_ANDROID_THREAD_TYPE_APPLICATION_WORKER_KHR, uint32_t(tid));
-    if (XR_SUCCEEDED(r))
-        RC_LOGI("Thread %d registered as an application worker", int(tid));
-    else
-        RC_LOGW("Thread %d: xrSetAndroidApplicationThreadKHR failed (%s)", int(tid), XrResultString(r));
 #else
     (void)tid;
+#endif
+}
+
+void XrContext::ApplyPendingWorkers() {
+#ifdef __ANDROID__
+    std::vector<int32_t> workers;
+    {
+        std::lock_guard lock(m_workerThreadsMutex);
+        if (!m_workersDirty || !m_running || m_session == XR_NULL_HANDLE) return;
+        workers = m_workerThreads;
+        m_workersDirty = false;
+    }
+    if (!HasExtension(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME)) return;
+    auto set = GetProc<PFN_xrSetAndroidApplicationThreadKHR>(m_instance, "xrSetAndroidApplicationThreadKHR");
+    if (!set) return;
+    for (int32_t tid : workers) {
+        const XrResult r = set(m_session, XR_ANDROID_THREAD_TYPE_APPLICATION_WORKER_KHR, uint32_t(tid));
+        if (XR_SUCCEEDED(r))
+            RC_LOGI("Thread %d registered as an application worker", int(tid));
+        else
+            RC_LOGW("Thread %d: xrSetAndroidApplicationThreadKHR failed (%s)", int(tid), XrResultString(r));
+    }
 #endif
 }
 
@@ -780,7 +873,10 @@ void XrContext::KeepRefreshRate() {
     m_refreshCheckNs = now;
     const float hz = RefreshRate();
     if (hz <= 0 || std::fabs(hz - m_targetHz) < 0.5f) {
-        if (hz > 0) m_rateLoweredBySystem = false;
+        if (hz > 0 && m_rateLoweredBySystem) {
+            m_rateLoweredBySystem = false;
+            SetPerformanceLevels(m_highPerformance);
+        }
         return;
     }
     auto set = GetProc<PFN_xrRequestDisplayRefreshRateFB>(m_instance, "xrRequestDisplayRefreshRateFB");

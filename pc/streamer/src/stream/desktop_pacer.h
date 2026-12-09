@@ -51,13 +51,30 @@ class DesktopPacer {
     void TakePicture() { m_havePicture = false; }
 
     // The encoder budgets bitrate / fps per frame, so at half the frames it needs twice the rate.
-    // Half rate starts below 0.05 bits per pixel and ends above 0.08.
-    uint32_t EncoderKbps(uint32_t targetKbps, uint32_t width, uint32_t height) {
-        const double bitsPerPixel = targetKbps * 1000.0 / (double(width) * height * m_fps);
-        if (bitsPerPixel < 0.05) m_halfRate = true;
-        else if (bitsPerPixel > 0.08) m_halfRate = false;
+    // Half rate starts below 0.05 bits per pixel and ends above 0.08 (clamped below maxKbps so
+    // adaptive streams never get trapped in half-rate once bitrate recovers).
+    uint32_t EncoderKbps(uint32_t targetKbps, uint32_t width, uint32_t height, uint32_t maxKbps = 0,
+                         bool adaptive = true) {
+        if (!adaptive) {
+            m_halfRate = false;
+            return targetKbps;
+        }
+        const double denom = double(width) * height * m_fps;
+        const double bitsPerPixel = denom > 0 ? targetKbps * 1000.0 / denom : 1.0;
+        if (maxKbps > 0 && denom > 0) {
+            const double maxBpp = maxKbps * 1000.0 / denom;
+            const double exitBpp = std::min(0.08, maxBpp * 0.92);
+            const double enterBpp = std::min(0.05, exitBpp * 0.85);
+            if (bitsPerPixel < enterBpp && targetKbps < maxKbps) m_halfRate = true;
+            else if (bitsPerPixel > exitBpp || targetKbps >= maxKbps * 95 / 100) m_halfRate = false;
+        } else {
+            if (bitsPerPixel < 0.05) m_halfRate = true;
+            else if (bitsPerPixel > 0.08) m_halfRate = false;
+        }
         return m_halfRate ? targetKbps * 2 : targetKbps;
     }
+
+    bool HalfRate() const { return m_halfRate; }
 
     void OnSent(int64_t now) { m_lastSent = now; }
 

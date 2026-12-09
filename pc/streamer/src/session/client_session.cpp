@@ -1095,9 +1095,13 @@ void ClientSession::StartVr() {
     if (dc.eyeWidth * 2 > maxTotalW) dc.eyeWidth -= 32;
     if (dc.eyeHeight > maxH) dc.eyeHeight -= 32;
     float rate = st.refreshRate;
-    if (!caps.refreshRates.empty() &&
-        std::find(caps.refreshRates.begin(), caps.refreshRates.end(), rate) == caps.refreshRates.end())
-        rate = caps.refreshRates.back();
+    if (!caps.refreshRates.empty()) {
+        // Match the closest supported rate (tolerant of float jitter like 207.0 vs 207.00003).
+        float best = caps.refreshRates[0];
+        for (float r : caps.refreshRates)
+            if (std::fabs(r - rate) < std::fabs(best - rate)) best = r;
+        rate = best;
+    }
     // The desktop path clamps this; a buggy or hostile client could send anything.
     rate = std::clamp(rate, 30.f, 240.f);
     dc.refreshRate = rate;

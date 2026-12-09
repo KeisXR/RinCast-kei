@@ -459,6 +459,25 @@ class BridgeClient {
     }
     // Waits while Untaken, up to timeoutNs; false if it timed out.
     bool WaitTaken(int slot, uint64_t frameIndex, int64_t timeoutNs) const {
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION  // Windows SDKs before 10.0.17134
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+        struct WaitTimer {
+            HANDLE handle = nullptr;
+            bool highResolution = false;
+            WaitTimer() {
+                handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                TIMER_ALL_ACCESS);
+                highResolution = handle != nullptr;
+                if (!handle) handle = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+            }
+            ~WaitTimer() {
+                if (handle) CloseHandle(handle);
+            }
+        };
+        static thread_local WaitTimer timer;
+#endif
         const int64_t start = QpcNowNs();
         while (Untaken(slot, frameIndex)) {
             const int64_t waited = QpcNowNs() - start;
@@ -468,6 +487,14 @@ class BridgeClient {
                 YieldProcessor();
             } else {
 #ifdef _WIN32
+                if (timer.handle && timer.highResolution) {
+                    LARGE_INTEGER due;
+                    due.QuadPart = -5000;  // 500 us relative wait; avoids Win11 15.6 ms Sleep() throttling
+                    if (SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+                        WaitForSingleObject(timer.handle, 10);
+                        continue;
+                    }
+                }
                 Sleep(1);
 #else
                 usleep(1000);

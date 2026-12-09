@@ -52,6 +52,7 @@ class VideoSender {
     void OnFeedback(const rc::VideoFeedbackPayload& fb);
     // Bitrate the encoder should use now (changes when adaptive).
     uint32_t TargetBitrateKbps() const { return m_targetKbps.load(); }
+    uint32_t MaxBitrateKbps() const { return m_maxKbps.load(); }
     void SetMaxBitrate(uint32_t kbps);
     // Spread each frame over time instead of sending it in one burst. Internet/VPN paths
     // and desktop streams pace at 1.5x the bitrate; VR on a LAN path (Wi-Fi) only
@@ -60,7 +61,7 @@ class VideoSender {
     void SetPacing(bool pace) { m_pace = pace; }
     // Adaptive only: begin below the maximum and probe upward.
     void StartAt(uint32_t kbps) {
-        if (m_adaptive) m_targetKbps = std::min(kbps, m_maxKbps);
+        if (m_adaptive) m_targetKbps = std::min(kbps, m_maxKbps.load());
     }
 
     VideoSenderStats Stats();
@@ -80,7 +81,7 @@ class VideoSender {
     const rc::VideoCodec m_codec;
     std::atomic<bool> m_keyframeRequested{true};
     std::atomic<uint32_t> m_targetKbps;
-    uint32_t m_maxKbps;
+    std::atomic<uint32_t> m_maxKbps;
     bool m_adaptive;
     bool m_pace = false;
     double m_lossAvg = 0;
@@ -89,6 +90,7 @@ class VideoSender {
     // Loss recovery (OnFeedback runs on the network thread, the rest on the stream thread).
     std::mutex m_lossMutex;
     bool m_lossPending = false;
+    bool m_recoveryInFlight = false;
     uint32_t m_lossGoodFrame = 0;      // newest frame the headset decoded cleanly
     uint32_t m_lastKeyframe = 0;       // frame index of the newest keyframe sent
     uint32_t m_lastRecovery = 0;       // newest keyframe or recovery frame sent

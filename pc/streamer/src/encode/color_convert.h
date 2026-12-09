@@ -25,9 +25,11 @@ class ColorConverter {
                          float fovea, const float foveaStart[2][2]);
     ID3D11Texture2D* Output() const { return m_yuv.Get(); }
     DXGI_FORMAT Format() const { return m_tenBit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12; }
+    // Clears cached input SRVs (e.g. when shared VR bridge textures are recreated).
+    void ResetInputCache();
 
    private:
-    // The input's view, cached for the most recent texture.
+    // Input texture SRV cache (4 entries covers the 3-slot VR bridge without churn).
     bool CacheInput(ID3D11Texture2D* rgb);
     // Draws the Y plane with psY, then the UV plane with psUV.
     void DrawPlanes(ID3D11DeviceContext* ctx, ID3D11PixelShader* psY, ID3D11PixelShader* psUV);
@@ -45,9 +47,13 @@ class ColorConverter {
     ComPtr<ID3D11PixelShader> m_fovPsY;
     ComPtr<ID3D11PixelShader> m_fovPsUV;
     ComPtr<ID3D11Buffer> m_fovParams;
-    // SRV cache for the most recent input texture.
-    ID3D11Texture2D* m_lastInput = nullptr;
-    ComPtr<ID3D11ShaderResourceView> m_inputSrv;
+    struct InputCacheEntry {
+        ID3D11Texture2D* tex = nullptr;
+        ComPtr<ID3D11ShaderResourceView> srv;
+    };
+    InputCacheEntry m_inputCache[4];
+    size_t m_inputCacheNext = 0;
+    ID3D11ShaderResourceView* m_activeSrv = nullptr;
     UINT m_width = 0, m_height = 0;
     bool m_tenBit = false;
 };

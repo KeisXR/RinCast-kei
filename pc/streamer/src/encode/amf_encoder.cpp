@@ -110,6 +110,7 @@ class AmfEncoder final : public VideoEncoder {
                                                       : AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_ENABLE_VBAQ, aq);
                 optional(AMF_VIDEO_ENCODER_PREENCODE_ENABLE, int64_t(AMF_VIDEO_ENCODER_PREENCODE_ENABLED), twoPass);
+                tune(AMF_VIDEO_ENCODER_RATE_CONTROL_SKIP_FRAME_ENABLE, false);
                 if (vr) {
                     tune(AMF_VIDEO_ENCODER_HIGH_MOTION_QUALITY_BOOST_ENABLE, false);
                     tune(AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE, false);
@@ -138,6 +139,7 @@ class AmfEncoder final : public VideoEncoder {
                                                       : AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, aq);
                 optional(AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE, true, twoPass);
+                tune(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE, false);
                 if (vr) {
                     tune(AMF_VIDEO_ENCODER_HEVC_HIGH_MOTION_QUALITY_BOOST_ENABLE, false);
                     tune(AMF_VIDEO_ENCODER_HEVC_PRE_ANALYSIS_ENABLE, false);
@@ -176,6 +178,7 @@ class AmfEncoder final : public VideoEncoder {
                 optional(AMF_VIDEO_ENCODER_AV1_AQ_MODE,
                          int64_t(aq ? AMF_VIDEO_ENCODER_AV1_AQ_MODE_CAQ : AMF_VIDEO_ENCODER_AV1_AQ_MODE_NONE), aq);
                 optional(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE, true, twoPass);
+                tune(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_SKIP_FRAME, false);
                 if (vr) {
                     tune(AMF_VIDEO_ENCODER_AV1_HIGH_MOTION_QUALITY_BOOST, false);
                     tune(AMF_VIDEO_ENCODER_AV1_PRE_ANALYSIS_ENABLE, false);
@@ -221,6 +224,11 @@ class AmfEncoder final : public VideoEncoder {
         }
         m_frames++;
         AMF_RESULT res = m_encoder->SubmitInput(surface);
+        if (res == AMF_INPUT_FULL) {
+            amf::AMFDataPtr drained;
+            m_encoder->QueryOutput(&drained);
+            res = m_encoder->SubmitInput(surface);
+        }
         if (res != AMF_OK && res != AMF_NEED_MORE_INPUT) {
             RC_LOGW("AMF: SubmitInput failed (%d)", int(res));
             return false;

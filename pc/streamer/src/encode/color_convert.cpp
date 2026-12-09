@@ -108,8 +108,7 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     m_width = width;
     m_height = height;
     m_tenBit = tenBit;
-    m_lastInput = nullptr;
-    m_inputSrv.Reset();
+    ResetInputCache();
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width;
@@ -151,10 +150,22 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     return true;
 }
 
+void ColorConverter::ResetInputCache() {
+    for (auto& e : m_inputCache) {
+        e.tex = nullptr;
+        e.srv.Reset();
+    }
+    m_inputCacheNext = 0;
+    m_activeSrv = nullptr;
+}
+
 bool ColorConverter::CacheInput(ID3D11Texture2D* rgb) {
-    if (rgb == m_lastInput) return true;
-    m_inputSrv.Reset();
-    m_lastInput = nullptr;
+    for (const auto& e : m_inputCache) {
+        if (e.tex == rgb && e.srv) {
+            m_activeSrv = e.srv.Get();
+            return true;
+        }
+    }
     D3D11_TEXTURE2D_DESC desc;
     rgb->GetDesc(&desc);
     D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
@@ -164,8 +175,13 @@ bool ColorConverter::CacheInput(ID3D11Texture2D* rgb) {
     sd.Format = desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS   ? DXGI_FORMAT_R8G8B8A8_UNORM
                 : desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ? DXGI_FORMAT_B8G8R8A8_UNORM
                                                                : desc.Format;
-    if (FAILED(m_device->CreateShaderResourceView(rgb, &sd, &m_inputSrv))) return false;
-    m_lastInput = rgb;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (FAILED(m_device->CreateShaderResourceView(rgb, &sd, &srv))) return false;
+    InputCacheEntry& slot = m_inputCache[m_inputCacheNext];
+    m_inputCacheNext = (m_inputCacheNext + 1) % std::size(m_inputCache);
+    slot.tex = rgb;
+    slot.srv = srv;
+    m_activeSrv = srv.Get();
     return true;
 }
 
@@ -176,7 +192,7 @@ void ColorConverter::DrawPlanes(ID3D11DeviceContext* ctx, ID3D11PixelShader* psY
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->IASetInputLayout(nullptr);
     ctx->VSSetShader(m_vs.Get(), nullptr, 0);
-    ctx->PSSetShaderResources(0, 1, m_inputSrv.GetAddressOf());
+    ctx->PSSetShaderResources(0, 1, &m_activeSrv);
     ctx->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
     ctx->RSSetState(m_raster.Get());
     ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);

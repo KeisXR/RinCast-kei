@@ -15,10 +15,6 @@
 #include "../vr/vr_bridge_host.h"
 #include "rc/platform.h"
 
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION  // Windows SDKs before 10.0.17134
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
-#endif
-
 namespace rcs {
 
 namespace {
@@ -71,41 +67,6 @@ void WarnEvery5s(const char* reason) {
     RC_LOGW("%s (%u times)", reason, count);
     last = now;
     count = 0;
-}
-
-// Sleeps until targetNs (rc::NowNs): a high-resolution waitable timer to just before it, then a
-// short spin. Sleep() rounds to the system timer tick and wakes up to ~1.5 ms late, which went
-// straight into how long frames waited for the encoder. One timer per thread, kept.
-void SleepUntilNs(int64_t targetNs) {
-    struct WaitTimer {
-        HANDLE handle = nullptr;
-        bool highResolution = false;
-        WaitTimer() {
-            handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-            highResolution = handle != nullptr;
-            if (!handle) handle = CreateWaitableTimerW(nullptr, TRUE, nullptr);  // before Windows 10 1803
-        }
-        ~WaitTimer() {
-            if (handle) CloseHandle(handle);
-        }
-    };
-    static thread_local WaitTimer timer;
-    // What the timer may overshoot by: the rest is spun.
-    const int64_t margin = timer.highResolution ? 400'000 : 1'500'000;
-    for (;;) {
-        const int64_t left = targetNs - rc::NowNs();
-        if (left <= margin) break;
-        const int64_t sleepNs = left - margin;
-        LARGE_INTEGER due;
-        due.QuadPart = -std::max<int64_t>(1, sleepNs / 100);  // relative, in 100 ns units
-        if (timer.handle && SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
-            WaitForSingleObject(timer.handle, DWORD(sleepNs / 1'000'000 + 50));
-        } else {
-            if (sleepNs < 1'000'000) break;
-            rc::SleepMs(int(sleepNs / 1'000'000));
-        }
-    }
-    while (rc::NowNs() < targetNs) YieldProcessor();
 }
 
 }  // namespace
@@ -208,24 +169,22 @@ void VrStream::LogFrameFlow(int64_t now) {
 
 void VrStream::WaitForEncoder(int64_t convertAvgNs) {
     const int64_t start = rc::NowNs();
-    {
-        std::unique_lock lock(m_jobMutex);
-        // The frame before still waits for the encoder: one converted now would only replace it.
-        if (m_job) m_jobTaken.wait_for(lock, std::chrono::milliseconds(100), [this] { return !m_running || !m_job; });
-        if (!m_encoding || m_job) {
-            m_flowHeldNs += rc::NowNs() - start;
-            return;
-        }
+    std::unique_lock lock(m_jobMutex);
+    // The frame before still waits for the encoder: one converted now would only replace it.
+    if (m_job) m_jobTaken.wait_for(lock, std::chrono::milliseconds(100), [this] { return !m_running || !m_job; });
+    if (!m_running || !m_encoding || m_job) {
+        m_flowHeldNs += rc::NowNs() - start;
+        return;
     }
-    // The encoder is busy: take the game's next frame so its conversion ends about when the
-    // encoder is free. Taken sooner, it would wait for the encoder and arrive older. Meanwhile the
-    // frame stays in the bridge, and the driver holds the game until it's taken: the game renders
-    // at the rate the encoder keeps up with, not frames that would be thrown away. A little early
-    // still, for conversions slower than the average; the wake-up itself is precise (SleepUntilNs).
+    // The encoder is busy: wait until encoding finishes OR until just enough time remains
+    // for conversion + slack so conversion finishes right when the encoder becomes free.
     constexpr int64_t kSlackNs = 500'000;
     const int64_t readyAt = m_encodeStartNs + m_encodeAvgNs - convertAvgNs - kSlackNs;
     const int64_t now = rc::NowNs();
-    if (readyAt - now >= 200'000) SleepUntilNs(std::min<int64_t>(readyAt, now + 20'000'000));
+    if (readyAt - now >= 200'000) {
+        const int64_t waitNs = std::min<int64_t>(readyAt - now, 20'000'000);
+        m_jobTaken.wait_for(lock, std::chrono::nanoseconds(waitNs), [this] { return !m_running || !m_encoding; });
+    }
     m_flowHeldNs += rc::NowNs() - start;
 }
 
@@ -277,10 +236,9 @@ void VrStream::Run() {
     bool firstFrameLogged = false;
     int64_t lastWaitReportNs = rc::NowNs();
     int64_t convertAvgNs = 0;
+    uint32_t lastTexGen = m_bridge->TextureGeneration();
     while (m_running) {
         WaitForSingleObject(m_bridge->FrameEvent(), 50);
-        // Not before the encoder is about to want it; the frame waits in the bridge, the game with it.
-        if (streaming && !m_paused) WaitForEncoder(convertAvgNs);
         const int64_t now = rc::NowNs();
         // No picture: say every 10 s what the bridge looks like, so a log shows whether the
         // driver never sent a frame or frames arrive and get dropped here.
@@ -319,6 +277,18 @@ void VrStream::Run() {
             m_onState(streaming ? "running" : "waiting", ProducerName(producer), app);
         }
 
+        const LONG64 initialLatest = shared->latestReadySlot;
+        if (initialLatest < 0) continue;
+        const int initialSlot = int(initialLatest & 0xFF);
+        if (initialSlot >= rcvr::kFrameSlots) continue;
+        {
+            const rcvr::FrameSlot& initialFs = shared->slots[initialSlot];
+            if ((initialFs.frameIndex <= lastFrameIndex && lastFrameIndex != 0) || initialFs.state != rcvr::kSlotReady)
+                continue;
+        }
+        // Not before the encoder is about to want it; the frame waits in the bridge, the game with it.
+        if (streaming && !m_paused) WaitForEncoder(convertAvgNs);
+
         const LONG64 latest = shared->latestReadySlot;
         if (latest < 0) continue;
         const int slot = int(latest & 0xFF);
@@ -336,7 +306,7 @@ void VrStream::Run() {
         if (m_paused) {
             wasPaused = true;
             lastFrameIndex = fs.frameIndex;
-            lastFrameNs = now;
+            lastFrameNs = rc::NowNs();
             InterlockedExchange(&fs.state, rcvr::kSlotFree);
             motion.Reset();
             if (!streaming) {
@@ -358,6 +328,12 @@ void VrStream::Run() {
             InterlockedExchange(&fs.state, rcvr::kSlotFree);
             continue;
         }
+        const uint32_t texGen = m_bridge->TextureGeneration();
+        if (texGen != lastTexGen) {
+            lastTexGen = texGen;
+            motionViews.clear();
+            for (auto& c : converters) c.ResetInputCache();
+        }
         D3D11_TEXTURE2D_DESC desc;
         tex->GetDesc(&desc);
         if (!firstFrameLogged) {
@@ -365,23 +341,50 @@ void VrStream::Run() {
             RC_LOGI("VR: first frame from %s (%ux%u, format %u)", ProducerName(producer), desc.Width, desc.Height,
                     unsigned(desc.Format));
         }
-        if (!convertersReady || srcWidth != (desc.Width & ~1u) || srcHeight != (desc.Height & ~1u)) {
-            srcWidth = desc.Width & ~1u;
-            srcHeight = desc.Height & ~1u;
-            encWidth = foveated ? m_config.foveatedEyeWidth * 2 : srcWidth;
-            encHeight = foveated ? m_config.foveatedEyeHeight : srcHeight;
-            convertersReady = false;
-            bool ok = true;
-            for (auto& c : converters) ok = ok && c.Init(device, encWidth, encHeight, m_config.tenBit);
-            if (!ok) {
-                WarnEvery5s("VR frame dropped: the colour converter didn't start");
-                InterlockedExchange(&fs.state, rcvr::kSlotFree);
-                continue;
+        const uint32_t newSrcW = desc.Width & ~1u;
+        const uint32_t newSrcH = desc.Height & ~1u;
+        if (!convertersReady || srcWidth != newSrcW || srcHeight != newSrcH) {
+            srcWidth = newSrcW;
+            srcHeight = newSrcH;
+            const uint32_t newEncW = foveated ? m_config.foveatedEyeWidth * 2 : srcWidth;
+            const uint32_t newEncH = foveated ? m_config.foveatedEyeHeight : srcHeight;
+            if (!convertersReady || encWidth != newEncW || encHeight != newEncH) {
+                encWidth = newEncW;
+                encHeight = newEncH;
+                convertersReady = false;
+                bool ok = true;
+                for (auto& c : converters) ok = ok && c.Init(device, encWidth, encHeight, m_config.tenBit);
+                if (!ok) {
+                    WarnEvery5s("VR frame dropped: the colour converter didn't start");
+                    InterlockedExchange(&fs.state, rcvr::kSlotFree);
+                    continue;
+                }
+                convertersReady = true;
             }
-            convertersReady = true;
             motionViews.clear();
             motionReady = m_config.motionField && motion.Init(device, srcWidth, srcHeight);
             if (m_config.motionField && !motionReady) RC_LOGW("Frame generation: the motion estimator didn't start");
+        }
+        // On a narrow path a clean image at half the frames beats a smeared one at all of
+        // them: the headset keeps reprojecting the last frame to the current head pose.
+        if (!m_config.adaptive) {
+            halfRate = false;
+        } else {
+            const uint32_t target = m_sender.TargetBitrateKbps();
+            const uint32_t maxKbps = m_sender.MaxBitrateKbps();
+            const double denom = double(encWidth) * encHeight * m_config.fps;
+            const double bitsPerPixel = denom > 0 ? target * 1000.0 / denom : 1.0;
+            const double maxBpp = denom > 0 && maxKbps > 0 ? maxKbps * 1000.0 / denom : 1.0;
+            const double exitBpp = std::min(kFullRateAboveBpp, maxBpp * 0.92);
+            const double enterBpp = std::min(kHalfRateBelowBpp, exitBpp * 0.85);
+            if (bitsPerPixel < enterBpp && target < maxKbps) halfRate = true;
+            else if (bitsPerPixel > exitBpp || (maxKbps > 0 && target >= maxKbps * 95 / 100)) halfRate = false;
+        }
+        skipNext = halfRate && !skipNext;
+        if (skipNext) {
+            lastFrameIndex = fs.frameIndex;
+            InterlockedExchange(&fs.state, rcvr::kSlotFree);
+            continue;
         }
         ComPtr<IDXGIKeyedMutex> mutex;
         tex->QueryInterface(IID_PPV_ARGS(&mutex));
@@ -390,26 +393,17 @@ void VrStream::Run() {
             InterlockedExchange(&fs.state, rcvr::kSlotFree);
             continue;
         }
-        // On a narrow path a clean image at half the frames beats a smeared one at all of
-        // them: the headset keeps reprojecting the last frame to the current head pose.
-        const uint32_t target = m_sender.TargetBitrateKbps();
-        const double bitsPerPixel = target * 1000.0 / (double(encWidth) * encHeight * m_config.fps);
-        if (bitsPerPixel < kHalfRateBelowBpp) halfRate = true;
-        else if (bitsPerPixel > kFullRateAboveBpp) halfRate = false;
-        skipNext = halfRate && !skipNext;
-        if (skipNext) {
-            if (mutex) mutex->ReleaseSync(0);
-            lastFrameIndex = fs.frameIndex;
-            InterlockedExchange(&fs.state, rcvr::kSlotFree);
-            continue;
-        }
 
         // A target neither the encoder nor the frame waiting for it uses.
         ColorConverter* converter = nullptr;
         {
             std::lock_guard lock(m_jobMutex);
-            for (auto& c : converters)
-                if (c.Output() != m_encoding && (!m_job || c.Output() != m_job->yuv.Get())) converter = &c;
+            for (auto& c : converters) {
+                if (c.Output() != m_encoding && (!m_job || c.Output() != m_job->yuv.Get())) {
+                    converter = &c;
+                    break;
+                }
+            }
         }
         const int64_t convertStart = rc::NowNs();
         float foveaStart[2][2] = {};
@@ -516,7 +510,7 @@ void VrStream::RunEncoder() {
             m_encoding = job.yuv.Get();
             m_encodeStartNs = rc::NowNs();
         }
-        m_jobTaken.notify_one();
+        m_jobTaken.notify_all();
         if (!encoder || encWidth != job.width || encHeight != job.height || encFormat != job.format) {
             encWidth = job.width;
             encHeight = job.height;
@@ -537,6 +531,11 @@ void VrStream::RunEncoder() {
             appliedKbps = ec.bitrateKbps;
             m_sender.RequestKeyframe();
             if (!encoder) {
+                {
+                    std::lock_guard lock(m_jobMutex);
+                    m_encoding = nullptr;
+                }
+                m_jobTaken.notify_all();
                 WarnEvery5s("VR frame dropped: the encoder didn't start");
                 rc::SleepMs(500);
                 continue;
@@ -553,17 +552,25 @@ void VrStream::RunEncoder() {
         if (m_config.foveated && !job.foveated) encoder->SetFoveation(job.fovTan);
         const bool keyframe = m_sender.BeginFrame(*encoder);
         const int64_t encStart = rc::NowNs();
-        if (!encoder->Encode(job.yuv.Get(), keyframe, out)) {
+        m_encodeStartNs = encStart;
+        const bool encoded = encoder->Encode(job.yuv.Get(), keyframe, out);
+        const int64_t encEnd = rc::NowNs();
+        {
+            std::lock_guard lock(m_jobMutex);
+            m_encoding = nullptr;
+        }
+        m_jobTaken.notify_all();
+        if (!encoded) {
             WarnEvery5s("VR frame dropped: encoding failed; restarting the encoder");
             encoder.reset();
             continue;
         }
-        const int64_t encEnd = rc::NowNs();
         const bool recovery = m_sender.TakeRecovery();
         m_flowEncoded++;
         m_flowEncodeNs += encEnd - encStart;
         const int64_t encodeAvg = m_encodeAvgNs;
-        m_encodeAvgNs = encodeAvg ? (encodeAvg * 7 + (encEnd - encStart)) / 8 : encEnd - encStart;
+        if (!keyframe || encodeAvg == 0)
+            m_encodeAvgNs = encodeAvg ? (encodeAvg * 7 + (encEnd - encStart)) / 8 : encEnd - encStart;
 
         rc::VrFrameMetadata meta{};
         meta.trackingTimestampNs = job.headsetTargetNs;

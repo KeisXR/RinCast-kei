@@ -84,7 +84,7 @@ void VideoDecoder::Submit(uint32_t frameIndex, bool keyframe, bool recovery, std
 
 uint32_t VideoDecoder::LastGoodFrame() {
     std::lock_guard lock(m_mutex);
-    return m_hadKeyframe ? m_lastFrameIndex : 0;
+    return m_hadKeyframe ? m_lastQueued.load() : 0;
 }
 
 double VideoDecoder::AverageDecodeMs() {

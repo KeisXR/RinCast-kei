@@ -40,6 +40,7 @@ struct XrSwapchainGl {
     std::vector<GLuint> fbos;
     GLuint depth = 0;
     uint32_t acquired = 0;
+    bool hasAcquired = false;
 };
 
 struct EyeView {
@@ -75,8 +76,8 @@ class XrContext {
     bool Visible() const { return m_state == XR_SESSION_STATE_VISIBLE || m_state == XR_SESSION_STATE_FOCUSED; }
 
     bool BeginFrame(FrameState& frame);
-    // Renders into the eye swapchain image; returns its FBO bound.
-    void BindEye(int eye);
+    // Renders into the eye swapchain image; returns false if acquisition failed.
+    bool BindEye(int eye);
     void EndFrame(const FrameState& frame, const std::vector<const XrCompositionLayerBaseHeader*>& underlays,
                   bool projectionHasAlpha, const std::vector<const XrCompositionLayerBaseHeader*>& overlays,
                   bool eyeLayer = true);
@@ -134,6 +135,8 @@ class XrContext {
     bool HandTracking() const { return m_handTracking; }
     // Recentering / boundary changes: incremented whenever the app space moves.
     int SpaceGeneration() const { return m_spaceGeneration; }
+    int RecenterGeneration() const { return m_recenterGeneration; }
+    XrTime RecenterChangeTime() const { return m_recenterChangeTime; }
     int64_t ToMonotonicNs(XrTime t) const;
     XrTime FromMonotonicNs(int64_t ns) const;
     bool HeadsetMounted() const { return m_mounted; }
@@ -159,19 +162,28 @@ class XrContext {
     XrReferenceSpaceType m_appSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     bool m_preferStage = false;
     XrSpace m_viewSpace = XR_NULL_HANDLE;
+    XrSpace m_localSpace = XR_NULL_HANDLE;
     XrSessionState m_state = XR_SESSION_STATE_UNKNOWN;
     bool m_running = false;
     bool m_mounted = true;
     int m_spaceGeneration = 0;
+    int m_recenterGeneration = 0;
+    XrTime m_recenterChangeTime = 0;
+    int64_t m_lastRecenterEventNs = 0;
+    bool m_haveLocalInApp = false;
+    Pose m_lastLocalInApp;
     std::vector<std::string> m_extensions;
     std::string m_runtimeName;
     uint32_t m_recommendedWidth = 0, m_recommendedHeight = 0;
     XrSwapchainGl m_eyes[2];
+    void ApplyPendingWorkers();
+
     std::vector<float> m_refreshRates;
     float m_requestedHz = 0;
     float m_targetHz = 0;  // the supported rate nearest m_requestedHz
     int64_t m_refreshCheckNs = 0;
     bool m_rateLoweredBySystem = false;  // the headset moved the display off the rate asked for (heat)
+    bool m_thermalThrottled = false;     // set via XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT on warning/impaired
     bool m_cylinder = false;
     // Linux: the runtime takes the GL ES context under XR_KHR_opengl_enable (no ES extension).
     bool m_glNotEs = false;
@@ -183,6 +195,7 @@ class XrContext {
     // Worker thread IDs registered before the session became READY are applied once it does.
     std::mutex m_workerThreadsMutex;
     std::vector<int32_t> m_workerThreads;
+    bool m_workersDirty = false;
 
     XrPassthroughFB m_passthrough = XR_NULL_HANDLE;
     XrPassthroughLayerFB m_passthroughLayer = XR_NULL_HANDLE;
