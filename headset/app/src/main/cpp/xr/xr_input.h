@@ -35,7 +35,7 @@ class XrInput {
    public:
     bool Init(XrContext& xr, const std::vector<ControllerProfile>& profiles);
     // Sync actions and locate poses at `time` (pass a future time for prediction).
-    void Update(XrTime time);
+    void Update(XrTime time, bool ignoreUntouchedStick = false);
     // Locate grip poses at another time (used for the stream's predicted poses).
     void Locate(XrTime time, HandInput hands[2]);
     // One controller's grip at `time`, from any thread (XrContext::LocateSpace locks).

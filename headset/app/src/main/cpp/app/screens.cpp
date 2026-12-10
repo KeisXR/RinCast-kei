@@ -1025,6 +1025,8 @@ bool PageGeneral(Ui& ui, const Rect& body) {
     changed |= CheckRow(ui, l, "menu-switch", Tr("general.menuSwitch"), s.menuSwitchesMode, Tr("general.menuSwitchHint"));
     changed |= CheckRow(ui, l, "freeze-hands", Tr("general.freezeHands"), s.freezeHandsOnDesktop, Tr("general.freezeHandsHint"));
     changed |= CheckRow(ui, l, "stats-sticks", Tr("general.statsSticks"), s.statsSticks, Tr("general.statsSticksHint"));
+    changed |= CheckRow(ui, l, "stick-touch", Tr("general.ignoreUntouchedStick"), s.ignoreUntouchedStick,
+                        Tr("general.ignoreUntouchedStickHint"));
     Section(ui, l, Tr("general.screenshots"));
     changed |= CheckRow(ui, l, "autosend", Tr("general.autoSaveToPc"), s.autoSendScreenshots, Tr("general.autoSaveToPcHint"));
     // SteamVR's play space; on the VR quality page there's no room. (PICO always uses the

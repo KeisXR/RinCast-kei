@@ -44,6 +44,16 @@ if(MSVC)
 endif()
 add_test(NAME mic-settings COMMAND mic-settings-tests)
 
+# Thumbstick touch gating (drift suppression): filter logic and settings round trip.
+add_executable(thumbstick-filter-tests thumbstick_filter_tests.cpp ../app/src/main/cpp/app/settings.cpp)
+target_compile_features(thumbstick-filter-tests PRIVATE cxx_std_20)
+target_include_directories(thumbstick-filter-tests PRIVATE ../app/src/main/cpp ../../shared/include ../../third_party)
+target_compile_definitions(thumbstick-filter-tests PRIVATE NOMINMAX)
+if(MSVC)
+  target_compile_options(thumbstick-filter-tests PRIVATE /utf-8)
+endif()
+add_test(NAME thumbstick-filter COMMAND thumbstick-filter-tests)
+
 # Optional host test of the actual OpenXR mask lifecycle. GLES headers are needed
 # by xr_context.h, but no graphics libraries or headset are used by this test.
 set(RINCAST_GLES_HEADERS "" CACHE PATH "Directory containing EGL/, GLES2/, GLES3/ and KHR/ headers")
