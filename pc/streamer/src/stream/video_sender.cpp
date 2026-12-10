@@ -29,8 +29,12 @@ uint32_t VideoSender::PacingKbps() const {
 }
 
 void VideoSender::SetMaxBitrate(uint32_t kbps) {
-    m_maxKbps = kbps;
-    if (!m_adaptive || m_targetKbps > kbps) m_targetKbps = kbps;
+    const uint32_t prevMax = m_maxKbps.exchange(kbps);
+    if (!m_adaptive || m_targetKbps > kbps) {
+        m_targetKbps = kbps;
+    } else if (m_targetKbps >= prevMax && m_connection && m_connection->IsLanPath()) {
+        m_targetKbps = kbps;
+    }
 }
 
 void VideoSender::Send(const EncodedFrame& frame, const void* metadata, uint16_t metadataSize, uint8_t extraFlags,

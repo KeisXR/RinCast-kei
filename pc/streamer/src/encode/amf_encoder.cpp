@@ -178,9 +178,10 @@ class AmfEncoder final : public VideoEncoder {
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET,
                                        config.desktop ? AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_BALANCED
                                                       : AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED);
-                optional(AMF_VIDEO_ENCODER_AV1_AQ_MODE,
-                         int64_t(aq ? AMF_VIDEO_ENCODER_AV1_AQ_MODE_CAQ : AMF_VIDEO_ENCODER_AV1_AQ_MODE_NONE), aq);
-                optional(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE, true, twoPass);
+                if (aq) optional(AMF_VIDEO_ENCODER_AV1_AQ_MODE, int64_t(AMF_VIDEO_ENCODER_AV1_AQ_MODE_CAQ), aq);
+                else tune(AMF_VIDEO_ENCODER_AV1_AQ_MODE, int64_t(AMF_VIDEO_ENCODER_AV1_AQ_MODE_NONE));
+                if (twoPass) optional(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE, true, twoPass);
+                else tune(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE, false);
                 tune(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_SKIP_FRAME, false);
                 if (vr) {
                     tune(AMF_VIDEO_ENCODER_AV1_HIGH_MOTION_QUALITY_BOOST, false);
@@ -190,6 +191,10 @@ class AmfEncoder final : public VideoEncoder {
                     tune(AMF_VIDEO_ENCODER_AV1_SCREEN_CONTENT_TOOLS, false);
                 }
                 if (config.tenBit) m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC,
+                                       AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+                tune(AMF_VIDEO_ENCODER_AV1_OUTPUT_MATRIX_COEFF, AMF_COLOR_MATRIX_COEFF_BT_709);
                 break;
         }
         const amf::AMF_SURFACE_FORMAT fmt = config.tenBit ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;

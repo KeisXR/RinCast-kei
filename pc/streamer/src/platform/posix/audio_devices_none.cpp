@@ -29,6 +29,7 @@ MicPlayer::~MicPlayer() { Stop(); }
 bool MicPlayer::Start(const wchar_t*, const wchar_t*) { return false; }
 void MicPlayer::Stop() { m_running = false; }
 void MicPlayer::PushPacket(const uint8_t*, size_t) {}
+void MicPlayer::DecodeLoop() {}
 void MicPlayer::Run() {}
 
 }  // namespace rcs

@@ -127,6 +127,8 @@ class ClientSession : public std::enable_shared_from_this<ClientSession> {
     // reported to the headset once a second (rc::msg::kVrPoseWait).
     std::vector<int64_t> m_poseWaits;
     int64_t m_poseWaitPeriodNs = 0, m_poseWaitSentNs = 0;
+    std::vector<uint32_t> m_rxSamplesUs;
+    int64_t m_rxLogNs = 0;
     HelloInfo m_hello;
     std::string m_clientPk;
     std::vector<uint8_t> m_welcome;
