@@ -56,6 +56,7 @@ class VrStream {
     bool Start();
     void Stop();
     void RequestKeyframe() { m_sender.RequestKeyframe(); }
+    void SetMaxBitrate(uint32_t kbps) { m_sender.SetMaxBitrate(kbps); }
     // The headset left the VR view: nothing is encoded or sent, but the game's frames still
     // count for Running(). Resuming starts with a keyframe.
     void SetPaused(bool paused) {

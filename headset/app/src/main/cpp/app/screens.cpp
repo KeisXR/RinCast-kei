@@ -693,19 +693,32 @@ bool PageVrQuality(Ui& ui, const Rect& body) {
 
     Column c{body.x + w + gap, body.y - scroll, w};
     Section(ui, c, Tr("vr.bitrateSection"));
+    static float dragBitrate = -1;
     const bool usePc = s.vrBitrateMbps == 0;
     // The PC tells what its own limit is once connected.
     const int pcLimit = app.ServerInfo().value("vrBitrateMbps", 0);
     bool followPc = usePc;
     if (CheckRow(ui, c, "bitrate-pc", Tr("vr.usePcLimit"), followPc)) {
+        dragBitrate = -1;
         s.vrBitrateMbps = followPc ? 0 : pcLimit > 0 ? pcLimit : 150;
         changed = true;
     }
-    float bitrate = usePc ? float(std::max(20, pcLimit)) : float(s.vrBitrateMbps);
-    const std::string bitrateText = !usePc ? std::to_string(int(bitrate)) + " Mbps" : pcLimit > 0 ? std::to_string(pcLimit) + " Mbps" : Tr("vr.setOnPc");
-    if (BarRow(ui, c, "bitrate", Tr("vr.bitrateLabel"), bitrate, 20, 500, 20, bitrateText, !usePc)) {
-        s.vrBitrateMbps = int(bitrate);
-        changed = true;
+    if (usePc) dragBitrate = -1;
+    float bitrate = (!usePc && dragBitrate >= 0) ? dragBitrate
+                    : usePc                      ? float(std::max(20, pcLimit))
+                                                 : float(s.vrBitrateMbps);
+    const std::string bitrateText = !usePc       ? std::to_string(int(std::round(bitrate))) + " Mbps"
+                                    : pcLimit > 0 ? std::to_string(pcLimit) + " Mbps"
+                                                  : Tr("vr.setOnPc");
+    if (BarRow(ui, c, "bitrate", Tr("vr.bitrateLabel"), bitrate, 20, 500, 20, bitrateText, !usePc))
+        dragBitrate = bitrate;
+    if (dragBitrate >= 0 && !ui.IsHeld("bitrate")) {
+        const int committed = int(std::round(dragBitrate));
+        dragBitrate = -1;
+        if (!usePc && committed != s.vrBitrateMbps) {
+            s.vrBitrateMbps = committed;
+            changed = true;
+        }
     }
     changed |= CheckRow(ui, c, "adaptive", Tr("vr.adaptive"), s.adaptiveBitrate);
     Section(ui, c, Tr("vr.tracking"));
