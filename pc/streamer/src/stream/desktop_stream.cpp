@@ -50,7 +50,7 @@ void DesktopStream::Run() {
 
     while (m_running) {
         const int64_t wait = pacer.WaitNs(rc::NowNs(), m_active);
-        auto result = capture.Capture(UINT(wait / 1'000'000));
+        auto result = capture.Capture(UINT((wait + 999'999) / 1'000'000));
         if (result == DesktopCapture::Result::ModeChanged) {
             // Carries on scaled into the old size until the session sets the stream up again.
             if (m_onModeChanged) m_onModeChanged();
@@ -72,7 +72,9 @@ void DesktopStream::Run() {
         if (decision == DesktopPacer::Decision::Repeat) capture.Recompose();  // keyframe/recovery or heartbeat
         pacer.TakePicture();
 
-        const uint32_t encoderKbps = pacer.EncoderKbps(m_sender.TargetBitrateKbps(), m_config.width, m_config.height);
+        const uint32_t encoderKbps =
+            pacer.EncoderKbps(m_sender.TargetBitrateKbps(), m_config.width, m_config.height,
+                              m_sender.MaxBitrateKbps(), m_config.adaptive);
         if (encoderKbps != appliedKbps) {
             encoder->SetBitrate(encoderKbps);
             appliedKbps = encoderKbps;
@@ -84,10 +86,13 @@ void DesktopStream::Run() {
         if (!encoder->Encode(converter.Output(), keyframe, out)) {
             RC_LOGW("Desktop encode failed; re-initializing");
             m_sender.RequestKeyframe();
-            initAll();
+            while (m_running && !initAll()) rc::SleepMs(500);
+            if (!m_running || !encoder) break;
+            appliedKbps = m_sender.TargetBitrateKbps();
             continue;
         }
         const int64_t encEnd = rc::NowNs();
+        const bool recovery = m_sender.TakeRecovery();
         rc::DesktopFrameMetadata meta{};
         meta.width = m_config.width;
         meta.height = m_config.height;
@@ -96,7 +101,9 @@ void DesktopStream::Run() {
         const POINT cursor = capture.CursorPosition();
         meta.cursorX = cursor.x;
         meta.cursorY = cursor.y;
-        m_sender.Send(out, &meta, sizeof(meta), 0, rc::NsToMs(encEnd - encStart));
+        EncodedFrame sendFrame = std::move(out);
+        out = {};
+        QueueSend(std::move(sendFrame), meta, rc::NsToMs(encEnd - encStart), recovery);
         pacer.OnSent(t);
     }
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);

@@ -224,6 +224,7 @@ struct ControllerState {
 enum TrackingFlags : uint8_t {
     kTrackHmdValid = 1 << 0,
     kTrackRecentered = 1 << 1,
+    kTrackPoseBackup = 1 << 2,  // early safety pose (not counted in PC pose-wait phase telemetry)
 };
 
 struct TrackingPayload {

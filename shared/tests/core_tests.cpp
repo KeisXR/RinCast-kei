@@ -1268,6 +1268,121 @@ static void TestBatteryExtension() {
     CHECK(SanitizeBattery({0.8f, kBatteryValid | 0x80000000u}).flags == kBatteryValid);
 }
 
+static void TestVideoReassemblyReorderAndLoss() {
+    std::vector<ReceivedFrame> done;
+    VideoReassembler r([&](ReceivedFrame&& f) { done.push_back(std::move(f)); });
+    const uint8_t payload[] = {0, 0, 'w', 'x', 'y', 'z'};
+    auto sendFrag = [&](uint32_t frameIdx, uint16_t fragIdx, bool key = false) {
+        VideoFragmentHeader h{};
+        h.streamId = 1;
+        h.codec = uint8_t(VideoCodec::HEVC);
+        h.frameFlags = key ? kVideoKeyframe : 0;
+        h.fecGroupSize = 2;
+        h.frameIndex = frameIdx;
+        h.fragmentCount = 2;
+        h.fragmentIndex = fragIdx;
+        h.frameSize = sizeof(payload);
+        std::vector<uint8_t> pkt(sizeof(h) + 3);
+        std::memcpy(pkt.data(), &h, sizeof(h));
+        std::memcpy(pkt.data() + sizeof(h), payload + fragIdx * 3, 3);
+        r.HandleFragment(pkt.data(), pkt.size());
+    };
+    auto sendParity = [&](uint32_t frameIdx) {
+        VideoParityHeader ph{};
+        ph.streamId = 1;
+        ph.fecGroupSize = 2;
+        ph.groupIndex = 0;
+        ph.frameIndex = frameIdx;
+        ph.fragmentCount = 2;
+        ph.lastFragmentSize = 3;
+        ph.frameSize = sizeof(payload);
+        std::vector<uint8_t> parity(sizeof(ph) + 3);
+        std::memcpy(parity.data(), &ph, sizeof(ph));
+        for (int i = 0; i < 3; i++) parity[sizeof(ph) + i] = uint8_t(payload[i] ^ payload[i + 3]);
+        r.HandleParity(parity.data(), parity.size());
+    };
+
+    // Frame 1 arrives only partially; frame 2 finishes first and should wait within reorder grace.
+    sendFrag(1, 0, true);
+    sendFrag(2, 0);
+    sendFrag(2, 1);
+    // Trailing parity/duplicate fragment while frame 2 sits in m_completed must not recreate m_pending[2].
+    sendParity(2);
+    sendFrag(2, 0);
+    CHECK(done.empty());
+    // Frame 1 finishes before grace expiry: both flush in order with zero reported loss.
+    sendFrag(1, 1, true);
+    CHECK(done.size() == 2);
+    if (done.size() == 2) {
+        CHECK(done[0].frameIndex == 1);
+        CHECK(done[1].frameIndex == 2);
+    }
+    {
+        const ReassemblyStats s1 = r.TakeStats();
+        CHECK(s1.framesLost == 0);
+        CHECK(s1.fragmentsLost == 0);
+    }
+
+    // Real loss: frame 5 expires, then frame 6 completes -> monotonic count stays at 1 lost frame total.
+    // First test steady-state (m_hasComplete == true) reordering on frames 3 & 4.
+    done.clear();
+    sendFrag(3, 0);
+    sendFrag(4, 0);
+    sendFrag(4, 1);
+    sendParity(4);
+    CHECK(done.empty());
+    sendFrag(3, 1);
+    CHECK(done.size() == 2);
+    if (done.size() == 2) {
+        CHECK(done[0].frameIndex == 3);
+        CHECK(done[1].frameIndex == 4);
+    }
+    {
+        const ReassemblyStats s2 = r.TakeStats();
+        CHECK(s2.framesLost == 0);
+        CHECK(s2.fragmentsLost == 0);
+    }
+
+    done.clear();
+    sendFrag(5, 0);
+    CHECK(r.Expire(NowNs() + 100'000'000LL, 20'000'000LL));
+    {
+        const ReassemblyStats s3 = r.TakeStats();
+        CHECK(s3.framesLost == 1);
+    }
+    sendFrag(6, 0);
+    sendFrag(6, 1);
+    CHECK(done.size() == 1 && done[0].frameIndex == 6);
+    {
+        const ReassemblyStats s4 = r.TakeStats();
+        CHECK(s4.framesLost == 0);
+    }
+    CHECK(!r.Expire(NowNs(), 20'000'000LL));
+
+    // Reorder grace expires after 4 ms: a dropped older frame no longer blocks newer frames for
+    // an entire 90 Hz / 120 Hz display period, and flushed frames carry the flush timestamp.
+    done.clear();
+    const int64_t graceStartNs = NowNs();
+    sendFrag(7, 0);
+    sendFrag(8, 0);
+    sendFrag(8, 1);
+    CHECK(done.empty());
+    while (NowNs() - graceStartNs < 5'000'000LL) SleepMs(1);
+    sendFrag(9, 0);
+    sendFrag(9, 1);
+    CHECK(done.size() == 2);
+    if (done.size() == 2) {
+        CHECK(done[0].frameIndex == 8);
+        CHECK(done[1].frameIndex == 9);
+        CHECK(done[0].completeNs - done[0].firstFragmentNs >= 4'000'000LL);
+    }
+    {
+        const ReassemblyStats s5 = r.TakeStats();
+        CHECK(s5.framesLost == 1);
+        CHECK(s5.fragmentsLost == 1);
+    }
+}
+
 int main() {
     TestControllerTrackingExtensions();
     TestBatteryExtension();
@@ -1291,6 +1406,7 @@ int main() {
 #endif
     TestIdentity();
     TestVideoReassemblyOrder();
+    TestVideoReassemblyReorderAndLoss();
     TestPacing();
     TestHandshakeAndTransport();
     std::printf(g_failures ? "%d FAILURES\n" : "ALL TESTS PASSED\n", g_failures);

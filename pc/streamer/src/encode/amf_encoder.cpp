@@ -1,4 +1,5 @@
 // AMD AMF encoder (runtime amfrt64.dll ships with the Radeon driver).
+#include <mutex>
 #include <thread>
 
 #include "amf/include/components/VideoEncoderAV1.h"
@@ -100,7 +101,7 @@ class AmfEncoder final : public VideoEncoder {
                 // CBR must not pad frames with filler data (wasted bandwidth); HRD keeps every frame
                 // within the VBV, so frame sizes (and so transfer times) stay bounded.
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE, false);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_ENFORCE_HRD, true);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_ENFORCE_HRD, config.enforceHrd);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, int64_t(kQueryTimeoutMs));
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_B_PIC_PATTERN, 0);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_IDR_PERIOD, 0);
@@ -110,6 +111,7 @@ class AmfEncoder final : public VideoEncoder {
                                                       : AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_ENABLE_VBAQ, aq);
                 optional(AMF_VIDEO_ENCODER_PREENCODE_ENABLE, int64_t(AMF_VIDEO_ENCODER_PREENCODE_ENABLED), twoPass);
+                tune(AMF_VIDEO_ENCODER_RATE_CONTROL_SKIP_FRAME_ENABLE, false);
                 if (vr) {
                     tune(AMF_VIDEO_ENCODER_HIGH_MOTION_QUALITY_BOOST_ENABLE, false);
                     tune(AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE, false);
@@ -129,7 +131,7 @@ class AmfEncoder final : public VideoEncoder {
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, bps);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, vbv);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE, false);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, true);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, config.enforceHrd);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, int64_t(kQueryTimeoutMs));
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, 0);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_LOWLATENCY_MODE, true);
@@ -137,12 +139,15 @@ class AmfEncoder final : public VideoEncoder {
                                        config.desktop ? AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_BALANCED
                                                       : AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, aq);
-                optional(AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE, true, twoPass);
+                if (twoPass) optional(AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE, true, twoPass);
+                else tune(AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE, false);
+                tune(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE, false);
                 if (vr) {
                     tune(AMF_VIDEO_ENCODER_HEVC_HIGH_MOTION_QUALITY_BOOST_ENABLE, false);
                     tune(AMF_VIDEO_ENCODER_HEVC_PRE_ANALYSIS_ENABLE, false);
                     tune(AMF_VIDEO_ENCODER_HEVC_MAX_NUM_REFRAMES, kVrRefFrames);
                 }
+                if (config.multiHwInstance) tune(AMF_VIDEO_ENCODER_HEVC_MULTI_HW_INSTANCE_ENCODE, true);
                 if (config.tenBit) {
                     m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE, AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10);
                     m_encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
@@ -163,7 +168,7 @@ class AmfEncoder final : public VideoEncoder {
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, bps);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, vbv);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_FILLER_DATA, false);
-                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_ENFORCE_HRD, true);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_ENFORCE_HRD, config.enforceHrd);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, int64_t(kQueryTimeoutMs));
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_GOP_SIZE, 0);
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE,
@@ -173,9 +178,11 @@ class AmfEncoder final : public VideoEncoder {
                 m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET,
                                        config.desktop ? AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_BALANCED
                                                       : AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED);
-                optional(AMF_VIDEO_ENCODER_AV1_AQ_MODE,
-                         int64_t(aq ? AMF_VIDEO_ENCODER_AV1_AQ_MODE_CAQ : AMF_VIDEO_ENCODER_AV1_AQ_MODE_NONE), aq);
-                optional(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE, true, twoPass);
+                if (aq) optional(AMF_VIDEO_ENCODER_AV1_AQ_MODE, int64_t(AMF_VIDEO_ENCODER_AV1_AQ_MODE_CAQ), aq);
+                else tune(AMF_VIDEO_ENCODER_AV1_AQ_MODE, int64_t(AMF_VIDEO_ENCODER_AV1_AQ_MODE_NONE));
+                if (twoPass) optional(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE, true, twoPass);
+                else tune(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE, false);
+                tune(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_SKIP_FRAME, false);
                 if (vr) {
                     tune(AMF_VIDEO_ENCODER_AV1_HIGH_MOTION_QUALITY_BOOST, false);
                     tune(AMF_VIDEO_ENCODER_AV1_PRE_ANALYSIS_ENABLE, false);
@@ -184,6 +191,10 @@ class AmfEncoder final : public VideoEncoder {
                     tune(AMF_VIDEO_ENCODER_AV1_SCREEN_CONTENT_TOOLS, false);
                 }
                 if (config.tenBit) m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
+                m_encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC,
+                                       AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+                tune(AMF_VIDEO_ENCODER_AV1_OUTPUT_MATRIX_COEFF, AMF_COLOR_MATRIX_COEFF_BT_709);
                 break;
         }
         const amf::AMF_SURFACE_FORMAT fmt = config.tenBit ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
@@ -192,8 +203,22 @@ class AmfEncoder final : public VideoEncoder {
             RC_LOGE("AMF: encoder init failed (%d)", int(res));
             return false;
         }
-        RC_LOGI("AMF %s %ux%u @%.0f fps, %u kbps%s%s", CodecName(config.codec), config.width, config.height, config.fps,
-                config.bitrateKbps, aq ? ", AQ" : "", twoPass ? ", two-pass" : "");
+        if (config.codec == rc::VideoCodec::HEVC) {
+            amf::AMFCapsPtr caps;
+            if (m_encoder->GetCaps(&caps) == AMF_OK && caps) {
+                amf_int64 hwInstances = -1, maxThroughput = -1;
+                bool qtSupport = false;
+                caps->GetProperty(AMF_VIDEO_ENCODER_HEVC_CAP_NUM_OF_HW_INSTANCES, &hwInstances);
+                caps->GetProperty(AMF_VIDEO_ENCODER_HEVC_CAP_QUERY_TIMEOUT_SUPPORT, &qtSupport);
+                caps->GetProperty(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_THROUGHPUT, &maxThroughput);
+                RC_LOGI("AMF HEVC caps: hwInstances=%lld queryTimeout=%d maxThroughputMBs=%lld%s",
+                        (long long)hwInstances, int(qtSupport), (long long)maxThroughput,
+                        config.multiHwInstance ? ", multiHwRequested" : "");
+            }
+        }
+        RC_LOGI("AMF %s %ux%u @%.0f fps, %u kbps%s%s%s", CodecName(config.codec), config.width, config.height, config.fps,
+                config.bitrateKbps, aq ? ", AQ" : "", twoPass ? ", two-pass" : "",
+                config.enforceHrd ? "" : ", no-HRD");
         return true;
     }
 
@@ -221,6 +246,11 @@ class AmfEncoder final : public VideoEncoder {
         }
         m_frames++;
         AMF_RESULT res = m_encoder->SubmitInput(surface);
+        if (res == AMF_INPUT_FULL) {
+            amf::AMFDataPtr drained;
+            m_encoder->QueryOutput(&drained);
+            res = m_encoder->SubmitInput(surface);
+        }
         if (res != AMF_OK && res != AMF_NEED_MORE_INPUT) {
             RC_LOGW("AMF: SubmitInput failed (%d)", int(res));
             return false;
@@ -233,10 +263,18 @@ class AmfEncoder final : public VideoEncoder {
         // sleeping: a Sleep would add up to a timer tick to every frame, and the yield lets
         // the game's threads run first.
         const int64_t deadline = rc::NowNs() + int64_t(kQueryTimeoutMs) * 1'000'000;
+        int polls = 0;
         while (rc::NowNs() < deadline) {
+            polls++;
             amf::AMFDataPtr data;
             res = m_encoder->QueryOutput(&data);
             if (res == AMF_OK && data) {
+                if (polls > 1) {
+                    static std::once_flag logged;
+                    std::call_once(logged, [polls] {
+                        RC_LOGW("AMF: QueryOutput spun %d polls (timeout wait may be unsupported)", polls);
+                    });
+                }
                 amf::AMFBufferPtr buffer(data);
                 const auto* p = static_cast<const uint8_t*>(buffer->GetNative());
                 out.data.assign(p, p + buffer->GetSize());
@@ -293,8 +331,11 @@ class AmfEncoder final : public VideoEncoder {
    private:
     static constexpr int kQueryTimeoutMs = 100;
 
-    // One frame of VBV (two for desktop content, for sudden full-screen changes).
-    int64_t Vbv(int64_t bps) const { return int64_t(double(bps) / m_config.fps) * (m_config.desktop ? 2 : 1); }
+    // One frame of VBV by default (two for desktop content, for sudden full-screen changes).
+    int64_t Vbv(int64_t bps) const {
+        const int frames = m_config.vbvFrames > 0 ? m_config.vbvFrames : (m_config.desktop ? 2 : 1);
+        return int64_t(double(bps) / m_config.fps) * frames;
+    }
 
     amf::AMFContextPtr m_context;
     amf::AMFComponentPtr m_encoder;

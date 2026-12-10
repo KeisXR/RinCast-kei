@@ -33,20 +33,38 @@ class LaserSleep {
 
 // X (left primary) / A (right primary) pressed and let go quickly sends the PC's back and
 // forward mouse buttons. Pressing secondary (Y/B) during the press marks it as a chord (e.g.
-// A+B held for the menu), so releasing never fires a tap.
+// A+B held for the menu, X+Y held for the keyboard), so releasing never fires a tap or long press.
 class ButtonTaps {
    public:
-    static constexpr float kMaxTapS = 0.45f;  // held longer: not a tap
+    static constexpr float kMaxTapS = 0.45f;    // held longer: not a tap
+    static constexpr float kLongHoldS = 0.50f;  // held without chord: single-button long press
 
     // `pressed`: primary button per hand (X/A). `chorded`: button that shares a chord (Y/B).
     // `usable`: a controller that can tap (not a tracked hand). `tapped` says per hand whether
-    // a tap ended in this update.
-    void Update(const bool pressed[2], const bool chorded[2], const bool usable[2], float dt, bool tapped[2]);
+    // a tap ended in this update. `longPressed` (optional) fires once when held >= kLongHoldS
+    // without a chord.
+    void Update(const bool pressed[2], const bool chorded[2], const bool usable[2], float dt, bool tapped[2],
+                bool longPressed[2] = nullptr);
     bool Down(int hand) const { return m_down[hand]; }
 
    private:
     bool m_down[2] = {false, false};
     bool m_chord[2] = {false, false};
+    bool m_longFired[2] = {false, false};
+    float m_held[2] = {0, 0};
+};
+
+// Trigger press and quick release while pointing at empty space outside any window.
+class EmptySpaceClick {
+   public:
+    static constexpr float kMaxClickS = 0.55f;
+
+    void Update(const bool usable[2], const bool onEmpty[2], const bool triggerDown[2], const bool triggerPressed[2],
+                const bool triggerReleased[2], float dt, bool clicked[2]);
+    void Reset();
+
+   private:
+    bool m_armed[2] = {false, false};
     float m_held[2] = {0, 0};
 };
 

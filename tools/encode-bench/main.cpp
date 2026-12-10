@@ -19,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../../pc/streamer/src/capture/desktop_capture.h"
@@ -47,6 +48,9 @@ int main(int argc, char** argv) {
     std::string imagePath;         // pan over this picture instead of the desktop
     bool compareFoveated = false;  // also encode every frame with foveation, into <out>.fov
     bool onePass = false;          // --desktop without the streamer's second pass
+    bool synthetic = false;        // generate synthetic high-detail frame without Desktop Duplication
+    bool syncConv = false;         // wait on GPU color conversion before timing Encode()
+    bool splitDevice = false;      // encode on a separate ID3D11Device via shared YUV + ID3D11Fence
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto next = [&] { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -67,6 +71,12 @@ int main(int argc, char** argv) {
             ec.splitFrame = false;
         } else if (a == "--no-aq") {
             ec.adaptiveQuant = false;
+        } else if (a == "--no-hrd") {
+            ec.enforceHrd = false;
+        } else if (a == "--vbv-frames") {
+            ec.vbvFrames = std::stoi(next());
+        } else if (a == "--multi-hw") {
+            ec.multiHwInstance = true;
         } else if (a == "--two-pass") {
             ec.twoPass = true;
         } else if (a == "--one-pass") {
@@ -75,6 +85,12 @@ int main(int argc, char** argv) {
             ec.foveated = true;
         } else if (a == "--moving") {
             moving = true;
+        } else if (a == "--synthetic") {
+            synthetic = true;
+        } else if (a == "--sync-conv") {
+            syncConv = true;
+        } else if (a == "--split-device") {
+            splitDevice = true;
         } else if (a == "--image") {
             imagePath = next();
         } else if (a == "--compare-foveated") {
@@ -100,26 +116,39 @@ int main(int argc, char** argv) {
 
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     auto monitors = EnumerateMonitors();
-    if (monitors.empty()) return 1;
-    const auto& mon = monitors[0];
-    auto adapter = AdapterByLuid(mon.adapterLuid);
+    ComPtr<IDXGIAdapter1> adapter = !monitors.empty() ? AdapterByLuid(monitors[0].adapterLuid) : PreferredAdapter();
+    if (!adapter) {
+        std::printf("no DXGI adapter\n");
+        return 1;
+    }
     DXGI_ADAPTER_DESC ad{};
     adapter->GetDesc(&ad);
     ComPtr<ID3D11DeviceContext> ctx;
     auto dev = CreateDevice(adapter.Get(), &ctx);
+    if (!dev) return 1;
 
-    // One still of the desktop; frames are crops of it that pan around.
+    D3D11_TEXTURE2D_DESC sd{};
+    ID3D11Texture2D* panSource = nullptr;
     DesktopCapture cap;
-    if (!cap.Init(dev.Get(), mon, mon.width, mon.height)) {
-        std::printf("capture init failed\n");
-        return 1;
+    bool haveCap = false;
+    if (imagePath.empty() && !synthetic && !monitors.empty()) {
+        if (cap.Init(dev.Get(), monitors[0], monitors[0].width, monitors[0].height)) {
+            for (int i = 0; i < 40; i++) {
+                if (cap.Capture(50) == DesktopCapture::Result::NewFrame) {
+                    haveCap = true;
+                    break;
+                }
+            }
+        }
+        if (haveCap) {
+            cap.Recompose();
+            cap.Output()->GetDesc(&sd);
+            panSource = cap.Output();
+        } else {
+            std::printf("Desktop Duplication unavailable; falling back to synthetic source texture\n");
+            synthetic = true;
+        }
     }
-    for (int i = 0; i < 40; i++)
-        if (cap.Capture(50) == DesktopCapture::Result::NewFrame) break;
-    cap.Recompose();
-    D3D11_TEXTURE2D_DESC sd;
-    cap.Output()->GetDesc(&sd);
-    ID3D11Texture2D* panSource = cap.Output();
     ComPtr<ID3D11Texture2D> image;
     if (!imagePath.empty()) {
         int iw = 0, ih = 0, comp = 0;
@@ -128,20 +157,55 @@ int main(int argc, char** argv) {
             std::printf("can't read %s\n", imagePath.c_str());
             return 1;
         }
-        if (sd.Format == DXGI_FORMAT_B8G8R8A8_UNORM || sd.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS)
-            for (int p = 0; p < iw * ih; p++) std::swap(px[p * 4], px[p * 4 + 2]);
+        for (int p = 0; p < iw * ih; p++) std::swap(px[p * 4], px[p * 4 + 2]);
         sd.Width = UINT(iw);
         sd.Height = UINT(ih);
-        D3D11_TEXTURE2D_DESC id = sd;
-        id.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        id.MiscFlags = 0;
-        id.MipLevels = 1;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        sd.SampleDesc = {1, 0};
+        sd.Usage = D3D11_USAGE_DEFAULT;
+        sd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         D3D11_SUBRESOURCE_DATA init{px, UINT(iw) * 4, 0};
-        if (FAILED(dev->CreateTexture2D(&id, &init, &image))) {
+        if (FAILED(dev->CreateTexture2D(&sd, &init, &image))) {
             std::printf("can't create the image texture\n");
             return 1;
         }
         stbi_image_free(px);
+        panSource = image.Get();
+    } else if (synthetic || !panSource) {
+        const UINT sw = std::max(ec.width, 2560u);
+        const UINT sh = std::max(ec.height, 1440u);
+        std::vector<uint8_t> px(size_t(sw) * sh * 4);
+        for (UINT y = 0; y < sh; y++) {
+            uint8_t* row = px.data() + size_t(y) * sw * 4;
+            uint32_t rng = 0x9E3779B9u ^ (y * 2654435761u);
+            for (UINT x = 0; x < sw; x++) {
+                rng = rng * 1664525u + 1013904223u;
+                const uint8_t checker = (((x >> 4) ^ (y >> 4)) & 1) ? 40 : 0;
+                const uint8_t noise = uint8_t((rng >> 24) & 0x3F);
+                const uint8_t r = uint8_t(((x * 255u) / sw + checker + noise) & 0xFF);
+                const uint8_t g = uint8_t(((y * 255u) / sh + ((x + y) & 0x3F) + noise) & 0xFF);
+                const uint8_t b = uint8_t((((x ^ y) & 0xFF) + noise) & 0xFF);
+                row[x * 4 + 0] = b;
+                row[x * 4 + 1] = g;
+                row[x * 4 + 2] = r;
+                row[x * 4 + 3] = 255;
+            }
+        }
+        sd.Width = sw;
+        sd.Height = sh;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        sd.SampleDesc = {1, 0};
+        sd.Usage = D3D11_USAGE_DEFAULT;
+        sd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init{px.data(), sw * 4, 0};
+        if (FAILED(dev->CreateTexture2D(&sd, &init, &image))) {
+            std::printf("can't create synthetic texture\n");
+            return 1;
+        }
         panSource = image.Get();
     }
     D3D11_TEXTURE2D_DESC cd = sd;
@@ -196,10 +260,84 @@ float4 ps(V i) : SV_Target {
         dev->CreateSamplerState(&samp, &moveSampler);
     }
 
+    struct BenchWddmGuard {
+        UINT prevGpu = 2;
+        bool changed = false;
+        LONG(WINAPI* setFn)(HANDLE, UINT) = nullptr;
+        void Apply() {
+            using GetFn = LONG(WINAPI*)(HANDLE, UINT*);
+            using SetFn = LONG(WINAPI*)(HANDLE, UINT);
+            HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+            if (!gdi) return;
+            auto getFn = reinterpret_cast<GetFn>(GetProcAddress(gdi, "D3DKMTGetProcessSchedulingPriorityClass"));
+            setFn = reinterpret_cast<SetFn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass"));
+            if (getFn) getFn(GetCurrentProcess(), &prevGpu);
+            if (!setFn) return;
+            UINT target = 4;
+            LONG st = setFn(GetCurrentProcess(), target);
+            if (st < 0) {
+                target = 3;
+                st = setFn(GetCurrentProcess(), target);
+            }
+            if (st >= 0) changed = (target != prevGpu);
+            std::printf("WDDM GPU priority: target=%u (was %u) status=0x%08lx\n", target, prevGpu,
+                        static_cast<unsigned long>(st));
+        }
+        ~BenchWddmGuard() {
+            if (changed && setFn) setFn(GetCurrentProcess(), prevGpu);
+        }
+    } wddmGuard;
+    if (splitDevice) wddmGuard.Apply();
+
     ColorConverter conv;
-    if (!conv.Init(dev.Get(), ec.width, ec.height, ec.tenBit)) return 1;
+    if (!conv.Init(dev.Get(), ec.width, ec.height, ec.tenBit, splitDevice)) return 1;
     ec.inputFormat = conv.Format();
-    auto encoder = CreateEncoder(dev.Get(), ad.VendorId, ec);
+
+    ComPtr<ID3D11Device> encDev;
+    ComPtr<ID3D11Texture2D> sharedInputTex;
+    ComPtr<ID3D11Fence> convFence;
+    ComPtr<ID3D11DeviceContext4> ctx4;
+    HANDLE convFenceEvent = nullptr;
+    struct BenchEventGuard {
+        HANDLE* h = nullptr;
+        ~BenchEventGuard() {
+            if (h && *h) CloseHandle(*h), *h = nullptr;
+        }
+    } convFenceEventGuard{&convFenceEvent};
+    ID3D11Device* encoderDev = dev.Get();
+    ID3D11Texture2D* encInput = conv.Output();
+    if (splitDevice) {
+        auto sh = conv.SharedHandle();
+        std::printf("shared YUV mode: %s\n", !sh || !sh->handle ? "fallback (non-shared)" : sh->ntHandle ? "NT handle" : "KMT handle");
+        if (!sh || !sh->handle) return 1;
+        encDev = CreateDevice(adapter.Get());
+        if (!encDev) return 1;
+        ComPtr<IDXGIDevice> dxgi;
+        if (SUCCEEDED(encDev.As(&dxgi))) dxgi->SetGPUThreadPriority(7);
+        HRESULT openHr = E_FAIL;
+        if (sh->ntHandle) {
+            ComPtr<ID3D11Device1> encDev1;
+            if (SUCCEEDED(encDev.As(&encDev1))) openHr = encDev1->OpenSharedResource1(sh->handle, IID_PPV_ARGS(&sharedInputTex));
+        } else {
+            openHr = encDev->OpenSharedResource(sh->handle, IID_PPV_ARGS(&sharedInputTex));
+        }
+        if (FAILED(openHr) || !sharedInputTex) {
+            std::printf("OpenSharedResource failed (0x%08lx)\n", static_cast<unsigned long>(openHr));
+            return 1;
+        }
+        ComPtr<ID3D11Device5> dev5;
+        if (FAILED(dev.As(&dev5)) || FAILED(ctx.As(&ctx4)) ||
+            FAILED(dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&convFence)))) {
+            std::printf("CreateFence failed\n");
+            return 1;
+        }
+        convFenceEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!convFenceEvent) return 1;
+        encoderDev = encDev.Get();
+        encInput = sharedInputTex.Get();
+    }
+
+    auto encoder = CreateEncoder(encoderDev, ad.VendorId, ec);
     if (!encoder) return 1;
     // --compare-foveated: a second, foveated encoder gets exactly the same frames, so the
     // two outputs can be compared region by region (the panned desktop isn't repeatable).
@@ -208,7 +346,7 @@ float4 ps(V i) : SV_Target {
     if (compareFoveated) {
         EncoderConfig fc = ec;
         fc.foveated = true;
-        fovEncoder = CreateEncoder(dev.Get(), ad.VendorId, fc);
+        fovEncoder = CreateEncoder(encoderDev, ad.VendorId, fc);
         if (!fovEncoder) return 1;
         if (!outPath.empty()) fovOut.open(outPath + ".fov", std::ios::binary);
     }
@@ -232,10 +370,17 @@ float4 ps(V i) : SV_Target {
     }
 
     std::vector<double> times;
+    std::vector<double> convTimes;
     std::vector<size_t> sizes;
+    ComPtr<ID3D11Query> convEvent;
+    if (syncConv) {
+        D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+        dev->CreateQuery(&qd, &convEvent);
+    }
     size_t keyBytes = 0, recoveryBytes = 0;
     bool recoveryWasKey = false;
     uint64_t lastGoodTs = 0;
+    uint64_t convFenceSeq = 0;
     EncodedFrame ef;
     const UINT panW = sd.Width - cd.Width, panH = sd.Height - cd.Height;
     for (int i = 0; i < frames; i++) {
@@ -266,7 +411,26 @@ float4 ps(V i) : SV_Target {
         } else {
             ctx->CopySubresourceRegion(crop.Get(), 0, 0, 0, 0, panSource, 0, &box);
         }
+        const int64_t tc0 = rc::NowNs();
         conv.Convert(ctx.Get(), crop.Get());
+        if (convFence && ctx4) {
+            const uint64_t fenceVal = ++convFenceSeq;
+            ctx4->Signal(convFence.Get(), fenceVal);
+            ctx->Flush();
+            if (convFence->GetCompletedValue() < fenceVal) {
+                while (convFence->GetCompletedValue() < fenceVal) {
+                    ResetEvent(convFenceEvent);
+                    if (FAILED(convFence->SetEventOnCompletion(fenceVal, convFenceEvent))) break;
+                    WaitForSingleObject(convFenceEvent, 25);
+                }
+            }
+            convTimes.push_back(rc::NsToMs(rc::NowNs() - tc0));
+        } else if (convEvent) {
+            ctx->End(convEvent.Get());
+            ctx->Flush();
+            while (ctx->GetData(convEvent.Get(), nullptr, 0, 0) == S_FALSE) std::this_thread::yield();
+            convTimes.push_back(rc::NsToMs(rc::NowNs() - tc0));
+        }
         if (yuv) {
             ctx->CopyResource(staging.Get(), conv.Output());
             D3D11_MAPPED_SUBRESOURCE m{};
@@ -285,7 +449,7 @@ float4 ps(V i) : SV_Target {
             key = true;
         }
         const int64_t t0 = rc::NowNs();
-        if (!encoder->Encode(conv.Output(), key, ef)) {
+        if (!encoder->Encode(encInput, key, ef)) {
             std::printf("encode failed at frame %d\n", i);
             return 1;
         }
@@ -300,7 +464,7 @@ float4 ps(V i) : SV_Target {
         if (out && !lost) out.write(reinterpret_cast<const char*>(ef.data.data()), std::streamsize(ef.data.size()));
         if (fovEncoder) {
             EncodedFrame ff;
-            if (!fovEncoder->Encode(conv.Output(), key, ff)) return 1;
+            if (!fovEncoder->Encode(encInput, key, ff)) return 1;
             if (fovOut) fovOut.write(reinterpret_cast<const char*>(ff.data.data()), std::streamsize(ff.data.size()));
         }
     }
@@ -317,9 +481,18 @@ float4 ps(V i) : SV_Target {
         maxBytes = std::max(maxBytes, sizes[i]);
     }
     const double avgBytes = double(bytes) / double(sizes.size() - skip);
-    std::printf("%s %ux%u @%.0f, %u Mbps%s%s%s\n", encoder->Name(), ec.width, ec.height, ec.fps,
+    std::printf("%s %ux%u @%.0f, %u Mbps%s%s%s%s%s%s\n", encoder->Name(), ec.width, ec.height, ec.fps,
                 ec.bitrateKbps / 1000, ec.desktop ? ", desktop" : "", ec.foveated ? ", foveated" : "",
-                ec.splitFrame ? "" : ", no split");
+                ec.splitFrame ? "" : ", no split", ec.enforceHrd ? "" : ", no HRD",
+                ec.multiHwInstance ? ", multi-hw" : "", splitDevice ? ", split-device" : "");
+    if (convTimes.size() > skip) {
+        std::vector<double> ct(convTimes.begin() + skip, convTimes.end());
+        std::sort(ct.begin(), ct.end());
+        double csum = 0;
+        for (double v : ct) csum += v;
+        std::printf("conv ms:   avg %.2f  p50 %.2f  p95 %.2f  max %.2f\n", csum / double(ct.size()),
+                    ct[ct.size() / 2], ct[ct.size() * 95 / 100], ct.back());
+    }
     std::printf("encode ms: avg %.2f  p50 %.2f  p95 %.2f  max %.2f\n", sum / double(t.size()), t[t.size() / 2],
                 t[t.size() * 95 / 100], t.back());
     std::printf("frame KB: avg %.1f  max %.1f  keyframe %.1f\n", avgBytes / 1024, double(maxBytes) / 1024,

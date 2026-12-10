@@ -115,17 +115,25 @@ class VideoReassembler {
         }
     };
 
+    static constexpr int64_t kReorderGraceNs = 4'000'000;
+    static constexpr size_t kMaxCompletedHold = 2;
+
     // Creates the assembly on first sight; nullptr if the header contradicts it (or is absurd).
     Assembly* Find(uint32_t frameIndex, uint8_t streamId, uint16_t fragmentCount, uint8_t fecGroupSize,
                    uint32_t frameSize);
     static bool SetFragmentPayload(Assembly& a, size_t payload);
     void TryRecover(Assembly& a, uint16_t group);
     void TryComplete(uint32_t frameIndex);
+    void FlushReady(std::unique_lock<std::mutex>& lock, int64_t nowNs);
+    bool HasFreshOlderPending(uint32_t frameIndex, int64_t nowNs) const;
 
     FrameHandler m_handler;
     std::map<uint32_t, Assembly> m_pending;
+    std::map<uint32_t, ReceivedFrame> m_completed;
     uint32_t m_lastComplete = 0;
+    uint32_t m_countedFrame = 0;
     bool m_hasComplete = false;
+    bool m_hasCounted = false;
     bool m_lostSinceExpire = false;
     ReassemblyStats m_stats;
     std::mutex m_mutex;

@@ -47,6 +47,29 @@ void WindowManager::RenderChrome(Window& w, HitZone hover) {
     constexpr float kPxPerM = 1400.0f;
     const int ch = std::max(48, int(std::round(w.ChromeHeightM() * kPxPerM)));
     const int cw = std::max(ch, int(std::round(layout.pillPanelWidthM * kPxPerM)));
+
+    auto mixU64 = [](uint64_t& h, uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    uint64_t h = 14695981039346656037ULL;
+    mixU64(h, uint64_t(cw));
+    mixU64(h, uint64_t(ch));
+    mixU64(h, uint64_t(hover));
+    mixU64(h, uint64_t(layout.items.size()));
+    mixU64(h, uint64_t(std::lround(w.ChromeScale() * 1000.f)));
+    mixU64(h, uint64_t(std::lround((layout.pillX1 - layout.pillX0) * 1e4f)));
+    for (const ChromeItem& item : layout.items) {
+        mixU64(h, uint64_t(item.zone));
+        mixU64(h, uint64_t(item.active ? 1 : 0) | (uint64_t(item.danger ? 1 : 0) << 1));
+        mixU64(h, uint64_t(std::lround(item.cx * 1e4f)));
+        mixU64(h, uint64_t(std::lround((item.x1 - item.x0) * 1e4f)));
+        if (item.icon) {
+            for (const char* p = item.icon; *p; ++p) mixU64(h, uint8_t(*p));
+        }
+    }
+    if (w.chromeRt.fbo && w.chromeRt.color.width == cw && w.chromeRt.color.height == ch && w.chromeHash == h) return;
+
     if (!w.chromeRt.fbo || w.chromeRt.color.width != cw || w.chromeRt.color.height != ch) {
         w.chromeRt.Destroy();
         w.chromeRt.Create(cw, ch, GL_SRGB8_ALPHA8, false, true);
@@ -94,6 +117,7 @@ void WindowManager::RenderChrome(Window& w, HitZone hover) {
     m_r->End();
     glBindTexture(GL_TEXTURE_2D, w.chromeRt.color.id);
     glGenerateMipmap(GL_TEXTURE_2D);
+    w.chromeHash = h;
 }
 
 void WindowManager::RenderCanvases(float dt, float time) {
@@ -137,7 +161,7 @@ void WindowManager::RenderCanvases(float dt, float time) {
 }
 
 void WindowManager::RenderCanvasTo(Window& w, GLuint fbo, int width, int height, float dt, float time) {
-    if (w.kind != WindowKind::Ui || !w.build) return;
+    if (!fbo || w.kind != WindowKind::Ui || !w.build) return;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glClearColor(0, 0, 0, 0);
     glViewport(0, 0, width, height);

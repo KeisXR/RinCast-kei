@@ -506,33 +506,67 @@ bool MicPlayer::Start(const wchar_t* feedName, const wchar_t* micName) {
         else
             m_denoiser.reset(new MicDenoiser());
     }
+    {
+        std::lock_guard lock(m_inMutex);
+        m_inQueue.clear();
+    }
     m_running = true;
+    m_decodeThread = std::thread([this] { DecodeLoop(); });
     m_thread = std::thread([this] { Run(); });
     return true;
 }
 
 void MicPlayer::Stop() {
     m_running = false;
+    {
+        std::lock_guard lock(m_inMutex);
+        m_inQueue.clear();
+    }
+    m_inCv.notify_all();
+    if (m_decodeThread.joinable()) m_decodeThread.join();
     if (m_thread.joinable()) m_thread.join();
 }
 
 void MicPlayer::PushPacket(const uint8_t* payload, size_t size) {
     if (size < sizeof(rc::AudioPacketHeader) || !m_running) return;
-    std::lock_guard lock(m_decodeMutex);
-    rc::AudioPacketHeader h;
-    std::memcpy(&h, payload, sizeof(h));
-    // Wi-Fi swaps packets now and then: the reorder buffer holds a couple back to put them
-    // in order, and turns the ones that never come into Opus concealment (up to 50 ms).
-    m_ready.clear();
-    m_reorder.Push(h.sequence, h.frameSamples, payload + sizeof(h), size - sizeof(h), m_ready);
-    const bool denoise = m_noiseSuppression.load(std::memory_order_relaxed);
-    int16_t pcm[5760];
-    for (const auto& pkt : m_ready) {
-        const int n = pkt.isPlc ? m_decoder.Decode(nullptr, 0, pcm, pkt.frameSamples)
-                                : m_decoder.Decode(pkt.opus.data(), int(pkt.opus.size()), pcm, 5760);
-        if (n <= 0) continue;
-        if (m_denoiser) m_denoiser->Process(pcm, n, denoise);
-        m_jitter.Push(pcm, n);
+    std::vector<uint8_t> pkt(payload, payload + size);
+    {
+        std::lock_guard lock(m_inMutex);
+        if (m_inQueue.size() >= kMaxQueuedMicPackets) m_inQueue.pop_front();
+        m_inQueue.push_back(std::move(pkt));
+    }
+    m_inCv.notify_one();
+}
+
+void MicPlayer::DecodeLoop() {
+    std::deque<std::vector<uint8_t>> batch;
+    while (m_running) {
+        {
+            std::unique_lock lock(m_inMutex);
+            m_inCv.wait(lock, [this] { return !m_running || !m_inQueue.empty(); });
+            if (!m_running) break;
+            batch.swap(m_inQueue);
+        }
+        std::lock_guard lock(m_decodeMutex);
+        for (const auto& bytes : batch) {
+            if (bytes.size() < sizeof(rc::AudioPacketHeader)) continue;
+            rc::AudioPacketHeader h;
+            std::memcpy(&h, bytes.data(), sizeof(h));
+            // Wi-Fi swaps packets now and then: the reorder buffer holds a couple back to put them
+            // in order, and turns the ones that never come into Opus concealment (up to 50 ms).
+            m_ready.clear();
+            m_reorder.Push(h.sequence, h.frameSamples, bytes.data() + sizeof(h), bytes.size() - sizeof(h), m_ready);
+            const bool denoise = m_noiseSuppression.load(std::memory_order_relaxed);
+            int16_t pcm[5760];
+            for (const auto& pkt : m_ready) {
+                const int n = pkt.isPlc ? m_decoder.Decode(nullptr, 0, pcm, pkt.frameSamples)
+                                        : m_decoder.Decode(pkt.opus.data(), int(pkt.opus.size()), pcm, 5760);
+                if (n <= 0) continue;
+                if (m_denoiser) m_denoiser->Process(pcm, n, denoise);
+                m_jitter.Push(pcm, n);
+            }
+        }
+        batch.clear();
     }
 }
 

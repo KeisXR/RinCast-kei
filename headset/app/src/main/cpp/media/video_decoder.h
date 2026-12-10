@@ -24,6 +24,7 @@
 
 #include "../gfx/gl.h"
 #include "rc/protocol.h"
+#include "vr_queue_policy.h"
 
 namespace rv {
 
@@ -92,6 +93,11 @@ class VideoDecoder {
     // Until then (rc::NowNs), Latch skips no waiting picture to catch up: whoever calls has
     // another way to let them run out, or a reason to keep one waiting.
     void HoldCatchUp(int64_t untilNs) { m_catchUpHeldUntilNs = untilNs; }
+    // Desired steady-state waiting queue depth (0 or 1 for VR) so HandOver/Latch never drop
+    // down below what the caller intentionally keeps waiting.
+    void SetTargetQueue(int wanted) { m_targetQueue.store(std::clamp(wanted, 0, 2), std::memory_order_relaxed); }
+    // Immediately releases the oldest waiting decoded pictures down to `keep`.
+    void DropExcess(size_t keep);
 
    private:
     bool Configure(const std::vector<uint8_t>& keyframe);
@@ -143,6 +149,7 @@ class VideoDecoder {
     std::atomic<uint32_t> m_decoded{0};
     std::atomic<uint32_t> m_skipped{0};
     std::atomic<int64_t> m_catchUpHeldUntilNs{0};
+    std::atomic<int> m_targetQueue{0};
     void Warn(const char* what);  // at most every 5 s per reason
 
     struct Pending {
@@ -191,7 +198,9 @@ class VideoDecoder {
     std::mutex m_heldMutex;
     std::deque<size_t> m_held;
     int64_t m_behindSinceNs = 0;    // a newer picture was waiting at every display since
+    VrQueueCatchUpWindow m_vrCatchUp;
     int64_t m_inReaderSinceNs = 0;  // handed to the reader, not taken yet
+    int64_t m_ptsStepUs = 1;        // synthetic presentationTimeUs step so MediaCodec sees realistic timestamps
 #endif
 
     std::mutex m_statsMutex;

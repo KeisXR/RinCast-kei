@@ -141,7 +141,26 @@ void ClientSession::Close(const std::string& reason) {
 
 void ClientSession::HandleDatagram(const uint8_t* data, size_t size, const rc::NetAddress& from) {
     if (m_closed) return;
+    const int64_t startNs = rc::NowNs();
     m_connection->HandleDatagram(data, size, from);
+    const int64_t endNs = rc::NowNs();
+    if (m_rxSamplesUs.size() < 20000) {
+        const int64_t us = std::max<int64_t>(0, (endNs - startNs) / 1000);
+        m_rxSamplesUs.push_back(uint32_t(std::min<int64_t>(us, int64_t(0xFFFFFFFFu))));
+    }
+    if (!m_rxLogNs) m_rxLogNs = endNs;
+    if (endNs - m_rxLogNs >= 30'000'000'000LL) {
+        m_rxLogNs = endNs;
+        if (m_rxSamplesUs.size() >= 100) {
+            std::sort(m_rxSamplesUs.begin(), m_rxSamplesUs.end());
+            const size_t n = m_rxSamplesUs.size();
+            const double p50 = double(m_rxSamplesUs[n / 2]) / 1000.0;
+            const double p99 = double(m_rxSamplesUs[std::min(n - 1, (n * 99) / 100)]) / 1000.0;
+            const double pMax = double(m_rxSamplesUs.back()) / 1000.0;
+            RC_LOGI("Net RX HandleDatagram: p50 %.2f / p99 %.2f / max %.2f ms (%zu packets)", p50, p99, pMax, n);
+        }
+        m_rxSamplesUs.clear();
+    }
 }
 
 void ClientSession::Tick(int64_t nowNs) {
@@ -228,7 +247,16 @@ void ClientSession::OnControl(const std::string& text) {
         return;
     }
     std::lock_guard lock(m_queueMutex);
-    m_queue.push_back(std::move(m));
+    if (type == rc::msg::kUpdateSettings && !m_queue.empty() &&
+        m_queue.back().value("type", "") == rc::msg::kUpdateSettings) {
+        if (m.contains("settings") && m["settings"].is_object()) {
+            if (!m_queue.back().contains("settings") || !m_queue.back()["settings"].is_object())
+                m_queue.back()["settings"] = json::object();
+            for (auto& [k, v] : m["settings"].items()) m_queue.back()["settings"][k] = v;
+        }
+    } else {
+        m_queue.push_back(std::move(m));
+    }
     m_queueCv.notify_one();
 }
 
@@ -294,7 +322,7 @@ void ClientSession::OnPacket(rc::PacketType type, const uint8_t* payload, size_t
                 for (int device = 0; device < 3; ++device)
                     s.battery[device] = {battery.devices[device].level, battery.devices[device].flags};
             App::Get().Bridge().PublishTracking(s);
-            MeasurePoseWait(s.receivedPcNs);
+            if (!(t.flags & rc::kTrackPoseBackup)) MeasurePoseWait(s.receivedPcNs);
             // Where the eyes look comes after the poses, from headsets doing foveated encoding.
             if (size >= sizeof(t) + sizeof(rc::GazePayload)) {
                 rc::GazePayload g;
@@ -472,14 +500,27 @@ void ClientSession::HandleMessage(const json& m) {
         ClientStreamSettings before = StreamSettings();
         ApplyClientInfo(json{{"settings", m.value("settings", json::object())}});
         ClientStreamSettings after = StreamSettings();
-        const bool videoChanged = before.codec != after.codec || before.tenBit != after.tenBit ||
-                                  before.vrQuality != after.vrQuality || before.vrScale != after.vrScale ||
-                                  before.matchSteamVr != after.matchSteamVr || before.gazeFoveation != after.gazeFoveation ||
-                                  before.eyesTracked != after.eyesTracked ||
-                                  before.frameGeneration != after.frameGeneration || before.refreshRate != after.refreshRate ||
-                                  before.vrBitrateMbps != after.vrBitrateMbps ||
-                                  before.adaptiveBitrate != after.adaptiveBitrate;
-        if (videoChanged) RestartVr();
+        const bool vrRestartNeeded = before.codec != after.codec || before.tenBit != after.tenBit ||
+                                     before.vrQuality != after.vrQuality || before.vrScale != after.vrScale ||
+                                     before.matchSteamVr != after.matchSteamVr ||
+                                     before.gazeFoveation != after.gazeFoveation ||
+                                     before.eyesTracked != after.eyesTracked ||
+                                     before.frameGeneration != after.frameGeneration ||
+                                     before.refreshRate != after.refreshRate ||
+                                     before.adaptiveBitrate != after.adaptiveBitrate;
+        const bool vrBitrateChanged = before.vrBitrateMbps != after.vrBitrateMbps;
+        if (vrRestartNeeded) {
+            RestartVr();
+        } else if (vrBitrateChanged) {
+            const Settings pc = SettingsStore::Get().Snapshot();
+            uint32_t kbps = uint32_t((after.vrBitrateMbps > 0 ? after.vrBitrateMbps : pc.vrBitrateMbps) * 1000);
+            if (m_slowPath) kbps = std::min<uint32_t>(kbps, 60000);
+            std::lock_guard lock(m_mutex);
+            if (m_vr) {
+                m_vr->SetMaxBitrate(kbps);
+                RC_LOGI("VR stream: bitrate limit updated live to %u kbps", kbps);
+            }
+        }
         if (before.codec != after.codec || before.tenBit != after.tenBit || before.desktopFps != after.desktopFps ||
             before.desktopBitrateMbps != after.desktopBitrateMbps) {
             std::vector<std::string> monitors;
@@ -783,16 +824,21 @@ void ClientSession::MeasurePoseWait(int64_t receivedNs) {
     }
     double mean = std::atan2(sinSum, cosSum) / k;
     if (mean < 0) mean += p;
-    // Each one against that, within half a period either way; the 2% that waited least.
+    // Each one against that, within half a period either way; the 2%, 10%, and 50% percentiles.
     std::vector<double> waited;
     waited.reserve(m_poseWaits.size());
     for (int64_t w : m_poseWaits) waited.push_back(mean + std::fmod(double(w) - mean + 1.5 * p, p) - p / 2);
     m_poseWaits.clear();
-    const size_t low = waited.size() / 50;
-    std::nth_element(waited.begin(), waited.begin() + low, waited.end());
+    std::sort(waited.begin(), waited.end());
+    const size_t n = waited.size();
+    const double low02 = waited[n / 50];
+    const double low10 = waited[n / 10];
+    const double median = waited[n / 2];
     SendControl({{"type", rc::msg::kVrPoseWait},
                  {"waitNs", int64_t(mean)},
-                 {"lowNs", int64_t(waited[low])},
+                 {"lowNs", int64_t(low02)},
+                 {"low10Ns", int64_t(low10)},
+                 {"medianNs", int64_t(median)},
                  {"periodNs", period}});
 }
 
@@ -815,6 +861,7 @@ void ClientSession::SendServerInfo() {
         {"gpu", App::Get().Gpu().name},
         {"vrBitrateMbps", s.vrBitrateMbps},
         {"vrPhaseSlip", true},  // "slipNs" in vr.phase is understood
+        {"vrPoseDual", true},   // safety + JIT poses with kTrackPoseBackup supported
         {"encoder",
          {{"backend", caps.backend}, {"h264", caps.h264}, {"hevc", caps.hevc}, {"av1", caps.av1},
           {"hevc10", caps.hevc10}, {"av110", caps.av110}}},
@@ -1095,9 +1142,13 @@ void ClientSession::StartVr() {
     if (dc.eyeWidth * 2 > maxTotalW) dc.eyeWidth -= 32;
     if (dc.eyeHeight > maxH) dc.eyeHeight -= 32;
     float rate = st.refreshRate;
-    if (!caps.refreshRates.empty() &&
-        std::find(caps.refreshRates.begin(), caps.refreshRates.end(), rate) == caps.refreshRates.end())
-        rate = caps.refreshRates.back();
+    if (!caps.refreshRates.empty()) {
+        // Match the closest supported rate (tolerant of float jitter like 207.0 vs 207.00003).
+        float best = caps.refreshRates[0];
+        for (float r : caps.refreshRates)
+            if (std::fabs(r - rate) < std::fabs(best - rate)) best = r;
+        rate = best;
+    }
     // The desktop path clamps this; a buggy or hostile client could send anything.
     rate = std::clamp(rate, 30.f, 240.f);
     dc.refreshRate = rate;

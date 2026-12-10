@@ -379,12 +379,12 @@ void StreamClient::OnPacket(rc::PacketType type, const uint8_t* payload, size_t 
         case rc::PacketType::VideoParity: {
             if (size < 1) return;
             const uint8_t streamId = payload[0];
-            rc::VideoReassembler* r;
+            std::shared_ptr<rc::VideoReassembler> r;
             {
                 std::lock_guard lock(m_streamsMutex);
                 auto& s = m_streams[streamId];
                 if (!s.reassembler)
-                    s.reassembler = std::make_unique<rc::VideoReassembler>([this](rc::ReceivedFrame&& f) {
+                    s.reassembler = std::make_shared<rc::VideoReassembler>([this](rc::ReceivedFrame&& f) {
                         int64_t sentNs = 0;  // PC clock: when the PC finished encoding (and sent) the frame
                         if (f.streamId == rc::kVrStreamId && f.metadata.size() >= sizeof(rc::VrFrameMetadata)) {
                             rc::VrFrameMetadata m;
@@ -404,7 +404,7 @@ void StreamClient::OnPacket(rc::PacketType type, const uint8_t* payload, size_t 
                         }
                         if (m_cb.onVideoFrame) m_cb.onVideoFrame(std::move(f));
                     });
-                r = s.reassembler.get();
+                r = s.reassembler;
             }
             if (type == rc::PacketType::Video)
                 r->HandleFragment(payload, size);
@@ -427,17 +427,50 @@ void StreamClient::OnPacket(rc::PacketType type, const uint8_t* payload, size_t 
     }
 }
 
-void StreamClient::SendFeedback() {
+void StreamClient::SendFeedback(bool urgentOnly) {
     std::vector<rc::VideoFeedbackPayload> feedback;
-    {
+    const int64_t now = rc::NowNs();
+    if (urgentOnly) {
         std::lock_guard lock(m_streamsMutex);
-        const int64_t now = rc::NowNs();
-        const int64_t windowNs = std::max<int64_t>(now - m_lastFeedbackNs, 1'000'000);
+        for (auto& [id, pending] : m_pendingKeyframe) {
+            if (!pending) continue;
+            pending = false;
+            rc::VideoFeedbackPayload fb{};
+            fb.streamId = id;
+            fb.requestKeyframe = 1;
+            fb.queueDelayMs = -1.f;
+            if (auto it = m_streams.find(id); it != m_streams.end()) {
+                if (it->second.reassembler) fb.lastCompleteFrame = it->second.reassembler->LastCompleteFrame();
+                fb.lastGoodFrame = it->second.lastGoodFrame;
+            }
+            feedback.push_back(fb);
+        }
+    } else {
+        std::vector<std::pair<uint8_t, std::shared_ptr<rc::VideoReassembler>>> active;
+        {
+            std::lock_guard lock(m_streamsMutex);
+            active.reserve(m_streams.size());
+            for (auto& [id, s] : m_streams)
+                if (s.reassembler) active.emplace_back(id, s.reassembler);
+        }
+        // Expire outside m_streamsMutex: FlushReady can invoke the frame handler, which locks m_streamsMutex.
+        std::vector<std::pair<uint8_t, std::pair<bool, rc::ReassemblyStats>>> results;
+        results.reserve(active.size());
+        for (auto& [id, r] : active) {
+            const bool lost = r->Expire(now, 250'000'000LL);
+            const auto st = r->TakeStats();
+            results.emplace_back(id, std::make_pair(lost, st));
+        }
+        std::lock_guard lock(m_streamsMutex);
+        const int64_t prevNs = m_lastFeedbackNs ? m_lastFeedbackNs : now - 100'000'000LL;
+        const int64_t windowNs = std::max<int64_t>(now - prevNs, 1'000'000);
         m_lastFeedbackNs = now;
-        for (auto& [id, s] : m_streams) {
-            if (!s.reassembler) continue;
-            const bool lost = s.reassembler->Expire(now, 250'000'000LL);
-            const auto st = s.reassembler->TakeStats();
+        for (const auto& [id, res] : results) {
+            auto it = m_streams.find(id);
+            if (it == m_streams.end() || !it->second.reassembler) continue;
+            StreamRx& s = it->second;
+            const bool lost = res.first;
+            const auto& st = res.second;
             rc::VideoFeedbackPayload fb{};
             fb.streamId = id;
             fb.requestKeyframe = (lost || m_pendingKeyframe[id]) ? 1 : 0;
@@ -460,12 +493,13 @@ void StreamClient::SendFeedback() {
                 rc::VideoFeedbackPayload fb{};
                 fb.streamId = id;
                 fb.requestKeyframe = 1;
-                fb.queueDelayMs = -1;
+                fb.queueDelayMs = -1.f;
                 feedback.push_back(fb);
                 pending = false;
             }
         }
     }
+    if (feedback.empty()) return;
     std::lock_guard lock(m_mutex);
     if (!m_connection) return;
     for (const auto& fb : feedback) m_connection->Send(rc::PacketType::VideoFeedback, &fb, sizeof(fb));
@@ -708,69 +742,89 @@ void StreamClient::Run(ConnectTarget target, json hello) {
     // source of authenticated packets).
     const int64_t sessionStart = rc::NowNs();
     int64_t lastProbe = 0;
-    int64_t lastFeedback = 0;
-    // A video frame arrives as a burst of a few hundred datagrams: take whatever is queued
-    // in one go (one recvmmsg) and run the timers below once per batch, not per datagram.
+    int64_t lastPeriodicFeedback = sessionStart;
+    int64_t lastUrgentFeedback = 0;
+    {
+        std::lock_guard lock(m_streamsMutex);
+        m_lastFeedbackNs = sessionStart;
+    }
+    // A video frame arrives as a burst of a few hundred datagrams: drain batches without
+    // yielding back to poll() mid-frame when more packets are already queued.
     constexpr int kBatch = 32;
     constexpr size_t kSlot = sizeof(buf);
     std::vector<uint8_t> batch(size_t(kBatch) * kSlot);
     size_t sizes[kBatch];
     rc::NetAddress froms[kBatch];
     while (m_running) {
-        const int got = m_socket.RecvBatch(batch.data(), kSlot, sizes, froms, kBatch, 2);
-        if (got < 0 && !m_running) break;
         // m_connection is only replaced before this loop and reset after the thread is
-        // joined, so one snapshot serves the whole batch.
+        // joined, so one snapshot serves the whole drain pass.
         rc::Connection* batchConn;
         {
             std::lock_guard lock(m_mutex);
             batchConn = m_connection.get();
         }
-        for (int i = 0; i < got; i++) {
-            const uint8_t* p = batch.data() + size_t(i) * kSlot;
-            const size_t n = sizes[i];
-            const rc::NetAddress& from = froms[i];
-            if (n >= 4 && std::memcmp(p, "RCRV", 4) == 0) {
-                HandleRendezvous(p, n, target);
-                continue;
+        bool recvClosed = false;
+        for (int round = 0; round < 4; round++) {
+            const int got = m_socket.RecvBatch(batch.data(), kSlot, sizes, froms, kBatch, round == 0 ? 2 : 0);
+            if (got < 0 && !m_running) {
+                recvClosed = true;
+                break;
             }
-            if (rc::IsHandshakeDatagram(p, n)) {
-                rc::HandshakePacket late;
-                std::lock_guard lock(m_mutex);
-                if (m_connection && rc::ParseHandshake(p, n, late) && late.type == rc::PacketType::Welcome &&
-                    late.sessionId == m_connection->SessionId() && PathRank(from) > PathRank(m_connection->Remote())) {
-                    RC_LOGI("Switching to the better path %s (was %s)", from.ToString().c_str(),
-                            m_connection->Remote().ToString().c_str());
-                    m_connection->SetRemote(from);
+            if (got <= 0) break;
+            for (int i = 0; i < got; i++) {
+                const uint8_t* p = batch.data() + size_t(i) * kSlot;
+                const size_t n = sizes[i];
+                const rc::NetAddress& from = froms[i];
+                if (n >= 4 && std::memcmp(p, "RCRV", 4) == 0) {
+                    HandleRendezvous(p, n, target);
+                    continue;
                 }
-                continue;
+                if (rc::IsHandshakeDatagram(p, n)) {
+                    rc::HandshakePacket late;
+                    std::lock_guard lock(m_mutex);
+                    if (m_connection && rc::ParseHandshake(p, n, late) && late.type == rc::PacketType::Welcome &&
+                        late.sessionId == m_connection->SessionId() && PathRank(from) > PathRank(m_connection->Remote())) {
+                        RC_LOGI("Switching to the better path %s (was %s)", from.ToString().c_str(),
+                                m_connection->Remote().ToString().c_str());
+                        m_connection->SetRemote(from);
+                    }
+                    continue;
+                }
+                if (batchConn) batchConn->HandleDatagram(p, n, from);
             }
-            if (batchConn) batchConn->HandleDatagram(p, n, from);
+            if (got < kBatch) break;
         }
+        if (recvClosed) break;
         const int64_t now = rc::NowNs();
         rc::Connection* c;
-        std::vector<rc::NetAddress> peers;
         {
             std::lock_guard lock(m_mutex);
             c = m_connection.get();
-            peers = m_peers;
         }
         if (!c) break;
         c->Tick(now);
-        // Every 100 ms, and right away when a frame went missing: every millisecond until
-        // the PC hears about it is a millisecond of frozen picture. (The PC ignores
-        // repeats while its answer is on the way.)
-        const bool urgent = m_feedbackNow && now - lastFeedback > 5'000'000LL;
-        if (urgent || now - lastFeedback > 100'000'000LL) {
+        // Periodic full feedback every 100 ms; urgent keyframe requests debounced at 15 ms
+        // without truncating the stats/delay window.
+        if (now - lastPeriodicFeedback >= 100'000'000LL) {
             m_feedbackNow = false;
-            lastFeedback = now;
-            SendFeedback();
+            lastPeriodicFeedback = now;
+            lastUrgentFeedback = now;
+            SendFeedback(false);
+        } else if (m_feedbackNow && now - lastUrgentFeedback >= 15'000'000LL) {
+            m_feedbackNow = false;
+            lastUrgentFeedback = now;
+            SendFeedback(true);
         }
         // Probe better paths: often for the first 10 s, then every 5 s.
         if (m_remote && now - lastProbe > (now - sessionStart < 10'000'000'000LL ? 500'000'000LL : 5'000'000'000LL)) {
             lastProbe = now;
             const int current = PathRank(c->Remote());
             if (current < 3) {
+                std::vector<rc::NetAddress> peers;
+                {
+                    std::lock_guard lock(m_mutex);
+                    peers = m_peers;
+                }
                 for (const auto& a : target.pcLocalAddrs)
                     if (PathRank(a) > current && (!a.v6 || m_socket.DualStack()))
                         m_socket.SendTo(a, helloBytes.data(), helloBytes.size());

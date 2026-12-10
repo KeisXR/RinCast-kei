@@ -28,6 +28,16 @@ float2 psUV(V i) : SV_Target {
     float3 rgb = saturate(src.Sample(samp, i.uv).rgb);
     return float2(dot(rgb, kU), dot(rgb, kV)) * (224.0 / 255.0) + 128.0 / 255.0;
 }
+// P010 stores 10-bit samples shifted left by 6 in 16-bit UNORM (64..940 -> 4096..60160,
+// neutral chroma 512 -> 32768, chroma 64..960 -> 4096..61440).
+float psY10(V i) : SV_Target {
+    float3 rgb = saturate(src.Sample(samp, i.uv).rgb);
+    return dot(rgb, kY) * (56064.0 / 65535.0) + 4096.0 / 65535.0;
+}
+float2 psUV10(V i) : SV_Target {
+    float3 rgb = saturate(src.Sample(samp, i.uv).rgb);
+    return float2(dot(rgb, kU), dot(rgb, kV)) * (57344.0 / 65535.0) + 32768.0 / 65535.0;
+}
 )";
 
 // Foveated: the same Y and UV as Foveator::Squeeze into an RGB frame and kShader from that,
@@ -85,6 +95,15 @@ float2 psUV(V i) : SV_Target {
                          Squeezed(i.uv + float2(-h.x, h.y)) + Squeezed(i.uv + float2(h.x, h.y)));
     return float2(dot(rgb, kU), dot(rgb, kV)) * (224.0 / 255.0) + 128.0 / 255.0;
 }
+float psY10(V i) : SV_Target {
+    return dot(Squeezed(i.uv), kY) * (56064.0 / 65535.0) + 4096.0 / 65535.0;
+}
+float2 psUV10(V i) : SV_Target {
+    float2 h = 0.5 * texel.zw;
+    float3 rgb = 0.25 * (Squeezed(i.uv + float2(-h.x, -h.y)) + Squeezed(i.uv + float2(h.x, -h.y)) +
+                         Squeezed(i.uv + float2(-h.x, h.y)) + Squeezed(i.uv + float2(h.x, h.y)));
+    return float2(dot(rgb, kU), dot(rgb, kV)) * (57344.0 / 65535.0) + 32768.0 / 65535.0;
+}
 )";
 
 namespace {
@@ -98,8 +117,8 @@ static_assert(sizeof(FoveatedParams) % 16 == 0, "constant buffers are whole 16-b
 
 }  // namespace
 
-bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool tenBit) {
-    if (m_device.Get() != device) {
+bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool shared) {
+    if (m_device.Get() != device || m_tenBit != tenBit) {
         m_fovPsY.Reset();
         m_fovPsUV.Reset();
         m_fovParams.Reset();
@@ -108,8 +127,11 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     m_width = width;
     m_height = height;
     m_tenBit = tenBit;
-    m_lastInput = nullptr;
-    m_inputSrv.Reset();
+    m_sharedHandle.reset();
+    m_rtvY.Reset();
+    m_rtvUV.Reset();
+    m_yuv.Reset();
+    ResetInputCache();
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width;
@@ -119,8 +141,44 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     td.Format = tenBit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
     td.SampleDesc.Count = 1;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    HRESULT hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
-    if (FAILED(hr)) {
+    HRESULT hr = E_FAIL;
+    if (shared) {
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
+        if (SUCCEEDED(hr)) {
+            ComPtr<IDXGIResource1> res;
+            HANDLE h = nullptr;
+            if (SUCCEEDED(m_yuv.As(&res)) &&
+                SUCCEEDED(res->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                                  nullptr, &h)) &&
+                h) {
+                m_sharedHandle = std::make_shared<SharedTextureHandle>(h, true);
+            } else {
+                m_yuv.Reset();
+            }
+        }
+        if (!m_yuv) {
+            td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+            hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
+            if (SUCCEEDED(hr)) {
+                ComPtr<IDXGIResource> res;
+                HANDLE h = nullptr;
+                if (SUCCEEDED(m_yuv.As(&res)) && SUCCEEDED(res->GetSharedHandle(&h)) && h) {
+                    m_sharedHandle = std::make_shared<SharedTextureHandle>(h, false);
+                } else {
+                    m_yuv.Reset();
+                }
+            }
+        }
+        if (!m_yuv) {
+            RC_LOGW("Create shared YUV texture failed; falling back to non-shared");
+            td.MiscFlags = 0;
+            hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
+        }
+    } else {
+        hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
+    }
+    if (FAILED(hr) || !m_yuv) {
         RC_LOGE("Create YUV texture failed: %s", HResultString(hr).c_str());
         return false;
     }
@@ -132,8 +190,8 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     if (FAILED(device->CreateRenderTargetView(m_yuv.Get(), &rd, &m_rtvUV))) return false;
 
     auto vs = CompileShader(kShader, "vs", "vs_5_0");
-    auto psY = CompileShader(kShader, "psY", "ps_5_0");
-    auto psUV = CompileShader(kShader, "psUV", "ps_5_0");
+    auto psY = CompileShader(kShader, tenBit ? "psY10" : "psY", "ps_5_0");
+    auto psUV = CompileShader(kShader, tenBit ? "psUV10" : "psUV", "ps_5_0");
     if (!vs || !psY || !psUV) return false;
     device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &m_vs);
     device->CreatePixelShader(psY->GetBufferPointer(), psY->GetBufferSize(), nullptr, &m_psY);
@@ -151,10 +209,22 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     return true;
 }
 
+void ColorConverter::ResetInputCache() {
+    for (auto& e : m_inputCache) {
+        e.tex = nullptr;
+        e.srv.Reset();
+    }
+    m_inputCacheNext = 0;
+    m_activeSrv = nullptr;
+}
+
 bool ColorConverter::CacheInput(ID3D11Texture2D* rgb) {
-    if (rgb == m_lastInput) return true;
-    m_inputSrv.Reset();
-    m_lastInput = nullptr;
+    for (const auto& e : m_inputCache) {
+        if (e.tex == rgb && e.srv) {
+            m_activeSrv = e.srv.Get();
+            return true;
+        }
+    }
     D3D11_TEXTURE2D_DESC desc;
     rgb->GetDesc(&desc);
     D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
@@ -164,8 +234,13 @@ bool ColorConverter::CacheInput(ID3D11Texture2D* rgb) {
     sd.Format = desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS   ? DXGI_FORMAT_R8G8B8A8_UNORM
                 : desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ? DXGI_FORMAT_B8G8R8A8_UNORM
                                                                : desc.Format;
-    if (FAILED(m_device->CreateShaderResourceView(rgb, &sd, &m_inputSrv))) return false;
-    m_lastInput = rgb;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (FAILED(m_device->CreateShaderResourceView(rgb, &sd, &srv))) return false;
+    InputCacheEntry& slot = m_inputCache[m_inputCacheNext];
+    m_inputCacheNext = (m_inputCacheNext + 1) % std::size(m_inputCache);
+    slot.tex = rgb;
+    slot.srv = srv;
+    m_activeSrv = srv.Get();
     return true;
 }
 
@@ -176,7 +251,7 @@ void ColorConverter::DrawPlanes(ID3D11DeviceContext* ctx, ID3D11PixelShader* psY
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->IASetInputLayout(nullptr);
     ctx->VSSetShader(m_vs.Get(), nullptr, 0);
-    ctx->PSSetShaderResources(0, 1, m_inputSrv.GetAddressOf());
+    ctx->PSSetShaderResources(0, 1, &m_activeSrv);
     ctx->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
     ctx->RSSetState(m_raster.Get());
     ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
@@ -213,8 +288,12 @@ bool ColorConverter::ConvertFoveated(ID3D11DeviceContext* ctx, ID3D11Texture2D* 
     if (!m_fovParams) {
         // Compiled once for the process: every converter (one per YUV target and size) shares it.
         // Kept to the end of the process, never released from a static destructor.
-        static ID3DBlob* const psY = CompileShader(kFoveatedShader, "psY", "ps_5_0").Detach();
-        static ID3DBlob* const psUV = CompileShader(kFoveatedShader, "psUV", "ps_5_0").Detach();
+        static ID3DBlob* const psY8 = CompileShader(kFoveatedShader, "psY", "ps_5_0").Detach();
+        static ID3DBlob* const psUV8 = CompileShader(kFoveatedShader, "psUV", "ps_5_0").Detach();
+        static ID3DBlob* const psY10 = CompileShader(kFoveatedShader, "psY10", "ps_5_0").Detach();
+        static ID3DBlob* const psUV10 = CompileShader(kFoveatedShader, "psUV10", "ps_5_0").Detach();
+        ID3DBlob* const psY = m_tenBit ? psY10 : psY8;
+        ID3DBlob* const psUV = m_tenBit ? psUV10 : psUV8;
         if (!psY || !psUV) return false;
         if (FAILED(m_device->CreatePixelShader(psY->GetBufferPointer(), psY->GetBufferSize(), nullptr, &m_fovPsY)) ||
             FAILED(m_device->CreatePixelShader(psUV->GetBufferPointer(), psUV->GetBufferSize(), nullptr, &m_fovPsUV)))

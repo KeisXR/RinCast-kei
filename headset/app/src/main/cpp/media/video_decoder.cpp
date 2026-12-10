@@ -27,9 +27,9 @@ PFNGLEGLIMAGETARGETTEXTURE2DOESPROC pImageTargetTexture = nullptr;
 using GetBufferIdProc = int (*)(const AHardwareBuffer*, uint64_t*);
 GetBufferIdProc pGetBufferId = nullptr;
 
-// EGLImages kept: more than the image reader's buffers plus the decoder's own (8 + a few).
-// Fewer would only mean some are made again, never a wrong picture.
-constexpr size_t kMaxCachedImages = 16;
+// EGLImages kept: cover full decoder + ImageReader buffer pools (typically 16-24 buffers)
+// without LRU eviction thrashing.
+constexpr size_t kMaxCachedImages = 32;
 // Not shown for this many frames: the buffer left the reader's set (the stream changed size,
 // the decoder reallocated). Let it go rather than keep its memory alive.
 constexpr uint64_t kCachedImageIdleFrames = 240;
@@ -117,6 +117,7 @@ bool VideoDecoder::Init(rc::VideoCodec codec, int width, int height, float fps, 
     m_width = width;
     m_height = height;
     m_fps = fps > 1 ? fps : 90;
+    m_ptsStepUs = std::max<int64_t>(1000, int64_t(1e6 / double(m_fps) + 0.5));
     m_vrStream = vrStream;
     const media_status_t st = AImageReader_newWithUsage(width, height, AIMAGE_FORMAT_PRIVATE,
                                                         AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 8, &m_reader);
@@ -156,6 +157,7 @@ void VideoDecoder::Shutdown() {
     ClearImageCache();  // after the images: nothing shows a cached EGLImage any more
     m_held.clear();  // the decoder's own buffers, gone with it
     m_behindSinceNs = m_inReaderSinceNs = 0;
+    m_vrCatchUp.Reset();
     if (m_reader) {
         AImageReader_delete(m_reader);
         m_reader = nullptr;
@@ -167,36 +169,50 @@ void VideoDecoder::Shutdown() {
 }
 
 bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
-    // Twice the stream's frame rate, so each frame decodes in half a frame's time. Not the
-    // maximum (32767): the Quest 2's video driver books a stream asking for that at the most it
-    // could ever decode (960 fps for 1080p), its whole budget, and then refuses every other
-    // stream ("H/W is overloaded ... MBPS limit exceeded"): a second monitor, or the game.
-    // The VR stream has the decoder to itself (the desktop streams are stopped), so it asks for
-    // four times first (a higher clock, each frame decoded sooner), and twice if that's refused.
-    const int32_t conservative = int32_t(m_fps * 2 + 0.5f);
-    int32_t rates[2] = {conservative, 0};
+    // Twice the stream's frame rate for desktop streams so each frame decodes in half a frame's
+    // time without pegging VPU clocks unnecessarily. For VR (where the VR stream owns the decoder
+    // alone and high-bitrate decode spikes stall the frame pacer), restore the 4x boost first and
+    // fall back to 2x -> 1x -> default operating rate (critical at 144-207 Hz or tight MBPS caps).
+    const int32_t nominal = std::max<int32_t>(1, int32_t(m_fps + 0.5f));
+    const int32_t conservative = std::max<int32_t>(nominal, int32_t(m_fps * 2 + 0.5f));
+    int32_t rates[4] = {};
+    int rateCount = 0;
+    auto pushRate = [&](int32_t r) {
+        for (int i = 0; i < rateCount; i++)
+            if (rates[i] == r) return;
+        rates[rateCount++] = r;
+    };
     if (m_vrStream) {
         const int32_t boosted = int32_t(std::clamp(m_fps * 4.0f + 0.5f, 240.0f, 480.0f));
-        if (boosted > conservative) rates[0] = boosted, rates[1] = conservative;
+        if (boosted > conservative) pushRate(boosted);
     }
-    for (int32_t rate : rates) {
-        if (!rate) break;
+    pushRate(conservative);
+    pushRate(nominal);
+    pushRate(0);  // omit OPERATING_RATE so the codec picks its highest supported clock
+
+    for (int i = 0; i < rateCount; i++) {
+        const int32_t rate = rates[i];
         if (!StartCodec(keyframe, rate)) continue;  // deleted again: the next rate starts from scratch
         m_configured = true;
         m_failed = false;  // a later keyframe got it going after all
         m_outputThread = std::thread([this] { OutputLoop(); });
-        const char* why = rate != conservative ? ", boosted for VR"
-                          : rates[1]           ? ", the boosted rate was refused"
-                                               : "";
-        RC_LOGI("Decoder %s %dx%d started (operating rate %d%s)", Mime(m_codec), m_width, m_height, int(rate), why);
+        if (rate > 0) {
+            const char* why = (m_vrStream && rate > conservative) ? ", boosted for VR"
+                              : i > 0                             ? ", higher rate was refused"
+                                                                  : "";
+            RC_LOGI("Decoder %s %dx%d started (operating rate %d%s)", Mime(m_codec), m_width, m_height, int(rate), why);
+        } else {
+            RC_LOGI("Decoder %s %dx%d started (default operating rate; explicit rates refused)", Mime(m_codec), m_width,
+                    m_height);
+        }
         return true;
     }
     m_failed = true;
     return false;
 }
 
-// Creates, configures and starts the decoder at `operatingRate`. On failure the decoder is
-// deleted again (m_codecHandle null), so the caller can try once more from scratch.
+// Creates, configures and starts the decoder at `operatingRate` (<= 0 omits OPERATING_RATE).
+// On failure the decoder is deleted again (m_codecHandle null), so the caller can try once more from scratch.
 bool VideoDecoder::StartCodec(const std::vector<uint8_t>& keyframe, int32_t operatingRate) {
     m_codecHandle = AMediaCodec_createDecoderByType(Mime(m_codec));
     if (!m_codecHandle) {
@@ -214,7 +230,7 @@ bool VideoDecoder::StartCodec(const std::vector<uint8_t>& keyframe, int32_t oper
     AMediaFormat_setInt32(fmt, "low-latency", 1);
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_PRIORITY, 0);
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_FRAME_RATE, int32_t(m_fps + 0.5f));
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_OPERATING_RATE, operatingRate);
+    if (operatingRate > 0) AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_OPERATING_RATE, operatingRate);
     AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-low-latency.enable", 1);
     AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
 
@@ -263,7 +279,13 @@ void VideoDecoder::InputLoop() {
             m_queue.pop_front();
         }
         if (!m_configured) {
-            if (!p.keyframe || !Configure(p.data)) continue;
+            if (!p.keyframe) continue;
+            if (!Configure(p.data)) {
+                std::lock_guard lock(m_mutex);
+                m_seenKeyframe = false;
+                m_needKeyframe = true;
+                continue;
+            }
         }
         ssize_t index = -1;
         for (int attempt = 0; attempt < 50 && m_running && index < 0; attempt++)
@@ -280,15 +302,32 @@ void VideoDecoder::InputLoop() {
         }
         size_t capacity = 0;
         uint8_t* buf = AMediaCodec_getInputBuffer(m_codecHandle, size_t(index), &capacity);
-        const size_t n = std::min(capacity, p.data.size());
-        std::memcpy(buf, p.data.data(), n);
+        if (!buf || p.data.size() > capacity) {
+            Warn(!buf ? "getInputBuffer returned null" : "encoded frame exceeded decoder input capacity");
+            AMediaCodec_queueInputBuffer(m_codecHandle, size_t(index), 0, 0, 0, 0);
+            std::lock_guard lock(m_mutex);
+            m_queue.clear();
+            m_seenKeyframe = false;
+            m_lastFrameIndex = m_lastQueued;
+            m_needKeyframe = true;
+            continue;
+        }
+        std::memcpy(buf, p.data.data(), p.data.size());
         {
             std::lock_guard lock(m_statsMutex);
             m_inputTimes[int64_t(p.frameIndex)] = rc::NowNs();
             while (m_inputTimes.size() > 64) m_inputTimes.erase(m_inputTimes.begin());
         }
-        if (AMediaCodec_queueInputBuffer(m_codecHandle, size_t(index), 0, n, uint64_t(p.frameIndex), 0) != AMEDIA_OK)
+        const uint64_t ptsUs = uint64_t(p.frameIndex) * uint64_t(m_ptsStepUs);
+        if (AMediaCodec_queueInputBuffer(m_codecHandle, size_t(index), 0, p.data.size(), ptsUs, 0) != AMEDIA_OK) {
             Warn("queueInputBuffer failed");
+            std::lock_guard lock(m_mutex);
+            m_queue.clear();
+            m_seenKeyframe = false;
+            m_lastFrameIndex = m_lastQueued;
+            m_needKeyframe = true;
+            continue;
+        }
         m_lastQueued = p.frameIndex;
     }
 }
@@ -296,13 +335,14 @@ void VideoDecoder::InputLoop() {
 void VideoDecoder::OutputLoop() {
     setpriority(PRIO_PROCESS, gettid(), -10);  // best effort
     while (m_running) {
-        AMediaCodecBufferInfo info;
+        AMediaCodecBufferInfo info{};
         const ssize_t index = AMediaCodec_dequeueOutputBuffer(m_codecHandle, &info, 10000);
         if (index >= 0) {
             const int64_t now = rc::NowNs();
+            const int64_t frameKey = info.presentationTimeUs / m_ptsStepUs;
             {
                 std::lock_guard lock(m_statsMutex);
-                auto it = m_inputTimes.find(info.presentationTimeUs);
+                auto it = m_inputTimes.find(frameKey);
                 if (it != m_inputTimes.end()) {
                     m_decodeMsSum += rc::NsToMs(now - it->second);
                     m_decodeMsMax = std::max(m_decodeMsMax, rc::NsToMs(now - it->second));
@@ -312,15 +352,10 @@ void VideoDecoder::OutputLoop() {
             }
             {
                 std::lock_guard lock(m_mutex);
-                auto it = m_infos.find(info.presentationTimeUs);
+                auto it = m_infos.find(frameKey);
                 if (it != m_infos.end()) it->second.decodedNs = now;
             }
-            if (info.size != 0) {
-                std::lock_guard lock(m_heldMutex);
-                m_held.push_back(size_t(index));
-            } else {
-                AMediaCodec_releaseOutputBuffer(m_codecHandle, size_t(index), false);
-            }
+            if (info.size == 0) AMediaCodec_releaseOutputBuffer(m_codecHandle, size_t(index), false);
             if (!m_decoded++) RC_LOGI("Decoder %s %dx%d: first frame decoded", Mime(m_codec), m_width, m_height);
         } else if (index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
             AMediaFormat* f = AMediaCodec_getOutputFormat(m_codecHandle);
@@ -328,8 +363,10 @@ void VideoDecoder::OutputLoop() {
             AMediaFormat_delete(f);
         } else if (index != AMEDIACODEC_INFO_TRY_AGAIN_LATER && index != AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
             Warn("dequeueOutputBuffer returned an error");
+            rc::SleepMs(5);
         }
         std::lock_guard lock(m_heldMutex);
+        if (index >= 0 && info.size != 0) m_held.push_back(size_t(index));
         HandOver();
     }
 }
@@ -343,23 +380,40 @@ void VideoDecoder::OutputLoop() {
 // skips one to catch up when that lasts. Called with m_heldMutex held.
 void VideoDecoder::HandOver() {
     const int64_t now = rc::NowNs();
-    // A picture handed over but never taken (the reader dropped it): don't wait for it forever.
-    if (m_inReaderSinceNs && now - m_inReaderSinceNs > 100'000'000LL) m_inReaderSinceNs = 0;
-    if (m_inReaderSinceNs || m_held.empty()) return;
-    // At most one picture left waiting after this one goes in. The VR stream keeps none: the
-    // newest goes in, older ones are skipped, a frame of latency less (timewarp hides the repeat
-    // a late picture causes better than the latency). Not while the app holds catching up off
-    // (HoldCatchUp): it lets them run out another way (the PC moves its frames later), or wants
-    // one waiting.
-    const size_t maxHeld = m_vrStream && now >= m_catchUpHeldUntilNs ? 1 : 2;
+    const size_t target = m_vrStream ? size_t(std::max(0, m_targetQueue.load(std::memory_order_relaxed))) : 0;
+    const size_t maxHeld = (m_vrStream && target == 0 && now >= m_catchUpHeldUntilNs) ? 1 : std::max<size_t>(2, target + 1);
+    // Always trim oldest excess buffers from m_held even while waiting on AImageReader, so
+    // MediaCodec never starves for output buffers during a hitch or Wi-Fi burst.
     while (m_held.size() > maxHeld) {
         AMediaCodec_releaseOutputBuffer(m_codecHandle, m_held.front(), false);
         m_held.pop_front();
         m_skipped++;
     }
-    AMediaCodec_releaseOutputBuffer(m_codecHandle, m_held.front(), true);
+    // A picture handed over but never taken (the reader dropped it): don't wait for it forever.
+    if (m_inReaderSinceNs && now - m_inReaderSinceNs > 100'000'000LL) m_inReaderSinceNs = 0;
+    if (m_inReaderSinceNs || m_held.empty()) return;
+    const size_t front = m_held.front();
     m_held.pop_front();
-    m_inReaderSinceNs = now;
+    if (AMediaCodec_releaseOutputBuffer(m_codecHandle, front, true) == AMEDIA_OK)
+        m_inReaderSinceNs = now;
+    else
+        m_skipped++;
+}
+
+void VideoDecoder::DropExcess(size_t keep) {
+    std::lock_guard lock(m_heldMutex);
+    if (!m_codecHandle) return;
+    const int64_t now = rc::NowNs();
+    const size_t maxHeld = MaxHeldForTotal(keep, m_inReaderSinceNs, now);
+    while (m_held.size() > maxHeld) {
+        AMediaCodec_releaseOutputBuffer(m_codecHandle, m_held.front(), false);
+        m_held.pop_front();
+        m_skipped++;
+    }
+    if (m_held.size() <= maxHeld) {
+        m_behindSinceNs = 0;
+        m_vrCatchUp.Reset();
+    }
 }
 
 void VideoDecoder::ReleaseImage(AImage* image, EGLImageKHR egl) {
@@ -433,29 +487,42 @@ void VideoDecoder::ClearImageCache() {
 bool VideoDecoder::Latch(DecodedFrameInfo& out) {
     if (!m_reader) return false;
     AImage* image = nullptr;
-    if (AImageReader_acquireLatestImage(m_reader, &image) != AMEDIA_OK || !image) return false;
+    if (AImageReader_acquireLatestImage(m_reader, &image) != AMEDIA_OK || !image) {
+        std::lock_guard lock(m_heldMutex);
+        m_behindSinceNs = 0;
+        m_vrCatchUp.Reset();
+        return false;
+    }
     int waiting = 0;
     {
         // Room in the reader again: the next picture the decoder holds goes in (see HandOver).
         std::lock_guard lock(m_heldMutex);
         m_inReaderSinceNs = 0;
         // A newer picture already decoded while this one is shown: the stream runs a frame
-        // behind. After 500 ms of that at every display (120 ms for the VR stream, where it is
-        // latency in the head's motion), skip a picture to catch up: the next display then
-        // shows one decoded after it (no repeat, as one is decoded before each). Not while that
-        // is held off (HoldCatchUp).
+        // behind. When that persists (500 ms for desktop; persistent latch window for VR where it
+        // adds latency), skip down to the target depth to catch up, unless HoldCatchUp defers it.
         const int64_t now = rc::NowNs();
-        const int64_t behindLimitNs = m_vrStream ? 120'000'000LL : 500'000'000LL;
+        const size_t target = m_vrStream ? size_t(std::max(0, m_targetQueue.load(std::memory_order_relaxed))) : 0;
         waiting = int(m_held.size());
-        if (m_held.empty()) {
-            m_behindSinceNs = 0;
-        } else if (!m_behindSinceNs) {
-            m_behindSinceNs = now;
-        } else if (now - m_behindSinceNs > behindLimitNs && now >= m_catchUpHeldUntilNs) {
-            for (size_t index : m_held) AMediaCodec_releaseOutputBuffer(m_codecHandle, index, false);
-            m_skipped += uint32_t(m_held.size());
-            m_held.clear();
-            m_behindSinceNs = 0;
+        if (m_vrStream) {
+            if (m_vrCatchUp.Update(now, m_held.size(), target, now >= m_catchUpHeldUntilNs)) {
+                while (m_held.size() > target) {
+                    AMediaCodec_releaseOutputBuffer(m_codecHandle, m_held.front(), false);
+                    m_held.pop_front();
+                    m_skipped++;
+                }
+            }
+        } else {
+            if (m_held.empty()) {
+                m_behindSinceNs = 0;
+            } else if (!m_behindSinceNs) {
+                m_behindSinceNs = now;
+            } else if (now - m_behindSinceNs > 500'000'000LL && now >= m_catchUpHeldUntilNs) {
+                for (size_t index : m_held) AMediaCodec_releaseOutputBuffer(m_codecHandle, index, false);
+                m_skipped += uint32_t(m_held.size());
+                m_held.clear();
+                m_behindSinceNs = 0;
+            }
         }
         HandOver();
     }
@@ -513,15 +580,15 @@ bool VideoDecoder::Latch(DecodedFrameInfo& out) {
 
     int64_t ts = 0;
     AImage_getTimestamp(image, &ts);
-    const int64_t pts = ts / 1000;
+    const int64_t frameKey = (ts / 1000) / m_ptsStepUs;
     std::lock_guard lock(m_mutex);
-    auto it = m_infos.find(pts);
+    auto it = m_infos.find(frameKey);
     if (it != m_infos.end()) {
         out = it->second;
         m_infos.erase(m_infos.begin(), std::next(it));
     } else {
         out = {};
-        out.frameIndex = uint32_t(pts);
+        out.frameIndex = uint32_t(frameKey);
     }
     out.waiting = waiting;
     return true;

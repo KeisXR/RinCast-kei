@@ -135,6 +135,7 @@ void Connection::SendControl(const std::string& json) {
         RC_LOGE("Control message too large: %zu bytes", json.size());
         return;
     }
+    std::vector<std::vector<uint8_t>> toSend;
     {
         std::lock_guard lock(m_controlMutex);
         // Last-resort cap: a stalled link plus repeated screenshot bursts would
@@ -144,32 +145,32 @@ void Connection::SendControl(const std::string& json) {
                     unsigned(m_sendQueue.size()), json.size());
             return;
         }
+        const uint32_t messageId = m_nextMessageId++;
+        for (size_t i = 0; i < count; i++) {
+            PendingChunk chunk;
+            chunk.chunkSeq = m_nextChunkSeq++;
+            ControlChunkHeader h{};
+            h.chunkSeq = chunk.chunkSeq;
+            h.messageId = messageId;
+            h.chunkIndex = uint16_t(i);
+            h.chunkCount = uint16_t(count);
+            const size_t offset = i * chunkData;
+            const size_t len = std::min(chunkData, json.size() - std::min(json.size(), offset));
+            chunk.payload.resize(sizeof(h) + len);
+            std::memcpy(chunk.payload.data(), &h, sizeof(h));
+            if (len) std::memcpy(chunk.payload.data() + sizeof(h), json.data() + offset, len);
+            m_sendQueue.push_back(std::move(chunk));
+        }
+        const int64_t now = NowNs();
+        while (!m_sendQueue.empty() && m_unacked.size() < kMaxInFlightChunks) {
+            auto chunk = std::move(m_sendQueue.front());
+            m_sendQueue.pop_front();
+            chunk.lastSendNs = now;
+            toSend.push_back(chunk.payload);
+            m_unacked.push_back(std::move(chunk));
+        }
     }
-    std::lock_guard lock(m_controlMutex);
-    const uint32_t messageId = m_nextMessageId++;
-    for (size_t i = 0; i < count; i++) {
-        PendingChunk chunk;
-        chunk.chunkSeq = m_nextChunkSeq++;
-        ControlChunkHeader h{};
-        h.chunkSeq = chunk.chunkSeq;
-        h.messageId = messageId;
-        h.chunkIndex = uint16_t(i);
-        h.chunkCount = uint16_t(count);
-        const size_t offset = i * chunkData;
-        const size_t len = std::min(chunkData, json.size() - std::min(json.size(), offset));
-        chunk.payload.resize(sizeof(h) + len);
-        std::memcpy(chunk.payload.data(), &h, sizeof(h));
-        if (len) std::memcpy(chunk.payload.data() + sizeof(h), json.data() + offset, len);
-        m_sendQueue.push_back(std::move(chunk));
-    }
-    const int64_t now = NowNs();
-    while (!m_sendQueue.empty() && m_unacked.size() < kMaxInFlightChunks) {
-        auto chunk = std::move(m_sendQueue.front());
-        m_sendQueue.pop_front();
-        chunk.lastSendNs = now;
-        SendRaw(PacketType::Control, chunk.payload.data(), chunk.payload.size(), nullptr, 0);
-        m_unacked.push_back(std::move(chunk));
-    }
+    for (const auto& p : toSend) SendRaw(PacketType::Control, p.data(), p.size(), nullptr, 0);
 }
 
 void Connection::SendDisconnect() {
@@ -319,22 +320,26 @@ void Connection::SendAck() {
 }
 
 void Connection::HandleAck(const AckPayload& ack) {
-    std::lock_guard lock(m_controlMutex);
-    m_unacked.erase(std::remove_if(m_unacked.begin(), m_unacked.end(),
-                                   [&](const PendingChunk& c) {
-                                       if (SeqLess(c.chunkSeq, ack.cumulative)) return true;
-                                       const uint32_t delta = c.chunkSeq - ack.cumulative - 1;
-                                       return delta < 32 && (ack.selectiveMask & (1u << delta));
-                                   }),
-                    m_unacked.end());
-    const int64_t now = NowNs();
-    while (!m_sendQueue.empty() && m_unacked.size() < kMaxInFlightChunks) {
-        auto chunk = std::move(m_sendQueue.front());
-        m_sendQueue.pop_front();
-        chunk.lastSendNs = now;
-        SendRaw(PacketType::Control, chunk.payload.data(), chunk.payload.size(), nullptr, 0);
-        m_unacked.push_back(std::move(chunk));
+    std::vector<std::vector<uint8_t>> toSend;
+    {
+        std::lock_guard lock(m_controlMutex);
+        m_unacked.erase(std::remove_if(m_unacked.begin(), m_unacked.end(),
+                                       [&](const PendingChunk& c) {
+                                           if (SeqLess(c.chunkSeq, ack.cumulative)) return true;
+                                           const uint32_t delta = c.chunkSeq - ack.cumulative - 1;
+                                           return delta < 32 && (ack.selectiveMask & (1u << delta));
+                                       }),
+                        m_unacked.end());
+        const int64_t now = NowNs();
+        while (!m_sendQueue.empty() && m_unacked.size() < kMaxInFlightChunks) {
+            auto chunk = std::move(m_sendQueue.front());
+            m_sendQueue.pop_front();
+            chunk.lastSendNs = now;
+            toSend.push_back(chunk.payload);
+            m_unacked.push_back(std::move(chunk));
+        }
     }
+    for (const auto& p : toSend) SendRaw(PacketType::Control, p.data(), p.size(), nullptr, 0);
 }
 
 void Connection::HandlePong(const PongPayload& pong) {
@@ -354,13 +359,16 @@ void Connection::HandlePong(const PongPayload& pong) {
         m_stats.rttVarMs = m_rttVarMs;
     }
     // Clock offset: trust samples with near-minimal RTT (least queuing asymmetry).
-    // The minimum decays every 10 s so we follow route changes.
-    if (now - m_minRttAtNs > 10'000'000'000LL) m_minRttMs = 1e9;
-    if (rttMs <= m_minRttMs + 0.5) {
-        if (rttMs < m_minRttMs) {
-            m_minRttMs = rttMs;
-            m_minRttAtNs = now;
-        }
+    // Two overlapping 10 s windows prevent a hard reset from trusting a spike.
+    if (m_minWindowStartNs == 0) m_minWindowStartNs = now;
+    if (now - m_minWindowStartNs >= 10'000'000'000LL) {
+        m_prevMinRttMs = m_curMinRttMs;
+        m_curMinRttMs = 1e9;
+        m_minWindowStartNs = now;
+    }
+    m_curMinRttMs = std::min(m_curMinRttMs, rttMs);
+    const double minRtt = std::min(m_prevMinRttMs, m_curMinRttMs);
+    if (rttMs <= minRtt + 0.5) {
         const int64_t localMid = int64_t(pong.originalSenderTimeNs) + (now - int64_t(pong.originalSenderTimeNs)) / 2;
         const int64_t offset = int64_t(pong.responderTimeNs) - localMid;
         if (!m_hasClockOffset) {

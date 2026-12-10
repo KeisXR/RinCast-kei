@@ -47,23 +47,68 @@ bool LaserSleep::ForceSleep(bool enabled, bool holding) {
     return m_asleep;
 }
 
-void ButtonTaps::Update(const bool pressed[2], const bool chorded[2], const bool usable[2], float dt, bool tapped[2]) {
+void ButtonTaps::Update(const bool pressed[2], const bool chorded[2], const bool usable[2], float dt, bool tapped[2],
+                        bool longPressed[2]) {
     for (int h = 0; h < 2; h++) {
         const bool now = usable[h] && pressed[h];
         tapped[h] = false;
+        if (longPressed) longPressed[h] = false;
         if (now && !m_down[h]) {
             m_held[h] = 0;
             m_chord[h] = chorded[h];
+            m_longFired[h] = false;
         }
         if (now) {
             m_held[h] += dt;
             if (chorded[h]) m_chord[h] = true;
+            if (!m_chord[h] && !m_longFired[h] && m_held[h] >= kLongHoldS) {
+                m_longFired[h] = true;
+                if (longPressed) longPressed[h] = true;
+            }
         } else if (m_down[h]) {
-            tapped[h] = usable[h] && !m_chord[h] && m_held[h] <= kMaxTapS;
+            tapped[h] = usable[h] && !m_chord[h] && !m_longFired[h] && m_held[h] <= kMaxTapS;
             m_chord[h] = false;
+            m_longFired[h] = false;
             m_held[h] = 0;
         }
         m_down[h] = now;
+    }
+}
+
+void EmptySpaceClick::Update(const bool usable[2], const bool onEmpty[2], const bool triggerDown[2],
+                             const bool triggerPressed[2], const bool triggerReleased[2], float dt, bool clicked[2]) {
+    for (int h = 0; h < 2; h++) {
+        clicked[h] = false;
+        if (!usable[h] || !onEmpty[h]) {
+            m_armed[h] = false;
+            m_held[h] = 0;
+            continue;
+        }
+        if (triggerPressed[h]) {
+            m_armed[h] = true;
+            m_held[h] = 0;
+            continue;
+        }
+        if (m_armed[h]) {
+            if (triggerReleased[h] || !triggerDown[h]) {
+                clicked[h] = m_held[h] <= kMaxClickS;
+                m_armed[h] = false;
+                m_held[h] = 0;
+            } else {
+                m_held[h] += dt;
+                if (m_held[h] > kMaxClickS) {
+                    m_armed[h] = false;
+                    m_held[h] = 0;
+                }
+            }
+        }
+    }
+}
+
+void EmptySpaceClick::Reset() {
+    for (int h = 0; h < 2; h++) {
+        m_armed[h] = false;
+        m_held[h] = 0;
     }
 }
 

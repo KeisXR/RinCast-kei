@@ -9,6 +9,8 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -94,14 +96,20 @@ class MicPlayer {
     void SetNoiseSuppression(bool enabled) { m_noiseSuppression.store(enabled, std::memory_order_relaxed); }
 
    private:
+    void DecodeLoop();
     void Run();
     std::wstring m_feedName, m_micName;
-    std::mutex m_decodeMutex;  // the decode chain below: PushPacket (network thread) vs Start
+    static constexpr size_t kMaxQueuedMicPackets = 32;
+    std::mutex m_inMutex;
+    std::condition_variable m_inCv;
+    std::deque<std::vector<uint8_t>> m_inQueue;
+    std::mutex m_decodeMutex;  // the decode chain below: DecodeLoop vs Start
     rc::AudioReorderBuffer m_reorder{2, 5};  // waits up to 2 packets for a late one, conceals up to 5
     std::vector<rc::ReorderedAudioPacket> m_ready;
     rc::AudioDecoder m_decoder;
     std::unique_ptr<MicDenoiser, MicDenoiserDelete> m_denoiser;
     rc::JitterBuffer m_jitter;
+    std::thread m_decodeThread;
     std::thread m_thread;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_available{false};

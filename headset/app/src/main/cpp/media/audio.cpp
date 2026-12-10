@@ -17,7 +17,23 @@ namespace rv {
 #ifdef __ANDROID__
 
 bool AudioPlayer::Start() {
-    Stop();
+    std::lock_guard streamLock(m_streamMutex);
+    return StartLocked();
+}
+
+void AudioPlayer::Stop() {
+    std::lock_guard streamLock(m_streamMutex);
+    StopLocked();
+}
+
+void AudioPlayer::PollRestart() {
+    if (!m_restart.exchange(false)) return;
+    std::lock_guard streamLock(m_streamMutex);
+    if (m_started.load()) StartLocked();
+}
+
+bool AudioPlayer::StartLocked() {
+    StopLocked();
     for (int ch = 0; ch < kMaxAudioChannels; ++ch) {
         std::lock_guard lock(m_channels[ch].mutex);
         if (!m_channels[ch].decoder.Init(rc::kAudioSampleRate, 2)) {
@@ -52,10 +68,12 @@ bool AudioPlayer::Start() {
     }
     AAudioStream_setBufferSizeInFrames(m_stream, AAudioStream_getFramesPerBurst(m_stream) * 2);
     AAudioStream_requestStart(m_stream);
+    m_started = true;
     return true;
 }
 
-void AudioPlayer::Stop() {
+void AudioPlayer::StopLocked() {
+    m_started = false;
     if (m_stream) {
         AAudioStream_requestStop(m_stream);
         AAudioStream_close(m_stream);
@@ -98,7 +116,23 @@ pa_simple* OpenPulse(pa_stream_direction_t direction, int channels, const char* 
 }  // namespace
 
 bool AudioPlayer::Start() {
-    Stop();
+    std::lock_guard streamLock(m_streamMutex);
+    return StartLocked();
+}
+
+void AudioPlayer::Stop() {
+    std::lock_guard streamLock(m_streamMutex);
+    StopLocked();
+}
+
+void AudioPlayer::PollRestart() {
+    if (!m_restart.exchange(false)) return;
+    std::lock_guard streamLock(m_streamMutex);
+    if (m_running) StartLocked();
+}
+
+bool AudioPlayer::StartLocked() {
+    StopLocked();
     for (int ch = 0; ch < kMaxAudioChannels; ++ch) {
         std::lock_guard lock(m_channels[ch].mutex);
         if (!m_channels[ch].decoder.Init(rc::kAudioSampleRate, 2)) {
@@ -119,7 +153,7 @@ bool AudioPlayer::Start() {
     return true;
 }
 
-void AudioPlayer::Stop() {
+void AudioPlayer::StopLocked() {
     m_running = false;
     if (m_thread.joinable()) m_thread.join();
     if (m_stream) {
@@ -151,19 +185,18 @@ void AudioPlayer::Mix(int16_t* out, int32_t frames) {
     while (done < frames) {
         const int32_t n = std::min<int32_t>(kChunk, frames - done);
         int16_t* dst = out + done * 2;
-        {
-            std::lock_guard lock(m_channels[0].mutex);
-            if (m_channels[0].active && m_channels[0].initialized) {
-                m_channels[0].jitter.Pop(dst, n);
-                const float g0 = m_channels[0].muted ? 0.f : m_channels[0].volume.load();
-                ScaleStereoPcm16(dst, n, g0);
-            } else {
-                std::memset(dst, 0, size_t(n) * 2 * sizeof(int16_t));
-            }
+        if (m_channels[0].active.load(std::memory_order_acquire) &&
+            m_channels[0].initialized.load(std::memory_order_acquire)) {
+            m_channels[0].jitter.Pop(dst, n);
+            const float g0 = m_channels[0].muted ? 0.f : m_channels[0].volume.load();
+            ScaleStereoPcm16(dst, n, g0);
+        } else {
+            std::memset(dst, 0, size_t(n) * 2 * sizeof(int16_t));
         }
         for (int ch = 1; ch < kMaxAudioChannels; ++ch) {
-            std::lock_guard lock(m_channels[ch].mutex);
-            if (!m_channels[ch].active || !m_channels[ch].initialized) continue;
+            if (!m_channels[ch].active.load(std::memory_order_acquire) ||
+                !m_channels[ch].initialized.load(std::memory_order_acquire))
+                continue;
             // Always drain the companion jitter buffer so muting doesn't build latency.
             m_channels[ch].jitter.Pop(scratch, n);
             const float g = m_channels[ch].muted ? 0.f : m_channels[ch].volume.load();
@@ -198,7 +231,6 @@ int AudioPlayer::BufferedMs() {
 
 void AudioPlayer::PushPacket(int channel, const uint8_t* data, size_t size) {
     if (channel < 0 || channel >= kMaxAudioChannels) return;
-    if (m_restart.exchange(false)) Start();  // device change (e.g. headphones plugged in)
     if (size < sizeof(rc::AudioPacketHeader)) return;
     rc::AudioPacketHeader h;
     std::memcpy(&h, data, sizeof(h));
