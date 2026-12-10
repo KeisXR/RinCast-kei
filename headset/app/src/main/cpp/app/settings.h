@@ -98,6 +98,7 @@ struct HeadsetSettings {
     bool freezeHandsOnDesktop = true;   // the game's hands stay where they were while on the desktop
     bool showStats = false;
     bool statsSticks = true;            // both thumbsticks held in: the performance overlay on or off
+    bool ignoreUntouchedStick = false;  // zero thumbstick XY unless touched or clicked (drift suppression)
     float uiScale = 1.0f;               // window size: 1, 1.25 or 1.5
     bool highContrast = false;
     bool uiSounds = true;

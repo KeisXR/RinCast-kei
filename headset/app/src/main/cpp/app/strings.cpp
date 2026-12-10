@@ -276,6 +276,8 @@ const Entry kEn[] = {
     {"general.perfOverlay", "Performance overlay"},
     {"general.statsSticks", "Both sticks for the performance overlay"},
     {"general.statsSticksHint", "Press both thumbsticks in and hold a moment to show or hide it, in a game too"},
+    {"general.ignoreUntouchedStick", "Ignore sticks when untouched"},
+    {"general.ignoreUntouchedStickHint", "Stops stick drift while your thumb is off the stick. Needs a touch sensor"},
     {"general.language", "Language"},
     {"language.auto", "Auto"},
 
@@ -655,6 +657,8 @@ const Entry kZhCN[] = {
     {"general.perfOverlay", "性能悬浮窗"},
     {"general.statsSticks", "按下双摇杆显示性能悬浮窗"},
     {"general.statsSticksHint", "同时按住左右摇杆片刻即可显示或隐藏,游戏中也可用"},
+    {"general.ignoreUntouchedStick", "未触摸摇杆时忽略输入"},
+    {"general.ignoreUntouchedStickHint", "拇指离开摇杆时阻止漂移,需要摇杆触摸传感器"},
     {"general.language", "语言"},
     {"language.auto", "自动"},
 
@@ -1016,6 +1020,8 @@ const Entry kZhTW[] = {
     {"general.perfOverlay", "效能浮動視窗"},
     {"general.statsSticks", "按下雙搖桿顯示效能浮動視窗"},
     {"general.statsSticksHint", "同時按住左右搖桿片刻即可顯示或隱藏，遊戲中也可用"},
+    {"general.ignoreUntouchedStick", "未觸碰搖桿時忽略輸入"},
+    {"general.ignoreUntouchedStickHint", "拇指離開搖桿時防止飄移，需要搖桿觸碰感測器"},
     {"general.language", "語言"},
     {"language.auto", "自動"},
 
@@ -1375,6 +1381,8 @@ const Entry kDe[] = {
     {"general.perfOverlay", "Performance-Overlay"},
     {"general.statsSticks", "Beide Sticks: Performance-Overlay"},
     {"general.statsSticksHint", "Beide Thumbsticks kurz gedrückt halten, um es ein- oder auszublenden, auch im Spiel"},
+    {"general.ignoreUntouchedStick", "Sticks ohne Berührung ignorieren"},
+    {"general.ignoreUntouchedStickHint", "Verhindert Stick-Drift, solange dein Daumen nicht am Stick liegt"},
     {"general.language", "Sprache"},
     {"language.auto", "Automatisch"},
 
@@ -1735,6 +1743,8 @@ const Entry kEs[] = {
     {"general.perfOverlay", "Superposición de rendimiento"},
     {"general.statsSticks", "Ambos sticks: superposición de rendimiento"},
     {"general.statsSticksHint", "Mantén pulsados los dos joysticks un momento para mostrarla u ocultarla, también en un juego"},
+    {"general.ignoreUntouchedStick", "Ignorar sticks sin tocar"},
+    {"general.ignoreUntouchedStickHint", "Evita el drift cuando no tienes el pulgar sobre el joystick"},
     {"general.language", "Idioma"},
     {"language.auto", "Automático"},
 
@@ -2095,6 +2105,8 @@ const Entry kFr[] = {
     {"general.perfOverlay", "Superposition de performances"},
     {"general.statsSticks", "Deux sticks : superposition de performances"},
     {"general.statsSticksHint", "Maintenez les deux joysticks enfoncés un instant pour l'afficher ou la masquer, même en jeu"},
+    {"general.ignoreUntouchedStick", "Ignorer les sticks non touchés"},
+    {"general.ignoreUntouchedStickHint", "Empêche la dérive du stick lorsque votre pouce n'est pas dessus"},
     {"general.language", "Langue"},
     {"language.auto", "Automatique"},
 
@@ -2455,6 +2467,8 @@ const Entry kJa[] = {
     {"general.perfOverlay", "パフォーマンス オーバーレイ"},
     {"general.statsSticks", "左右スティック同時押しでパフォーマンス表示"},
     {"general.statsSticksHint", "左右のスティックを同時に少し長押しすると、オーバーレイを表示/非表示にします。ゲーム中も使えます"},
+    {"general.ignoreUntouchedStick", "触れていないスティックの入力を無視"},
+    {"general.ignoreUntouchedStickHint", "親指がスティックから離れている間のドリフトを防ぎます"},
     {"general.language", "言語"},
     {"language.auto", "自動"},
 

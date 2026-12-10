@@ -44,6 +44,16 @@ if(MSVC)
 endif()
 add_test(NAME mic-settings COMMAND mic-settings-tests)
 
+# Thumbstick touch gating (drift suppression): filter logic and settings round trip.
+add_executable(thumbstick-filter-tests thumbstick_filter_tests.cpp ../app/src/main/cpp/app/settings.cpp)
+target_compile_features(thumbstick-filter-tests PRIVATE cxx_std_20)
+target_include_directories(thumbstick-filter-tests PRIVATE ../app/src/main/cpp ../../shared/include ../../third_party)
+target_compile_definitions(thumbstick-filter-tests PRIVATE NOMINMAX)
+if(MSVC)
+  target_compile_options(thumbstick-filter-tests PRIVATE /utf-8)
+endif()
+add_test(NAME thumbstick-filter COMMAND thumbstick-filter-tests)
+
 # Extended display refresh rate normalization, UI tier curation, and high-Hz phase bounds.
 add_executable(refresh-rate-tests refresh_rate_tests.cpp)
 target_compile_features(refresh-rate-tests PRIVATE cxx_std_20)

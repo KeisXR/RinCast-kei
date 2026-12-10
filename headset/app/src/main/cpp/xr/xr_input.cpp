@@ -5,6 +5,7 @@
 
 #include "rc/platform.h"
 #include "rc/battery.h"
+#include "thumbstick_filter.h"
 
 namespace rv {
 
@@ -232,12 +233,14 @@ bool XrInput::CreateHandTrackers() {
     return m_trackers[0] && m_trackers[1];
 }
 
-static bool GetBool(XrSession s, XrAction a, XrPath sub) {
+static bool GetBool(XrSession s, XrAction a, XrPath sub, bool* active = nullptr) {
     XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
     gi.action = a;
     gi.subactionPath = sub;
     XrActionStateBoolean st{XR_TYPE_ACTION_STATE_BOOLEAN};
-    return XR_SUCCEEDED(xrGetActionStateBoolean(s, &gi, &st)) && st.isActive && st.currentState;
+    const bool ok = XR_SUCCEEDED(xrGetActionStateBoolean(s, &gi, &st)) && st.isActive;
+    if (active) *active = ok;
+    return ok && st.currentState;
 }
 
 static float GetFloat(XrSession s, XrAction a, XrPath sub) {
@@ -277,7 +280,7 @@ rc::BatteryState XrInput::ControllerBattery(int hand) const {
     return rc::PicoBatteryLevel(state.currentState);
 }
 
-void XrInput::Update(XrTime time) {
+void XrInput::Update(XrTime time, bool ignoreUntouchedStick) {
     XrActiveActionSet active{m_set, XR_NULL_PATH};
     XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
     si.countActiveActionSets = 1;
@@ -304,14 +307,16 @@ void XrInput::Update(XrTime time) {
         XrActionStateVector2f v{XR_TYPE_ACTION_STATE_VECTOR2F};
         gi.action = m_stick;
         xrGetActionStateVector2f(s, &gi, &v);
-        h.thumbstick = v.isActive ? Vec2{v.currentState.x, v.currentState.y} : Vec2{};
+        const Vec2 rawStick = v.isActive ? Vec2{v.currentState.x, v.currentState.y} : Vec2{};
         h.thumbstickClick = GetBool(s, m_stickClick, sub);
         h.primary = GetBool(s, m_primary, sub);
         h.secondary = GetBool(s, m_secondary, sub);
         h.menu = GetBool(s, m_menu, sub);
         h.touchPrimary = GetBool(s, m_touchPrimary, sub);
         h.touchSecondary = GetBool(s, m_touchSecondary, sub);
-        h.touchThumbstick = GetBool(s, m_touchStick, sub);
+        bool touchStickActive = false;
+        h.touchThumbstick = GetBool(s, m_touchStick, sub, &touchStickActive);
+        h.thumbstick = FilterThumbstick(rawStick, ignoreUntouchedStick, touchStickActive, h.touchThumbstick, h.thumbstickClick);
         h.touchTrigger = GetBool(s, m_touchTrigger, sub);
         h.touchThumbrest = GetBool(s, m_touchThumbrest, sub);
         h.held = false;

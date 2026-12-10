@@ -2788,7 +2788,7 @@ void App::Frame() {
         }
     }
 
-    m_input.Update(frame.predictedDisplayTime);
+    m_input.Update(frame.predictedDisplayTime, m_settings.ignoreUntouchedStick);
     // A game's picture on its own: the once-a-second polling waits until the frame is handed in
     // (end of Frame), out of the time between waking and xrEndFrame that the headset measures
     // to decide how early to wake the app.
