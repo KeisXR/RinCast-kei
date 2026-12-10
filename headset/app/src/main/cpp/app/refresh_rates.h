@@ -86,15 +86,23 @@ inline VrPhaseMarginBounds ComputeVrPhaseMarginBounds(double periodNs) {
     };
 }
 
-// Folds (decodedNs - lateLatchNs) into [-0.65 * periodNs, +0.35 * periodNs) so frames that
-// land 0..35% of a period after the late latch stay positive ("late") instead of wrapping across
-// +/-0.5 * period when the steering margin is widened near 0.45 * period.
-inline double FoldVrPhaseRelativeToLatch(double decodedMinusLatchNs, double periodNs) {
-    if (!(periodNs > 0.0) || !std::isfinite(decodedMinusLatchNs)) return 0.0;
-    double r = std::fmod(decodedMinusLatchNs, periodNs);
-    if (r >= 0.35 * periodNs) r -= periodNs;
-    if (r < -0.65 * periodNs) r += periodNs;
+// Folds a phase delta symmetrically into [-0.5 * periodNs, +0.5 * periodNs) so steering
+// and arrival spread always take the shortest path on the display-period circle.
+inline double FoldVrPhaseSymmetric(double deltaNs, double periodNs) {
+    if (!(periodNs > 0.0) || !std::isfinite(deltaNs)) return 0.0;
+    double r = std::fmod(deltaNs, periodNs);
+    if (r >= 0.5 * periodNs) r -= periodNs;
+    if (r < -0.5 * periodNs) r += periodNs;
     return r;
+}
+
+// Computes the shortest-path signed phase error (actual - target) in [-0.5 * periodNs, +0.5 * periodNs),
+// where target is `marginNs` before the late latch (`-marginNs` relative to latch).
+// Negative means earlier than target (PC should shift later, positive shiftNs); positive means
+// later than target (PC should shift earlier, negative shiftNs).
+inline double VrPhaseErrorToTarget(double actualRelToLatchNs, double marginNs, double periodNs) {
+    if (!(periodNs > 0.0) || !std::isfinite(actualRelToLatchNs) || !std::isfinite(marginNs)) return 0.0;
+    return FoldVrPhaseSymmetric(actualRelToLatchNs + marginNs, periodNs);
 }
 
 // Circular mean resultant length R = hypot(sum sin, sum cos) / count: close to 1 when arrival

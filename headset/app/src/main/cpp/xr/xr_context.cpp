@@ -465,7 +465,8 @@ void XrContext::HandleStateChange(XrSessionState state) {
         if (began) ApplyPendingWorkers();
         // Rate requests before the session runs may be ignored.
         if (m_requestedHz > 0) SetRefreshRate(m_requestedHz);
-        m_thermalThrottled = false;
+        m_cpuThermalThrottled = false;
+        m_gpuThermalThrottled = false;
         m_perfApplied = -1;  // a new session: whatever was asked before has to be asked again
         SetPerformanceLevels(m_highPerformance);
     } else if (state == XR_SESSION_STATE_STOPPING) {
@@ -475,7 +476,8 @@ void XrContext::HandleStateChange(XrSessionState state) {
             m_running = false;
             m_workersDirty = !m_workerThreads.empty();
         }
-        m_thermalThrottled = false;
+        m_cpuThermalThrottled = false;
+        m_gpuThermalThrottled = false;
         m_perfApplied = -1;
     }
 }
@@ -519,11 +521,21 @@ bool XrContext::PollEvents() {
             }
             case XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT: {
                 const auto* e = reinterpret_cast<XrEventDataPerfSettingsEXT*>(&ev);
+                if (e->subDomain != XR_PERF_SETTINGS_SUB_DOMAIN_THERMAL_EXT) {
+                    RC_LOGI("Perf notification: domain=%d sub=%d level %d -> %d (non-thermal, ignored)",
+                            int(e->domain), int(e->subDomain), int(e->fromLevel), int(e->toLevel));
+                    break;
+                }
+                bool* domainFlag = nullptr;
+                if (e->domain == XR_PERF_SETTINGS_DOMAIN_CPU_EXT) domainFlag = &m_cpuThermalThrottled;
+                else if (e->domain == XR_PERF_SETTINGS_DOMAIN_GPU_EXT) domainFlag = &m_gpuThermalThrottled;
+                if (!domainFlag) break;
                 const bool throttled = e->toLevel >= XR_PERF_SETTINGS_NOTIF_LEVEL_WARNING_EXT;
-                if (throttled != m_thermalThrottled) {
-                    m_thermalThrottled = throttled;
-                    RC_LOGW("Perf notification: domain=%d sub=%d level %d -> %d (thermalThrottled=%d)",
-                            int(e->domain), int(e->subDomain), int(e->fromLevel), int(e->toLevel), int(throttled));
+                if (throttled != *domainFlag) {
+                    *domainFlag = throttled;
+                    RC_LOGW("Perf thermal notification: domain=%d level %d -> %d (cpuThrottled=%d, gpuThrottled=%d)",
+                            int(e->domain), int(e->fromLevel), int(e->toLevel), int(m_cpuThermalThrottled),
+                            int(m_gpuThermalThrottled));
                 }
                 SetPerformanceLevels(m_highPerformance);
                 break;
@@ -789,7 +801,8 @@ float XrContext::RefreshRate() const {
 void XrContext::SetPerformanceLevels(bool highPerformance) {
     m_highPerformance = highPerformance;
     if (!HasExtension(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) || !m_running || !m_session) return;
-    const bool cpuHigh = highPerformance && !m_thermalThrottled && !m_rateLoweredBySystem;
+    const bool thermalThrottled = m_cpuThermalThrottled || m_gpuThermalThrottled;
+    const bool cpuHigh = highPerformance && !thermalThrottled && !m_rateLoweredBySystem;
     const int level = cpuHigh ? 1 : 0;
     if (m_perfApplied == level) return;
     auto set = GetProc<PFN_xrPerfSettingsSetPerformanceLevelEXT>(m_instance, "xrPerfSettingsSetPerformanceLevelEXT");

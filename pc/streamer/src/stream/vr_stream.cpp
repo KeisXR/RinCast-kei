@@ -734,6 +734,7 @@ void VrStream::RunEncoder() {
         if (keyframe) m_flowKeyframes++;
         // Wait for colour conversion to retire on GPU before starting AMF/VCN so 3D-queue wait is
         // tracked separately and the cross-device YUV target is ready to read.
+        int64_t convWaitNs = 0;
         if (m_convFence && job.convFenceVal && m_convFence->GetCompletedValue() < job.convFenceVal) {
             m_flowConvPending++;
             const int64_t waitStart = rc::NowNs();
@@ -755,7 +756,8 @@ void VrStream::RunEncoder() {
                     }
                 }
             }
-            m_flowConvWaitNs += rc::NowNs() - waitStart;
+            convWaitNs = rc::NowNs() - waitStart;
+            m_flowConvWaitNs += convWaitNs;
             if (!m_running) break;
         }
         const int64_t encStart = rc::NowNs();
@@ -788,7 +790,13 @@ void VrStream::RunEncoder() {
         meta.ipd = shared->config.ipd;
         meta.eyeWidth = job.srcWidth / 2;
         meta.eyeHeight = job.srcHeight;
-        meta.pcSubmitNs = job.submitPcNs;
+        // job.submitPcNs is the CPU timestamp when SteamVR handed off the frame, before the
+        // game/SteamVR GPU commands finished. Time spent waiting on m_convFence is 3D-queue
+        // GPU completion wait (game + SteamVR + ~0.2 ms YUV convert), not encoder backlog;
+        // attribute it to the game stage so encoderWait reflects actual encoder queueing.
+        const int64_t gpuReadyPcNs =
+            convWaitNs > 0 ? std::min(encStart, job.submitPcNs + convWaitNs) : job.submitPcNs;
+        meta.pcSubmitNs = gpuReadyPcNs;
         meta.pcEncodeStartNs = encStart;
         meta.pcEncodeEndNs = encEnd;
         frameMeta.assign(reinterpret_cast<const uint8_t*>(&meta), reinterpret_cast<const uint8_t*>(&meta) + sizeof(meta));

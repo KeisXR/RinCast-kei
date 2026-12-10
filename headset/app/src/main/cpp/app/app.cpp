@@ -2970,8 +2970,7 @@ void App::LogVrTiming(const FrameState& frame, int64_t wokeNs) {
     }
     if (m_flowSlackMs.size() >= 20) {
         // When frames were decoded against the late latch: what the margin has to cover. Folded
-        // into one display period, from 20% of one early to 80% late against the target, so a
-        // frame later than that reads as early; "after it" below is the part that can be told.
+        // symmetrically into [-50%, +50%) of a display period around the target, matching SteerVrTiming.
         std::sort(m_flowSlackMs.begin(), m_flowSlackMs.end());
         const auto at = [&](double part) { return m_flowSlackMs[size_t(part * double(m_flowSlackMs.size() - 1))]; };
         RC_LOGI("VR frame arrival: decoded %.1f ms before the latch in the middle, 5%% of frames under %.1f ms, 1%% under "
@@ -4010,11 +4009,11 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             // moves its frames to let waiting pictures run out: they land all over the period.
             if (m_latchLeadNs > 0 && info.decodedNs && frame.period > 0 && latchNs >= m_slipUntilNs) {
                 const double period = double(frame.period);
-                const double rel =
-                    FoldVrPhaseRelativeToLatch(double(info.decodedNs) - (double(displayNs) - m_latchLeadNs), period);
-                m_phaseErrors.push_back(rel);
-                if (rel > 0.0) m_flowLate++;
-                m_flowSlackMs.push_back(float(-rel / 1e6));
+                const double rawRel = double(info.decodedNs) - (double(displayNs) - m_latchLeadNs);
+                const double e = VrPhaseErrorToTarget(rawRel, m_phaseMarginNs, period);
+                m_phaseErrors.push_back(e);
+                if (e > m_phaseMarginNs) m_flowLate++;
+                m_flowSlackMs.push_back(float((m_phaseMarginNs - e) / 1e6));
             }
             CatchUpVr(*dec, info.waiting, frame);
         } else {
@@ -4149,23 +4148,23 @@ void App::SteerVrTiming(const FrameState& frame) {
     // point would cancel out.
     const double period = double(frame.period), k = 6.283185307 / period;
     double sinSum = 0, cosSum = 0;
-    for (double rel : m_phaseErrors) {
-        sinSum += std::sin(rel * k);
-        cosSum += std::cos(rel * k);
+    for (double e : m_phaseErrors) {
+        sinSum += std::sin(e * k);
+        cosSum += std::cos(e * k);
     }
-    const double mean = FoldVrPhaseRelativeToLatch(std::atan2(sinSum, cosSum) / k, period);
+    const double mean = FoldVrPhaseSymmetric(std::atan2(sinSum, cosSum) / k, period);
     const bool phaseCoherent = IsPhaseConcentrationUsable(sinSum, cosSum, m_phaseErrors.size());
     double spread = 0;
-    for (double rel : m_phaseErrors) {
-        double d = std::fmod(rel - mean + 1.5 * period, period) - period / 2;
+    for (double e : m_phaseErrors) {
+        const double d = FoldVrPhaseSymmetric(e - mean, period);
         spread += d * d;
     }
     spread = std::sqrt(spread / double(m_phaseErrors.size()));
     // Signed offset from the circular mean, kept up to ~3 s of active samples (scaled for high
     // refresh rates up to 240 Hz) with an 8 s age limit so brief CatchUpVr slips don't starve the
     // window. Folded symmetrically into [-50%, +50%) of a period.
-    for (double rel : m_phaseErrors) {
-        const double late = std::fmod(rel - mean + 1.5 * period, period) - 0.5 * period;
+    for (double e : m_phaseErrors) {
+        const double late = FoldVrPhaseSymmetric(e - mean, period);
         m_arrivalSpread.push_back({now, float(late)});
     }
     const size_t maxSpread = std::max<size_t>(270, size_t(3.2 * (1e9 / period)));
@@ -4214,6 +4213,7 @@ void App::SteerVrTiming(const FrameState& frame) {
                 double(p98) / 1e6, period / 1e6);
     }
     m_queueWanted = wanted;
+    const double prevMargin = m_phaseMarginNs;
     if (m_queueWanted == 0) {
         // Jump immediately to the needed margin on 1->0 transition so the first seconds without a
         // queued picture don't miss latches and spiral into slips; afterwards widen fast, narrow slowly.
@@ -4227,8 +4227,9 @@ void App::SteerVrTiming(const FrameState& frame) {
         m_phaseMarginNs = m_phaseMarginNs * 0.7 + margin * 0.3;
     }
     if (phaseCoherent) {
-        // Include any margin increase right away: a wider margin needs PC frames that much earlier.
-        const double shift = -(mean + m_phaseMarginNs);
+        // Include any margin change right away on the shortest path around the period circle:
+        // a wider margin needs PC frames that much earlier.
+        const double shift = -VrPhaseErrorToTarget(mean - prevMargin, m_phaseMarginNs, period);
         m_client.SendControl({{"type", rc::msg::kVrPhase}, {"shiftNs", int64_t(shift)}});
     }
 }

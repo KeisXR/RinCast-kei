@@ -109,14 +109,51 @@ void TestPhaseMarginBoundsAllRates() {
 }
 
 void TestPhaseFoldingAndConcentration() {
-    // Frames arriving shortly after the late latch must stay positive (late), never wrap to negative (early).
-    for (double hz : {90.0, 120.0}) {
+    // Symmetric folding wrap boundaries and invalid-input guards.
+    for (double hz : {90.0, 120.0, 207.0}) {
         const double period = 1e9 / hz;
-        CHECK(Near(rv::FoldVrPhaseRelativeToLatch(2.2e6, period), 2.2e6, 1.0));
-        CHECK(rv::FoldVrPhaseRelativeToLatch(0.30 * period, period) > 0.0);
-        CHECK(rv::FoldVrPhaseRelativeToLatch(-0.25 * period, period) < 0.0);
-        CHECK(Near(rv::FoldVrPhaseRelativeToLatch(0.95 * period, period), -0.05 * period, 1.0));
+        CHECK(Near(rv::FoldVrPhaseSymmetric(0.5 * period, period), -0.5 * period, 1.0));
+        CHECK(Near(rv::FoldVrPhaseSymmetric(0.95 * period, period), -0.05 * period, 1.0));
+        CHECK(Near(rv::FoldVrPhaseSymmetric(-0.75 * period, period), 0.25 * period, 1.0));
+        CHECK(Near(rv::FoldVrPhaseSymmetric(0.25 * period, period), 0.25 * period, 1.0));
+
+        // High-margin early-arrival regression: target = -0.45T relative to latch.
+        // An arrival at -0.70T (and circle-equivalent +0.30T) is 0.25T early relative to target
+        // (so steering asks PC +0.25T later, NOT -0.75T earlier).
+        const double highMargin = 0.45 * period;
+        const double errEarly = rv::VrPhaseErrorToTarget(-0.70 * period, highMargin, period);
+        CHECK(Near(errEarly, -0.25 * period, 1.0));
+        CHECK(Near(rv::VrPhaseErrorToTarget(0.30 * period, highMargin, period), -0.25 * period, 1.0));
+        CHECK(errEarly < highMargin);
+
+        // Old -0.65T wrap cliff boundary must stay negative (early) rather than wrapping late.
+        const double errCliff = rv::VrPhaseErrorToTarget(-0.66 * period, highMargin, period);
+        CHECK(Near(errCliff, -0.21 * period, 1.0));
+        CHECK(errCliff < highMargin);
+
+        // On-target and late arrivals (before and after latch).
+        CHECK(Near(rv::VrPhaseErrorToTarget(-0.45 * period, highMargin, period), 0.0, 1.0));
+        const double errBeforeLatch = rv::VrPhaseErrorToTarget(-0.20 * period, highMargin, period);
+        CHECK(Near(errBeforeLatch, 0.25 * period, 1.0));
+        CHECK(errBeforeLatch <= highMargin);
+
+        const double errJustPastLatch = rv::VrPhaseErrorToTarget(0.02 * period, highMargin, period);
+        CHECK(Near(errJustPastLatch, 0.47 * period, 1.0));
+        CHECK(errJustPastLatch > highMargin);
+
+        const double modMargin = 0.25 * period;
+        const double errPastLatch = rv::VrPhaseErrorToTarget(0.20 * period, modMargin, period);
+        CHECK(Near(errPastLatch, 0.45 * period, 1.0));
+        CHECK(errPastLatch > modMargin);
+
+        // Immediate margin widen: meanRel = -0.30T, newMargin = 0.45T -> +0.15T error (shift -0.15T).
+        CHECK(Near(rv::VrPhaseErrorToTarget(-0.30 * period, highMargin, period), 0.15 * period, 1.0));
     }
+
+    CHECK(Near(rv::FoldVrPhaseSymmetric(1e6, 0.0), 0.0, 1e-6));
+    CHECK(Near(rv::FoldVrPhaseSymmetric(std::numeric_limits<double>::quiet_NaN(), 1e7), 0.0, 1e-6));
+    CHECK(Near(rv::VrPhaseErrorToTarget(1e6, 2e6, 0.0), 0.0, 1e-6));
+    CHECK(Near(rv::VrPhaseErrorToTarget(std::numeric_limits<double>::infinity(), 2e6, 1e7), 0.0, 1e-6));
 
     // Concentration accepts tightly clustered arrivals and rejects uniform/bimodal jitter.
     double sinCluster = 0.0, cosCluster = 0.0;

@@ -167,18 +167,23 @@ void VideoDecoder::Shutdown() {
 }
 
 bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
-    // Twice the stream's frame rate, so each frame decodes in half a frame's time without
-    // continuously pegging the VPU clock at 4x turbo over long sessions. Fall back to 1x
-    // and then no explicit operating rate (critical at 144-207 Hz where 2x can exceed MBPS limits).
+    // Twice the stream's frame rate for desktop streams so each frame decodes in half a frame's
+    // time without pegging VPU clocks unnecessarily. For VR (where the VR stream owns the decoder
+    // alone and high-bitrate decode spikes stall the frame pacer), restore the 4x boost first and
+    // fall back to 2x -> 1x -> default operating rate (critical at 144-207 Hz or tight MBPS caps).
     const int32_t nominal = std::max<int32_t>(1, int32_t(m_fps + 0.5f));
     const int32_t conservative = std::max<int32_t>(nominal, int32_t(m_fps * 2 + 0.5f));
-    int32_t rates[3] = {};
+    int32_t rates[4] = {};
     int rateCount = 0;
     auto pushRate = [&](int32_t r) {
         for (int i = 0; i < rateCount; i++)
             if (rates[i] == r) return;
         rates[rateCount++] = r;
     };
+    if (m_vrStream) {
+        const int32_t boosted = int32_t(std::clamp(m_fps * 4.0f + 0.5f, 240.0f, 480.0f));
+        if (boosted > conservative) pushRate(boosted);
+    }
     pushRate(conservative);
     pushRate(nominal);
     pushRate(0);  // omit OPERATING_RATE so the codec picks its highest supported clock
@@ -190,7 +195,9 @@ bool VideoDecoder::Configure(const std::vector<uint8_t>& keyframe) {
         m_failed = false;  // a later keyframe got it going after all
         m_outputThread = std::thread([this] { OutputLoop(); });
         if (rate > 0) {
-            const char* why = i > 0 ? ", higher rate was refused" : "";
+            const char* why = (m_vrStream && rate > conservative) ? ", boosted for VR"
+                              : i > 0                             ? ", higher rate was refused"
+                                                                  : "";
             RC_LOGI("Decoder %s %dx%d started (operating rate %d%s)", Mime(m_codec), m_width, m_height, int(rate), why);
         } else {
             RC_LOGI("Decoder %s %dx%d started (default operating rate; explicit rates refused)", Mime(m_codec), m_width,

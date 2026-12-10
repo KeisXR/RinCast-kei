@@ -183,7 +183,8 @@ class XrContext {
     float m_targetHz = 0;  // the supported rate nearest m_requestedHz
     int64_t m_refreshCheckNs = 0;
     bool m_rateLoweredBySystem = false;  // the headset moved the display off the rate asked for (heat)
-    bool m_thermalThrottled = false;     // set via XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT on warning/impaired
+    bool m_cpuThermalThrottled = false;  // XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT (CPU / THERMAL)
+    bool m_gpuThermalThrottled = false;  // XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT (GPU / THERMAL)
     bool m_cylinder = false;
     // Linux: the runtime takes the GL ES context under XR_KHR_opengl_enable (no ES extension).
     bool m_glNotEs = false;
