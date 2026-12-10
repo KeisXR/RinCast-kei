@@ -115,7 +115,7 @@ class VideoReassembler {
         }
     };
 
-    static constexpr int64_t kReorderGraceNs = 12'000'000;
+    static constexpr int64_t kReorderGraceNs = 4'000'000;
     static constexpr size_t kMaxCompletedHold = 2;
 
     // Creates the assembly on first sight; nullptr if the header contradicts it (or is absurd).

@@ -4,7 +4,9 @@
 #include <limits>
 #include <vector>
 
+#include "app/pose_schedule.h"
 #include "app/refresh_rates.h"
+#include "media/vr_queue_policy.h"
 
 namespace {
 
@@ -174,6 +176,202 @@ void TestPhaseFoldingAndConcentration() {
     CHECK(!rv::IsPhaseConcentrationUsable(0.0, 0.0, 0));
 }
 
+void TestVrQueueCatchUpPolicy() {
+    const int64_t now = 1'000'000'000LL;
+    const int64_t freshReader = now - 5'000'000LL;
+    const int64_t staleReader = now - 150'000'000LL;
+    CHECK(rv::MaxHeldForTotal(1, freshReader, now) == 0);
+    CHECK(rv::MaxHeldForTotal(1, staleReader, now) == 1);
+    CHECK(rv::MaxHeldForTotal(1, 0, now) == 1);
+    CHECK(rv::MaxHeldForTotal(0, freshReader, now) == 0);
+    CHECK(rv::MaxHeldForTotal(2, freshReader, now) == 1);
+
+    constexpr int64_t kPeriod90Ns = 11'111'111LL;
+
+    // 1) Persistent ~67% waiting=2 / 33% waiting=1 jitter (target=1) triggers trim at >=150 ms.
+    {
+        rv::VrQueueCatchUpWindow w;
+        bool triggered = false;
+        int triggeredAt = -1;
+        for (int i = 0; i < 16; i++) {
+            const size_t waiting = (i % 3 == 1) ? 1 : 2;
+            const bool trim = w.Update(now + int64_t(i) * kPeriod90Ns, waiting, 1, true);
+            if (trim) {
+                triggered = true;
+                triggeredAt = i;
+                break;
+            }
+        }
+        CHECK(triggered);
+        CHECK(triggeredAt == 14);
+        CHECK(w.startNs == 0 && w.latches == 0 && w.over == 0);
+    }
+
+    // 2) Occasional ~13% waiting=1 jitter (target=0) does not trigger trim and resets at >=150 ms.
+    {
+        rv::VrQueueCatchUpWindow w;
+        bool triggered = false;
+        for (int i = 0; i < 15; i++) {
+            const size_t waiting = (i == 0 || i == 10) ? 1 : 0;
+            if (w.Update(now + int64_t(i) * kPeriod90Ns, waiting, 0, true)) triggered = true;
+        }
+        CHECK(!triggered);
+        CHECK(w.startNs == 0 && w.latches == 0 && w.over == 0);
+    }
+
+    // 3) catchUpAllowed == false resets window and never triggers.
+    {
+        rv::VrQueueCatchUpWindow w;
+        CHECK(!w.Update(now, 2, 1, true));
+        CHECK(w.startNs == now && w.latches == 1 && w.over == 1);
+        CHECK(!w.Update(now + kPeriod90Ns, 2, 1, false));
+        CHECK(w.startNs == 0 && w.latches == 0 && w.over == 0);
+        bool triggered = false;
+        for (int i = 2; i < 20; i++) {
+            if (w.Update(now + int64_t(i) * kPeriod90Ns, 2, 1, false)) triggered = true;
+        }
+        CHECK(!triggered);
+        CHECK(w.startNs == 0);
+    }
+
+    // 4a) Dip to target at 150 ms waits until the next waiting > target latch before 250 ms and trims there.
+    {
+        rv::VrQueueCatchUpWindow w;
+        for (int i = 0; i < 14; i++) {
+            CHECK(!w.Update(now + int64_t(i) * kPeriod90Ns, 2, 1, true));
+        }
+        CHECK(!w.Update(now + 14 * kPeriod90Ns, 1, 1, true));
+        CHECK(w.startNs == now);
+        CHECK(w.Update(now + 15 * kPeriod90Ns, 2, 1, true));
+        CHECK(w.startNs == 0 && w.latches == 0 && w.over == 0);
+    }
+
+    // 4b) If waiting stays at target through kMaxWindowNs, the window resets without trimming.
+    {
+        rv::VrQueueCatchUpWindow w;
+        for (int i = 0; i < 14; i++) {
+            CHECK(!w.Update(now + int64_t(i) * kPeriod90Ns, 2, 1, true));
+        }
+        for (int i = 14; i <= 22; i++) {
+            CHECK(!w.Update(now + int64_t(i) * kPeriod90Ns, 1, 1, true));
+            CHECK(w.startNs == now);
+        }
+        CHECK(!w.Update(now + 23 * kPeriod90Ns, 1, 1, true));
+        CHECK(w.startNs == 0 && w.latches == 0 && w.over == 0);
+    }
+}
+
+void TestPoseSchedulePolicy() {
+    constexpr int64_t kPeriod72Ns = 13'888'889LL;
+    constexpr int64_t kPeriod90Ns = 11'111'111LL;
+    constexpr int64_t kPeriod120Ns = 8'333'333LL;
+
+    // 1) ComputePoseSafetyLeadNs at 72 / 90 / 120 Hz.
+    CHECK(rv::ComputePoseSafetyLeadNs(0) == 0);
+    CHECK(rv::ComputePoseSafetyLeadNs(kPeriod72Ns) == 5'500'000LL);
+    CHECK(rv::ComputePoseSafetyLeadNs(kPeriod90Ns) == 5'000'000LL);
+    CHECK(rv::ComputePoseSafetyLeadNs(kPeriod120Ns) == 3'750'000LL);
+
+    // 2) StepPoseHold dual-pose (p10, target 0.5 ms).
+    {
+        // Converges from wait = 5.0 ms toward 0.5 ms without overshoot.
+        double holdNs = 0.0;
+        double waitNs = 5'000'000.0;
+        for (int i = 0; i < 6; i++) {
+            const double prevHold = holdNs;
+            const auto step = rv::StepPoseHold(holdNs, int64_t(std::llround(waitNs)), kPeriod90Ns, true);
+            CHECK(!step.wrappedBackward);
+            CHECK(step.nextHoldNs > prevHold);
+            waitNs -= (step.nextHoldNs - prevHold);
+            holdNs = step.nextHoldNs;
+        }
+        CHECK(Near(waitNs / 1e6, 0.5, 0.05));
+        CHECK(Near(holdNs / 1e6, 4.5, 0.05));
+
+        // Slight overshoot (wait = 10.8 ms mod 11.111 ms) pulls backward in 1 tick (~ -0.689 ms).
+        const auto overshoot = rv::StepPoseHold(5'000'000.0, 10'800'000LL, kPeriod90Ns, true);
+        CHECK(!overshoot.wrappedBackward);
+        CHECK(Near((overshoot.nextHoldNs - 5'000'000.0) / 1e6, -0.6894, 0.01));
+
+        // Crossing 0.90 * p (10.2 ms at 90 Hz) stays smoothly at 10.2 ms without cliff reset to 0.
+        const auto pastNinety = rv::StepPoseHold(9'000'000.0, 2'350'000LL, kPeriod90Ns, true);
+        CHECK(!pastNinety.wrappedBackward);
+        CHECK(Near(pastNinety.nextHoldNs / 1e6, 10.2025, 0.01));
+
+        // Backward wrap across 0 sets wrappedBackward = true and wraps into [0, p).
+        const auto wrap = rv::StepPoseHold(300'000.0, 10'800'000LL, kPeriod90Ns, true);
+        CHECK(wrap.wrappedBackward);
+        CHECK(wrap.nextHoldNs >= 0.0 && wrap.nextHoldNs < double(kPeriod90Ns));
+        CHECK(Near(wrap.nextHoldNs / 1e6, 10.7217, 0.01));
+    }
+
+    // 3) StepPoseHold single-pose (p02, target 1.0 ms).
+    {
+        const auto negativePull = rv::StepPoseHold(4'000'000.0, -500'000LL, kPeriod90Ns, false);
+        CHECK(!negativePull.wrappedBackward);
+        CHECK(Near((negativePull.nextHoldNs - 4'000'000.0) / 1e6, -1.5, 0.01));
+
+        const auto gentlePull = rv::StepPoseHold(4'000'000.0, 400'000LL, kPeriod90Ns, false);
+        CHECK(!gentlePull.wrappedBackward);
+        CHECK(Near((gentlePull.nextHoldNs - 4'000'000.0) / 1e6, -0.3, 0.01));
+    }
+
+    // 4) PlanFramePoses.
+    {
+        // Display-grid invariance: +/-1.5 ms jitter in nowNs keeps jitSendAtNs within <0.05 ms of display grid.
+        double wakeLeadEma = 17'000'000.0;
+        constexpr int64_t kDisplay0 = 100'000'000'000LL;
+        constexpr double kHold = 6'000'000.0;
+        const int64_t jitters[] = {-1'500'000LL, 1'500'000LL, -1'200'000LL, 1'400'000LL, -900'000LL, 1'100'000LL};
+        for (int i = 0; i < 6; i++) {
+            const int64_t displayNs = kDisplay0 + int64_t(i) * kPeriod90Ns;
+            const int64_t nowNs = displayNs - 17'000'000LL + jitters[i];
+            const auto plan = rv::PlanFramePoses(nowNs, displayNs, kPeriod90Ns, wakeLeadEma, kHold, false, false);
+            CHECK(plan.count == 1);
+            const int64_t idealGridJit = displayNs - 17'000'000LL + int64_t(kHold);
+            CHECK(std::fabs(double(plan.slots[0].sendAtNs - idealGridJit) / 1e6) < 0.05);
+        }
+
+        // Dual-pose Case A (hold = 7.0 ms >= 5.0 ms): Safety at jit - 5.0 ms, JIT at jit, same display target.
+        wakeLeadEma = 17'000'000.0;
+        const int64_t nowBase = kDisplay0 - 17'000'000LL;
+        const auto caseA = rv::PlanFramePoses(nowBase, kDisplay0, kPeriod90Ns, wakeLeadEma, 7'000'000.0, true, false);
+        CHECK(caseA.count == 2);
+        CHECK(caseA.slots[0].isBackup);
+        CHECK(caseA.slots[0].targetOffsetNs == 0);
+        CHECK(caseA.slots[0].mustRelocate);
+        CHECK(!caseA.slots[1].isBackup);
+        CHECK(caseA.slots[1].targetOffsetNs == 0);
+        CHECK(caseA.slots[1].mustRelocate);
+        CHECK(caseA.slots[0].sendAtNs < caseA.slots[1].sendAtNs);
+        CHECK(caseA.slots[1].sendAtNs - caseA.slots[0].sendAtNs == 5'000'000LL);
+        CHECK(caseA.slots[1].sendAtNs == nowBase + 7'000'000LL);
+
+        // Dual-pose Case B (hold = 2.0 ms < 5.0 ms): JIT first (base + 2.0 ms), Safety second (base + 8.111 ms) for
+        // next frame.
+        wakeLeadEma = 17'000'000.0;
+        const auto caseB = rv::PlanFramePoses(nowBase, kDisplay0, kPeriod90Ns, wakeLeadEma, 2'000'000.0, true, false);
+        CHECK(caseB.count == 2);
+        CHECK(!caseB.slots[0].isBackup);
+        CHECK(caseB.slots[0].targetOffsetNs == 0);
+        CHECK(caseB.slots[0].sendAtNs == nowBase + 2'000'000LL);
+        CHECK(caseB.slots[1].isBackup);
+        CHECK(caseB.slots[1].targetOffsetNs == kPeriod90Ns);
+        CHECK(caseB.slots[1].mustRelocate);
+        CHECK(caseB.slots[1].sendAtNs == nowBase + 2'000'000LL - 5'000'000LL + kPeriod90Ns);
+        CHECK(caseB.slots[0].sendAtNs < caseB.slots[1].sendAtNs);
+
+        // Backward-wrap bridge (bridgeBackwardWrap = true with hold = 10.5 ms).
+        wakeLeadEma = 17'000'000.0;
+        const auto bridged =
+            rv::PlanFramePoses(nowBase, kDisplay0, kPeriod90Ns, wakeLeadEma, 10'500'000.0, true, true);
+        CHECK(bridged.count == 3);
+        CHECK(bridged.slots[0].isBackup && bridged.slots[0].sendAtNs == nowBase && !bridged.slots[0].mustRelocate);
+        CHECK(bridged.slots[1].isBackup && bridged.slots[1].sendAtNs == nowBase + 5'500'000LL);
+        CHECK(!bridged.slots[2].isBackup && bridged.slots[2].sendAtNs == nowBase + 10'500'000LL);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -183,6 +381,8 @@ int main() {
     TestSelectOptionsDevMode240Hz();
     TestPhaseMarginBoundsAllRates();
     TestPhaseFoldingAndConcentration();
+    TestVrQueueCatchUpPolicy();
+    TestPoseSchedulePolicy();
     if (g_failures) {
         std::fprintf(stderr, "%d FAILURES\n", g_failures);
         return 1;

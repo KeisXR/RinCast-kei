@@ -463,6 +463,8 @@ void VideoDecoder::OutputLoop() {
     }
 }
 
+void VideoDecoder::DropExcess(size_t) {}
+
 bool VideoDecoder::Latch(DecodedFrameInfo& out) {
     int index = -1;
     std::vector<int> skipped;

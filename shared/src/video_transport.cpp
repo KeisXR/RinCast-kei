@@ -421,6 +421,7 @@ void VideoReassembler::FlushReady(std::unique_lock<std::mutex>& lock, int64_t no
         m_lastComplete = frameIndex;
         m_hasComplete = true;
         m_stats.framesComplete++;
+        oldestIt->second.completeNs = nowNs;
         ready.push_back(std::move(oldestIt->second));
         m_completed.erase(oldestIt);
     }
