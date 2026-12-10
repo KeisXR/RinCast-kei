@@ -69,6 +69,53 @@ void WarnEvery5s(const char* reason) {
     count = 0;
 }
 
+// Raises process CPU priority (HIGH) and WDDM GPU scheduling priority while VR streaming is
+// active, restoring previous levels on exit so desktop/idle behaviour is unchanged.
+class ScopedVrPriority {
+   public:
+    ScopedVrPriority() {
+        m_prevCpu = GetPriorityClass(GetCurrentProcess());
+        const BOOL cpuOk = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+
+        using GetGpuPrioFn = LONG(WINAPI*)(HANDLE, UINT*);
+        using SetGpuPrioFn = LONG(WINAPI*)(HANDLE, UINT);
+        if (HMODULE gdi = GetModuleHandleW(L"gdi32.dll")) {
+            auto getFn = reinterpret_cast<GetGpuPrioFn>(GetProcAddress(gdi, "D3DKMTGetProcessSchedulingPriorityClass"));
+            m_setGpuFn = reinterpret_cast<SetGpuPrioFn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass"));
+            if (getFn) getFn(GetCurrentProcess(), &m_prevGpu);
+            if (m_setGpuFn) {
+                // D3DKMT_SCHEDULINGPRIORITYCLASS: 2=NORMAL, 3=ABOVE_NORMAL, 4=HIGH
+                UINT target = 4;
+                m_gpuStatus = m_setGpuFn(GetCurrentProcess(), target);
+                if (m_gpuStatus < 0) {
+                    target = 3;
+                    m_gpuStatus = m_setGpuFn(GetCurrentProcess(), target);
+                }
+                if (m_gpuStatus >= 0) {
+                    m_appliedGpu = target;
+                    m_gpuChanged = (target != m_prevGpu);
+                }
+            }
+        }
+        RC_LOGI("VR: active priority cpu=%s (was 0x%lx), wddmGpu=%u (was %u, status 0x%08lx)",
+                cpuOk ? "HIGH" : "unchanged", static_cast<unsigned long>(m_prevCpu), m_appliedGpu, m_prevGpu,
+                static_cast<unsigned long>(m_gpuStatus));
+    }
+
+    ~ScopedVrPriority() {
+        if (m_gpuChanged && m_setGpuFn) m_setGpuFn(GetCurrentProcess(), m_prevGpu);
+        if (m_prevCpu) SetPriorityClass(GetCurrentProcess(), m_prevCpu);
+    }
+
+   private:
+    DWORD m_prevCpu = 0;
+    UINT m_prevGpu = 2;
+    UINT m_appliedGpu = 2;
+    LONG m_gpuStatus = -1;
+    bool m_gpuChanged = false;
+    LONG(WINAPI* m_setGpuFn)(HANDLE, UINT) = nullptr;
+};
+
 }  // namespace
 
 // The full-density square follows the eyes, but only moves once they look clearly elsewhere:
@@ -139,6 +186,9 @@ void VrStream::Stop() {
     if (m_thread.joinable()) m_thread.join();
     if (m_encodeThread.joinable()) m_encodeThread.join();
     if (m_sendThread.joinable()) m_sendThread.join();
+#ifdef _WIN32
+    m_convFence.Reset();
+#endif
 }
 
 static const char* ProducerName(rcvr::ProducerKind k) {
@@ -158,38 +208,50 @@ void VrStream::LogFrameFlow(int64_t now) {
                    queue = m_flowReplacedQueue.exchange(0), encoded = m_flowEncoded.exchange(0);
     const int64_t convertNs = m_flowConvertNs.exchange(0), encodeNs = m_flowEncodeNs.exchange(0),
                   heldNs = m_flowHeldNs.exchange(0);
-    if (!given) return;
+    const uint64_t convGpuNs = m_flowConvGpuNs.exchange(0);
+    const int64_t convWaitNs = m_flowConvWaitNs.exchange(0);
+    const uint32_t convGpuCount = m_flowConvGpuCount.exchange(0), convPending = m_flowConvPending.exchange(0),
+                   bitrateChanges = m_flowBitrateChanges.exchange(0), keyframes = m_flowKeyframes.exchange(0);
+    std::vector<float> samples;
+    {
+        std::lock_guard lock(m_flowStatsMutex);
+        samples.swap(m_flowEncodeSamples);
+    }
+    if (!given && samples.empty()) return;
     const uint32_t converted = given - bridge;
     RC_LOGI("VR frames: %.0f/s from the game, %.0f/s encoded; %.0f/s replaced before conversion, %.0f/s while "
             "the encoder was busy; conversion %.1f ms, encoding %.1f ms, held for the encoder %.1f ms",
             given / secs, encoded / secs, bridge / secs, queue / secs,
             converted ? double(convertNs) / converted / 1e6 : 0.0, encoded ? double(encodeNs) / encoded / 1e6 : 0.0,
             converted ? double(heldNs) / converted / 1e6 : 0.0);
+    if (!samples.empty()) {
+        std::sort(samples.begin(), samples.end());
+        const size_t n = samples.size();
+        const float p50 = samples[n / 2];
+        const float p95 = samples[std::min(n - 1, (n * 95) / 100)];
+        const float pMax = samples.back();
+        const double convGpuMs = convGpuCount ? double(convGpuNs) / double(convGpuCount) / 1e6 : 0.0;
+        const double convWaitMs = encoded ? double(convWaitNs) / double(encoded) / 1e6 : 0.0;
+        const double pendingPct = encoded ? 100.0 * double(convPending) / double(encoded) : 0.0;
+        RC_LOGI("VR timing detail: encode p50 %.1f / p95 %.1f / max %.1f ms (keys %u, bitrateChanges %u); conv GPU %.2f "
+                "ms (%u measured), convPendingAtEncStart %.0f%% (wait %.2f ms)",
+                p50, p95, pMax, keyframes, bitrateChanges, convGpuMs, convGpuCount, pendingPct, convWaitMs);
+    }
 }
 
-void VrStream::WaitForEncoder(int64_t convertAvgNs) {
+void VrStream::WaitForEncoder() {
     const int64_t start = rc::NowNs();
     std::unique_lock lock(m_jobMutex);
-    // The frame before still waits for the encoder: one converted now would only replace it.
+    // Keep 1-deep backpressure: if the pre-converted job slot is already occupied, hold the game's
+    // frame in the bridge rather than overwriting it. When m_job is empty, convert the next frame
+    // immediately so colour conversion overlaps the encoder's current frame.
     if (m_job) m_jobTaken.wait_for(lock, std::chrono::milliseconds(100), [this] { return !m_running || !m_job; });
-    if (!m_running || !m_encoding || m_job) {
-        m_flowHeldNs += rc::NowNs() - start;
-        return;
-    }
-    // The encoder is busy: wait until encoding finishes OR until just enough time remains
-    // for conversion + slack so conversion finishes right when the encoder becomes free.
-    constexpr int64_t kSlackNs = 500'000;
-    const int64_t readyAt = m_encodeStartNs + m_encodeAvgNs - convertAvgNs - kSlackNs;
-    const int64_t now = rc::NowNs();
-    if (readyAt - now >= 200'000) {
-        const int64_t waitNs = std::min<int64_t>(readyAt - now, 20'000'000);
-        m_jobTaken.wait_for(lock, std::chrono::nanoseconds(waitNs), [this] { return !m_running || !m_encoding; });
-    }
     m_flowHeldNs += rc::NowNs() - start;
 }
 
 void VrStream::Run() {
     ScopedCoInit com;
+    ScopedVrPriority prioGuard;
     DWORD taskIndex = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);  // highest MMCSS class
     if (mmcss) AvSetMmThreadPriority(mmcss, AVRT_PRIORITY_HIGH);
@@ -197,6 +259,24 @@ void VrStream::Run() {
     ID3D11Device* device = m_bridge->Device();
     ComPtr<ID3D11DeviceContext> ctx;
     device->GetImmediateContext(&ctx);
+    ComPtr<ID3D11Device5> dev5;
+    ComPtr<ID3D11DeviceContext4> ctx4;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dev5))) && SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&ctx4)))) {
+        dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_convFence));
+    }
+    struct ConvTimerSlot {
+        ComPtr<ID3D11Query> disjoint, start, end;
+        bool pending = false;
+    } convTimers[4];
+    for (auto& ts : convTimers) {
+        D3D11_QUERY_DESC qd{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+        device->CreateQuery(&qd, &ts.disjoint);
+        qd.Query = D3D11_QUERY_TIMESTAMP;
+        device->CreateQuery(&qd, &ts.start);
+        device->CreateQuery(&qd, &ts.end);
+    }
+    size_t convTimerIdx = 0;
+    size_t nextConverter = 0;
     rcvr::Shared* shared = m_bridge->Shared();
     // The conversion queues behind the game's GPU work otherwise; with a busy GPU it waits most
     // of a frame. A relative priority, within this process's class: no privilege needed.
@@ -235,7 +315,6 @@ void VrStream::Run() {
     m_onState("waiting", "", "");
     bool firstFrameLogged = false;
     int64_t lastWaitReportNs = rc::NowNs();
-    int64_t convertAvgNs = 0;
     uint32_t lastTexGen = m_bridge->TextureGeneration();
     while (m_running) {
         WaitForSingleObject(m_bridge->FrameEvent(), 50);
@@ -286,8 +365,8 @@ void VrStream::Run() {
             if ((initialFs.frameIndex <= lastFrameIndex && lastFrameIndex != 0) || initialFs.state != rcvr::kSlotReady)
                 continue;
         }
-        // Not before the encoder is about to want it; the frame waits in the bridge, the game with it.
-        if (streaming && !m_paused) WaitForEncoder(convertAvgNs);
+        // Not before the encoder has room in the 1-deep pre-converted slot; excess frames wait in the bridge.
+        if (streaming && !m_paused) WaitForEncoder();
 
         const LONG64 latest = shared->latestReadySlot;
         if (latest < 0) continue;
@@ -353,7 +432,7 @@ void VrStream::Run() {
                 encHeight = newEncH;
                 convertersReady = false;
                 bool ok = true;
-                for (auto& c : converters) ok = ok && c.Init(device, encWidth, encHeight, m_config.tenBit);
+                for (auto& c : converters) ok = ok && c.Init(device, encWidth, encHeight, m_config.tenBit, true);
                 if (!ok) {
                     WarnEvery5s("VR frame dropped: the colour converter didn't start");
                     InterlockedExchange(&fs.state, rcvr::kSlotFree);
@@ -394,25 +473,61 @@ void VrStream::Run() {
             continue;
         }
 
-        // A target neither the encoder nor the frame waiting for it uses.
+        // A target neither the encoder nor the frame waiting for it uses (round-robin).
         ColorConverter* converter = nullptr;
         {
             std::lock_guard lock(m_jobMutex);
-            for (auto& c : converters) {
-                if (c.Output() != m_encoding && (!m_job || c.Output() != m_job->yuv.Get())) {
-                    converter = &c;
+            for (size_t i = 0; i < std::size(converters); i++) {
+                const size_t idx = (nextConverter + i) % std::size(converters);
+                if (converters[idx].Output() != m_encoding && (!m_job || converters[idx].Output() != m_job->yuv.Get())) {
+                    converter = &converters[idx];
+                    nextConverter = (idx + 1) % std::size(converters);
                     break;
                 }
+            }
+        }
+        // Harvest finished GPU conversion timestamps 3 frames later without flushing or stalling.
+        {
+            ConvTimerSlot& old = convTimers[(convTimerIdx + 1) & 3];
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dis{};
+            UINT64 t0 = 0, t1 = 0;
+            if (old.pending && old.disjoint &&
+                ctx->GetData(old.disjoint.Get(), &dis, sizeof(dis), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK) {
+                if (!dis.Disjoint && dis.Frequency > 0 &&
+                    ctx->GetData(old.start.Get(), &t0, sizeof(t0), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+                    ctx->GetData(old.end.Get(), &t1, sizeof(t1), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+                    t1 >= t0) {
+                    m_flowConvGpuNs += uint64_t((double(t1 - t0) * 1e9) / double(dis.Frequency));
+                    m_flowConvGpuCount++;
+                }
+                old.pending = false;
             }
         }
         const int64_t convertStart = rc::NowNs();
         float foveaStart[2][2] = {};
         if (foveated) PlaceFovea(fs.fovTan, foveaStart);
+        ConvTimerSlot& curTimer = convTimers[convTimerIdx];
+        const bool timingConv = !curTimer.pending && curTimer.disjoint && curTimer.start && curTimer.end;
+        if (timingConv) {
+            ctx->Begin(curTimer.disjoint.Get());
+            ctx->End(curTimer.start.Get());
+        }
         // Foveated: squeezed and converted in one pass, no RGB copy of the squeezed frame between.
         const bool converted =
             converter && (foveated ? converter->ConvertFoveated(ctx.Get(), tex, srcWidth / 2, srcHeight, m_config.foveaSize,
                                                                 foveaStart)
                                    : converter->Convert(ctx.Get(), tex));
+        if (timingConv) {
+            ctx->End(curTimer.end.Get());
+            ctx->End(curTimer.disjoint.Get());
+            curTimer.pending = true;
+            convTimerIdx = (convTimerIdx + 1) & 3;
+        }
+        uint64_t convFenceVal = 0;
+        if (converted && m_convFence && ctx4) {
+            convFenceVal = m_convFenceSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+            ctx4->Signal(m_convFence.Get(), convFenceVal);
+        }
         bool motionValid = false;
         if (converted && motionReady) {
             ComPtr<ID3D11ShaderResourceView>& view = motionViews[tex];
@@ -445,7 +560,9 @@ void VrStream::Run() {
 
         EncodeJob job;
         job.yuv = converter->Output();
+        job.yuvShared = converter->SharedHandle();
         job.format = converter->Format();
+        job.convFenceVal = convFenceVal;
         job.width = encWidth;
         job.height = encHeight;
         job.srcWidth = srcWidth;
@@ -466,7 +583,6 @@ void VrStream::Run() {
         motionPreviousTimestamp = slotCopy.headsetTargetNs;
         const int64_t convertNs = rc::NowNs() - convertStart;
         m_flowConvertNs += convertNs;
-        convertAvgNs = convertAvgNs ? (convertAvgNs * 7 + convertNs) / 8 : convertNs;
         {
             std::lock_guard lock(m_jobMutex);
             // The encoder hasn't taken the one before: this newer frame replaces it.
@@ -490,9 +606,33 @@ void VrStream::RunEncoder() {
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
     if (mmcss) AvSetMmThreadPriority(mmcss, AVRT_PRIORITY_HIGH);
 
-    ID3D11Device* device = m_bridge->Device();
+    ID3D11Device* const sharedDevice = m_bridge->Device();
+    ComPtr<ID3D11Device> encDevice;
+    ComPtr<ID3D11Device1> encDevice1;
+    if (auto adapter = AdapterByLuid(m_bridge->AdapterLuid())) {
+        encDevice = CreateDevice(adapter.Get());
+        if (encDevice) {
+            ComPtr<IDXGIDevice> dxgi;
+            if (SUCCEEDED(encDevice.As(&dxgi))) dxgi->SetGPUThreadPriority(7);
+            if (FAILED(encDevice.As(&encDevice1))) encDevice1.Reset();
+        }
+    }
+    bool splitDevice = encDevice != nullptr;
+    ID3D11Device* encoderDevice = splitDevice ? encDevice.Get() : sharedDevice;
+    RC_LOGI("VR: encoder D3D11 device is %s", splitDevice ? "dedicated" : "shared (fallback)");
+
+    HANDLE fenceEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!fenceEvent) RC_LOGW("VR: CreateEventW for conversion fence failed (%lu)", GetLastError());
+    struct EventGuard {
+        HANDLE h = nullptr;
+        ~EventGuard() {
+            if (h) CloseHandle(h);
+        }
+    } fenceEventGuard{fenceEvent};
+
     rcvr::Shared* shared = m_bridge->Shared();
     std::unique_ptr<VideoEncoder> encoder;
+    std::map<ID3D11Texture2D*, std::pair<std::shared_ptr<SharedTextureHandle>, ComPtr<ID3D11Texture2D>>> sharedInputs;
     uint32_t encWidth = 0, encHeight = 0;
     DXGI_FORMAT encFormat = DXGI_FORMAT_UNKNOWN;
     uint32_t appliedKbps = 0;
@@ -508,10 +648,49 @@ void VrStream::RunEncoder() {
             job = std::move(*m_job);
             m_job.reset();
             m_encoding = job.yuv.Get();
-            m_encodeStartNs = rc::NowNs();
         }
         m_jobTaken.notify_all();
-        if (!encoder || encWidth != job.width || encHeight != job.height || encFormat != job.format) {
+        if (encoder && (encWidth != job.width || encHeight != job.height || encFormat != job.format)) {
+            encoder.reset();
+            sharedInputs.clear();
+        }
+        ID3D11Texture2D* encInput = job.yuv.Get();
+        if (splitDevice) {
+            ComPtr<ID3D11Texture2D> opened;
+            if (job.yuvShared && job.yuvShared->handle) {
+                auto it = sharedInputs.find(job.yuv.Get());
+                if (it != sharedInputs.end() && it->second.first == job.yuvShared) {
+                    opened = it->second.second;
+                } else {
+                    HRESULT openHr = E_FAIL;
+                    if (job.yuvShared->ntHandle) {
+                        if (encDevice1)
+                            openHr = encDevice1->OpenSharedResource1(job.yuvShared->handle, IID_PPV_ARGS(&opened));
+                    } else {
+                        openHr = encDevice->OpenSharedResource(job.yuvShared->handle, IID_PPV_ARGS(&opened));
+                    }
+                    if (SUCCEEDED(openHr) && opened) {
+                        sharedInputs[job.yuv.Get()] = {job.yuvShared, opened};
+                    } else {
+                        RC_LOGW("VR: OpenSharedResource%s failed (%s); falling back to shared encoder device",
+                                job.yuvShared->ntHandle ? "1" : "", HResultString(openHr).c_str());
+                        opened.Reset();
+                    }
+                }
+            }
+            if (opened) {
+                encInput = opened.Get();
+            } else {
+                if (!job.yuvShared || !job.yuvShared->handle)
+                    RC_LOGW("VR: converter YUV target is not shared; falling back to shared encoder device");
+                splitDevice = false;
+                encoderDevice = sharedDevice;
+                encoder.reset();
+                sharedInputs.clear();
+                encInput = job.yuv.Get();
+            }
+        }
+        if (!encoder) {
             encWidth = job.width;
             encHeight = job.height;
             encFormat = job.format;
@@ -527,7 +706,7 @@ void VrStream::RunEncoder() {
             ec.foveated = m_config.foveated && !job.foveated;
             ec.adaptiveQuant = m_config.adaptiveQuant;
             ec.twoPass = m_config.twoPass;
-            encoder = CreateEncoder(device, m_bridge->VendorId(), ec);
+            encoder = CreateEncoder(encoderDevice, m_bridge->VendorId(), ec);
             appliedKbps = ec.bitrateKbps;
             m_sender.RequestKeyframe();
             if (!encoder) {
@@ -548,12 +727,39 @@ void VrStream::RunEncoder() {
         if (encoderKbps != appliedKbps) {
             encoder->SetBitrate(encoderKbps);
             appliedKbps = encoderKbps;
+            m_flowBitrateChanges++;
         }
         if (m_config.foveated && !job.foveated) encoder->SetFoveation(job.fovTan);
         const bool keyframe = m_sender.BeginFrame(*encoder);
+        if (keyframe) m_flowKeyframes++;
+        // Wait for colour conversion to retire on GPU before starting AMF/VCN so 3D-queue wait is
+        // tracked separately and the cross-device YUV target is ready to read.
+        if (m_convFence && job.convFenceVal && m_convFence->GetCompletedValue() < job.convFenceVal) {
+            m_flowConvPending++;
+            const int64_t waitStart = rc::NowNs();
+            if (fenceEvent) {
+                const int64_t waitDeadline = waitStart + 100'000'000LL;
+                while (m_running && m_convFence->GetCompletedValue() < job.convFenceVal) {
+                    ResetEvent(fenceEvent);
+                    if (FAILED(m_convFence->SetEventOnCompletion(job.convFenceVal, fenceEvent))) break;
+                    const int64_t remNs = waitDeadline - rc::NowNs();
+                    if (remNs <= 0) {
+                        WarnEvery5s("VR: GPU colour conversion fence timed out");
+                        break;
+                    }
+                    const DWORD waitMs = DWORD(std::clamp<int64_t>((remNs + 999'999) / 1'000'000, 1, 25));
+                    if (WaitForSingleObject(fenceEvent, waitMs) == WAIT_TIMEOUT && rc::NowNs() >= waitDeadline &&
+                        m_convFence->GetCompletedValue() < job.convFenceVal) {
+                        WarnEvery5s("VR: GPU colour conversion fence timed out");
+                        break;
+                    }
+                }
+            }
+            m_flowConvWaitNs += rc::NowNs() - waitStart;
+            if (!m_running) break;
+        }
         const int64_t encStart = rc::NowNs();
-        m_encodeStartNs = encStart;
-        const bool encoded = encoder->Encode(job.yuv.Get(), keyframe, out);
+        const bool encoded = encoder->Encode(encInput, keyframe, out);
         const int64_t encEnd = rc::NowNs();
         {
             std::lock_guard lock(m_jobMutex);
@@ -563,14 +769,16 @@ void VrStream::RunEncoder() {
         if (!encoded) {
             WarnEvery5s("VR frame dropped: encoding failed; restarting the encoder");
             encoder.reset();
+            sharedInputs.clear();
             continue;
         }
         const bool recovery = m_sender.TakeRecovery();
         m_flowEncoded++;
         m_flowEncodeNs += encEnd - encStart;
-        const int64_t encodeAvg = m_encodeAvgNs;
-        if (!keyframe || encodeAvg == 0)
-            m_encodeAvgNs = encodeAvg ? (encodeAvg * 7 + (encEnd - encStart)) / 8 : encEnd - encStart;
+        {
+            std::lock_guard lock(m_flowStatsMutex);
+            m_flowEncodeSamples.push_back(float(rc::NsToMs(encEnd - encStart)));
+        }
 
         rc::VrFrameMetadata meta{};
         meta.trackingTimestampNs = job.headsetTargetNs;
@@ -608,6 +816,8 @@ void VrStream::RunEncoder() {
         out = {};
         frameMeta.clear();
     }
+    encoder.reset();
+    sharedInputs.clear();
     {
         std::lock_guard lock(m_jobMutex);
         m_encoding = nullptr;

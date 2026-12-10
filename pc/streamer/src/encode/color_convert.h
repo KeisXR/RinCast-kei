@@ -6,15 +6,29 @@
 #include <d3d11_4.h>
 
 #include <cstdint>
+#include <memory>
 
 #include "../util.h"
 
 namespace rcs {
 
+struct SharedTextureHandle {
+    HANDLE handle = nullptr;
+    bool ntHandle = false;  // true: owned NT handle (CloseHandle + OpenSharedResource1); false: KMT handle (OpenSharedResource)
+    SharedTextureHandle() = default;
+    SharedTextureHandle(HANDLE h, bool nt) : handle(h), ntHandle(nt) {}
+    ~SharedTextureHandle() {
+        if (ntHandle && handle) CloseHandle(handle);
+    }
+    SharedTextureHandle(const SharedTextureHandle&) = delete;
+    SharedTextureHandle& operator=(const SharedTextureHandle&) = delete;
+};
+
 class ColorConverter {
    public:
-    // Creates the YUV target (NV12 or P010) of the given size.
-    bool Init(ID3D11Device* device, UINT width, UINT height, bool tenBit);
+    // Creates the YUV target (NV12 or P010) of the given size. When `shared` is true, creates a
+    // cross-device shareable target (NT handle, or legacy KMT handle fallback) exposed via SharedHandle().
+    bool Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool shared = false);
     // Converts `rgb` (any size; scaled to fit) into the YUV target.
     bool Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb);
     // Foveated encoding (see Foveator, whose squeeze this is): `frame` holds both eyes side by
@@ -24,6 +38,7 @@ class ColorConverter {
     bool ConvertFoveated(ID3D11DeviceContext* ctx, ID3D11Texture2D* frame, uint32_t eyeWidth, uint32_t eyeHeight,
                          float fovea, const float foveaStart[2][2]);
     ID3D11Texture2D* Output() const { return m_yuv.Get(); }
+    std::shared_ptr<SharedTextureHandle> SharedHandle() const { return m_sharedHandle; }
     DXGI_FORMAT Format() const { return m_tenBit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12; }
     // Clears cached input SRVs (e.g. when shared VR bridge textures are recreated).
     void ResetInputCache();
@@ -36,6 +51,7 @@ class ColorConverter {
 
     ComPtr<ID3D11Device> m_device;
     ComPtr<ID3D11Texture2D> m_yuv;
+    std::shared_ptr<SharedTextureHandle> m_sharedHandle;
     ComPtr<ID3D11RenderTargetView> m_rtvY;
     ComPtr<ID3D11RenderTargetView> m_rtvUV;
     ComPtr<ID3D11VertexShader> m_vs;

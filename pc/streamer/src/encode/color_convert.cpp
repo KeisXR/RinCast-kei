@@ -98,7 +98,7 @@ static_assert(sizeof(FoveatedParams) % 16 == 0, "constant buffers are whole 16-b
 
 }  // namespace
 
-bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool tenBit) {
+bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool shared) {
     if (m_device.Get() != device) {
         m_fovPsY.Reset();
         m_fovPsUV.Reset();
@@ -108,6 +108,10 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     m_width = width;
     m_height = height;
     m_tenBit = tenBit;
+    m_sharedHandle.reset();
+    m_rtvY.Reset();
+    m_rtvUV.Reset();
+    m_yuv.Reset();
     ResetInputCache();
 
     D3D11_TEXTURE2D_DESC td{};
@@ -118,8 +122,44 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     td.Format = tenBit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
     td.SampleDesc.Count = 1;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    HRESULT hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
-    if (FAILED(hr)) {
+    HRESULT hr = E_FAIL;
+    if (shared) {
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
+        if (SUCCEEDED(hr)) {
+            ComPtr<IDXGIResource1> res;
+            HANDLE h = nullptr;
+            if (SUCCEEDED(m_yuv.As(&res)) &&
+                SUCCEEDED(res->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                                  nullptr, &h)) &&
+                h) {
+                m_sharedHandle = std::make_shared<SharedTextureHandle>(h, true);
+            } else {
+                m_yuv.Reset();
+            }
+        }
+        if (!m_yuv) {
+            td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+            hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
+            if (SUCCEEDED(hr)) {
+                ComPtr<IDXGIResource> res;
+                HANDLE h = nullptr;
+                if (SUCCEEDED(m_yuv.As(&res)) && SUCCEEDED(res->GetSharedHandle(&h)) && h) {
+                    m_sharedHandle = std::make_shared<SharedTextureHandle>(h, false);
+                } else {
+                    m_yuv.Reset();
+                }
+            }
+        }
+        if (!m_yuv) {
+            RC_LOGW("Create shared YUV texture failed; falling back to non-shared");
+            td.MiscFlags = 0;
+            hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
+        }
+    } else {
+        hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
+    }
+    if (FAILED(hr) || !m_yuv) {
         RC_LOGE("Create YUV texture failed: %s", HResultString(hr).c_str());
         return false;
     }

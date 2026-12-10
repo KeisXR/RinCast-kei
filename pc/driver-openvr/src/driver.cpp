@@ -1107,6 +1107,15 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     // needs. Held that way, a frame that is late already goes on without waiting for a vsync.
     void PostPresent(const Throttling_t*) override {
         const int64_t now = rcvr::QpcNowNs();
+        const int64_t period = m_vsyncPeriodNs;
+        // If Present() just overran this frame's target vsync by less than one period,
+        // avoid sleeping another full refresh until vsync[k+1]: run WaitForStreamer()
+        // and return immediately so SteamVR can catch the next refresh.
+        if (m_pacedVsync && now >= m_pacedVsync + period && now < m_pacedVsync + 2 * period) {
+            m_pacedVsync = NextVsync(now, m_pacedVsync) - period;
+            WaitForStreamer();
+            return;
+        }
         const int64_t next = NextVsync(now, m_pacedVsync);
         m_pacedVsync = next;
         // WaitForStreamer() can block for several milliseconds; re-read QpcNowNs inside SleepUntilQpcNs

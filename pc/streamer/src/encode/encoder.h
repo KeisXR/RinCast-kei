@@ -38,6 +38,9 @@ struct EncoderConfig {
     // A quick first pass over the frame before the real one, so rate control knows where
     // the detail is. Costs encode time. NVENC and AMF.
     bool twoPass = false;
+    bool enforceHrd = true;
+    int vbvFrames = 0;         // 0 = backend default (2 for desktop, 1 for VR)
+    bool multiHwInstance = false;
 };
 
 struct EncodedFrame {

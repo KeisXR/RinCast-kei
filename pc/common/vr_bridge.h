@@ -417,12 +417,17 @@ class BridgeClient {
     }
 #endif
 
-    // Claims a slot for writing: a free one, or the oldest ready one the
+    // Claims a slot for writing: a free one (scanned round-robin so consecutive frames don't
+    // hammer slot 0 while the GPU hasn't finished reading it), or the oldest ready one the
     // streamer hasn't picked up yet (newest frame wins). Returns -1 if all busy.
     int AcquireSlot() {
         if (!m_shared) return -1;
         for (int i = 0; i < kFrameSlots; i++) {
-            if (InterlockedCompareExchange(&m_shared->slots[i].state, kSlotWriting, kSlotFree) == kSlotFree) return i;
+            const int idx = (m_nextSlot + i) % kFrameSlots;
+            if (InterlockedCompareExchange(&m_shared->slots[idx].state, kSlotWriting, kSlotFree) == kSlotFree) {
+                m_nextSlot = (idx + 1) % kFrameSlots;
+                return idx;
+            }
         }
         int oldest = -1;
         uint64_t oldestIndex = ~0ull;
@@ -433,8 +438,10 @@ class BridgeClient {
             }
         }
         if (oldest >= 0 &&
-            InterlockedCompareExchange(&m_shared->slots[oldest].state, kSlotWriting, kSlotReady) == kSlotReady)
+            InterlockedCompareExchange(&m_shared->slots[oldest].state, kSlotWriting, kSlotReady) == kSlotReady) {
+            m_nextSlot = (oldest + 1) % kFrameSlots;
             return oldest;
+        }
         return -1;
     }
 
@@ -527,6 +534,7 @@ class BridgeClient {
     LONG m_trackingSeen = 0;
 #endif
     Shared* m_shared = nullptr;
+    int m_nextSlot = 0;
 };
 
 }  // namespace rcvr
