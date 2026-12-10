@@ -98,7 +98,7 @@ static_assert(sizeof(FoveatedParams) % 16 == 0, "constant buffers are whole 16-b
 
 }  // namespace
 
-bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool tenBit) {
+bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool shared) {
     if (m_device.Get() != device) {
         m_fovPsY.Reset();
         m_fovPsUV.Reset();
@@ -108,8 +108,11 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     m_width = width;
     m_height = height;
     m_tenBit = tenBit;
-    m_lastInput = nullptr;
-    m_inputSrv.Reset();
+    m_sharedHandle.reset();
+    m_rtvY.Reset();
+    m_rtvUV.Reset();
+    m_yuv.Reset();
+    ResetInputCache();
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width;
@@ -119,8 +122,44 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     td.Format = tenBit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
     td.SampleDesc.Count = 1;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    HRESULT hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
-    if (FAILED(hr)) {
+    HRESULT hr = E_FAIL;
+    if (shared) {
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
+        if (SUCCEEDED(hr)) {
+            ComPtr<IDXGIResource1> res;
+            HANDLE h = nullptr;
+            if (SUCCEEDED(m_yuv.As(&res)) &&
+                SUCCEEDED(res->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                                  nullptr, &h)) &&
+                h) {
+                m_sharedHandle = std::make_shared<SharedTextureHandle>(h, true);
+            } else {
+                m_yuv.Reset();
+            }
+        }
+        if (!m_yuv) {
+            td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+            hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
+            if (SUCCEEDED(hr)) {
+                ComPtr<IDXGIResource> res;
+                HANDLE h = nullptr;
+                if (SUCCEEDED(m_yuv.As(&res)) && SUCCEEDED(res->GetSharedHandle(&h)) && h) {
+                    m_sharedHandle = std::make_shared<SharedTextureHandle>(h, false);
+                } else {
+                    m_yuv.Reset();
+                }
+            }
+        }
+        if (!m_yuv) {
+            RC_LOGW("Create shared YUV texture failed; falling back to non-shared");
+            td.MiscFlags = 0;
+            hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
+        }
+    } else {
+        hr = device->CreateTexture2D(&td, nullptr, &m_yuv);
+    }
+    if (FAILED(hr) || !m_yuv) {
         RC_LOGE("Create YUV texture failed: %s", HResultString(hr).c_str());
         return false;
     }
@@ -151,10 +190,22 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
     return true;
 }
 
+void ColorConverter::ResetInputCache() {
+    for (auto& e : m_inputCache) {
+        e.tex = nullptr;
+        e.srv.Reset();
+    }
+    m_inputCacheNext = 0;
+    m_activeSrv = nullptr;
+}
+
 bool ColorConverter::CacheInput(ID3D11Texture2D* rgb) {
-    if (rgb == m_lastInput) return true;
-    m_inputSrv.Reset();
-    m_lastInput = nullptr;
+    for (const auto& e : m_inputCache) {
+        if (e.tex == rgb && e.srv) {
+            m_activeSrv = e.srv.Get();
+            return true;
+        }
+    }
     D3D11_TEXTURE2D_DESC desc;
     rgb->GetDesc(&desc);
     D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
@@ -164,8 +215,13 @@ bool ColorConverter::CacheInput(ID3D11Texture2D* rgb) {
     sd.Format = desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS   ? DXGI_FORMAT_R8G8B8A8_UNORM
                 : desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ? DXGI_FORMAT_B8G8R8A8_UNORM
                                                                : desc.Format;
-    if (FAILED(m_device->CreateShaderResourceView(rgb, &sd, &m_inputSrv))) return false;
-    m_lastInput = rgb;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (FAILED(m_device->CreateShaderResourceView(rgb, &sd, &srv))) return false;
+    InputCacheEntry& slot = m_inputCache[m_inputCacheNext];
+    m_inputCacheNext = (m_inputCacheNext + 1) % std::size(m_inputCache);
+    slot.tex = rgb;
+    slot.srv = srv;
+    m_activeSrv = srv.Get();
     return true;
 }
 
@@ -176,7 +232,7 @@ void ColorConverter::DrawPlanes(ID3D11DeviceContext* ctx, ID3D11PixelShader* psY
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->IASetInputLayout(nullptr);
     ctx->VSSetShader(m_vs.Get(), nullptr, 0);
-    ctx->PSSetShaderResources(0, 1, m_inputSrv.GetAddressOf());
+    ctx->PSSetShaderResources(0, 1, &m_activeSrv);
     ctx->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
     ctx->RSSetState(m_raster.Get());
     ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);

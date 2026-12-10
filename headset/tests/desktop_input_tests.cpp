@@ -180,6 +180,132 @@ static void ButtonTapTests() {
         g.Update(none, none, handsOnly, dt, tapped);
         Check(!tapped[0] && !tapped[1], "tracked hands don't tap");
     }
+    const auto runHold = [&](ButtonTaps& g, bool leftP, bool rightP, bool leftC, bool rightC, bool leftUse, bool rightUse,
+                             float seconds, int tapCounts[2], int holdCounts[2]) {
+        for (int i = 0; i < int(seconds / dt + 0.5f); i++) {
+            const bool p[2] = {leftP, rightP};
+            const bool c[2] = {leftC, rightC};
+            const bool u[2] = {leftUse, rightUse};
+            bool tapped[2], held[2];
+            g.Update(p, c, u, dt, tapped, held);
+            tapCounts[0] += tapped[0];
+            tapCounts[1] += tapped[1];
+            holdCounts[0] += held[0];
+            holdCounts[1] += held[1];
+        }
+    };
+    {
+        // Holding X alone for 0.55s triggers longPressed[0] once and suppresses tapped[0].
+        ButtonTaps g;
+        int taps[2] = {0, 0}, holds[2] = {0, 0};
+        runHold(g, true, false, false, false, true, true, 0.55f, taps, holds);
+        Check(holds[0] == 1 && holds[1] == 0 && taps[0] == 0, "holding X triggers longPressed[0] once");
+        runHold(g, true, false, false, false, true, true, 0.30f, taps, holds);
+        Check(holds[0] == 1, "continuing to hold X does not retrigger longPressed[0]");
+        runHold(g, false, false, false, false, true, true, 0.10f, taps, holds);
+        Check(taps[0] == 0 && holds[0] == 1, "releasing X after long press does not fire tap");
+
+        // Holding A alone for 0.55s triggers longPressed[1] once and suppresses tapped[1].
+        runHold(g, false, true, false, false, true, true, 0.55f, taps, holds);
+        Check(holds[1] == 1 && taps[1] == 0, "holding A triggers longPressed[1] once");
+        runHold(g, false, false, false, false, true, true, 0.10f, taps, holds);
+        Check(taps[1] == 0 && holds[1] == 1, "releasing A after long press does not fire tap");
+    }
+    {
+        // Holding A+B or X+Y chord never triggers single-button longPressed (even if secondary releases early).
+        ButtonTaps g;
+        int taps[2] = {0, 0}, holds[2] = {0, 0};
+        runHold(g, true, false, true, false, true, true, 0.65f, taps, holds);
+        runHold(g, true, false, false, false, true, true, 0.65f, taps, holds);
+        runHold(g, false, false, false, false, true, true, 0.10f, taps, holds);
+        Check(holds[0] == 0 && taps[0] == 0, "X+Y chord never fires longPressed or tap");
+
+        runHold(g, false, true, false, true, true, true, 0.65f, taps, holds);
+        runHold(g, false, true, false, false, true, true, 0.65f, taps, holds);
+        runHold(g, false, false, false, false, true, true, 0.10f, taps, holds);
+        Check(holds[1] == 0 && taps[1] == 0, "A+B chord never fires longPressed or tap");
+    }
+    {
+        // Short tap triggers tapped and never longPressed; tracked hands never trigger longPressed.
+        ButtonTaps g;
+        int taps[2] = {0, 0}, holds[2] = {0, 0};
+        runHold(g, true, false, false, false, true, true, 0.20f, taps, holds);
+        runHold(g, false, false, false, false, true, true, 0.05f, taps, holds);
+        Check(taps[0] == 1 && holds[0] == 0, "short tap triggers tap and not longPressed");
+
+        runHold(g, true, true, false, false, false, false, 0.70f, taps, holds);
+        runHold(g, false, false, false, false, false, false, 0.05f, taps, holds);
+        Check(holds[0] == 0 && holds[1] == 0, "tracked hands never trigger longPressed");
+    }
+}
+
+static void EmptySpaceClickTests() {
+    const float dt = 1.f / 72;
+    const auto step = [&](EmptySpaceClick& esc, const bool usable[2], const bool onEmpty[2],
+                          const bool down[2], const bool pressed[2], const bool released[2], bool out[2]) {
+        esc.Update(usable, onEmpty, down, pressed, released, dt, out);
+    };
+    const bool bothUsable[2] = {true, true};
+    const bool bothEmpty[2] = {true, true};
+    const bool noHand[2] = {false, false};
+    const bool rightHand[2] = {false, true};
+    const bool leftHand[2] = {true, false};
+    // Quick empty-space click for right and left hand.
+    {
+        EmptySpaceClick esc;
+        bool out[2] = {};
+        step(esc, bothUsable, bothEmpty, rightHand, rightHand, noHand, out);
+        Check(!out[0] && !out[1], "press on empty does not fire before release");
+        for (int i = 0; i < 10; i++) step(esc, bothUsable, bothEmpty, rightHand, noHand, noHand, out);
+        step(esc, bothUsable, bothEmpty, noHand, noHand, rightHand, out);
+        Check(!out[0] && out[1], "quick release on empty fires for right hand");
+
+        step(esc, bothUsable, bothEmpty, leftHand, leftHand, noHand, out);
+        for (int i = 0; i < 5; i++) step(esc, bothUsable, bothEmpty, leftHand, noHand, noHand, out);
+        step(esc, bothUsable, bothEmpty, noHand, noHand, leftHand, out);
+        Check(out[0] && !out[1], "quick release on empty fires for left hand");
+    }
+    // Press on window -> move to empty -> release does not fire.
+    {
+        EmptySpaceClick esc;
+        bool out[2] = {};
+        step(esc, bothUsable, noHand, rightHand, rightHand, noHand, out);
+        step(esc, bothUsable, bothEmpty, rightHand, noHand, noHand, out);
+        step(esc, bothUsable, bothEmpty, noHand, noHand, rightHand, out);
+        Check(!out[1], "press on window then release on empty does not fire");
+    }
+    // Press on empty -> move onto window -> release does not fire.
+    {
+        EmptySpaceClick esc;
+        bool out[2] = {};
+        step(esc, bothUsable, bothEmpty, rightHand, rightHand, noHand, out);
+        step(esc, bothUsable, noHand, rightHand, noHand, noHand, out);
+        step(esc, bothUsable, bothEmpty, noHand, noHand, rightHand, out);
+        Check(!out[1], "moving onto window cancels empty-space click");
+    }
+    // Long hold on empty (> kMaxClickS) -> release does not fire.
+    {
+        EmptySpaceClick esc;
+        bool out[2] = {};
+        step(esc, bothUsable, bothEmpty, rightHand, rightHand, noHand, out);
+        for (int i = 0; i < int((EmptySpaceClick::kMaxClickS + 0.1f) / dt); i++)
+            step(esc, bothUsable, bothEmpty, rightHand, noHand, noHand, out);
+        step(esc, bothUsable, bothEmpty, noHand, noHand, rightHand, out);
+        Check(!out[1], "long hold on empty does not fire");
+    }
+    // usable == false prevents arming and cancels mid-hold.
+    {
+        EmptySpaceClick esc;
+        bool out[2] = {};
+        step(esc, noHand, bothEmpty, rightHand, rightHand, noHand, out);
+        step(esc, bothUsable, bothEmpty, noHand, noHand, rightHand, out);
+        Check(!out[1], "unusable hand never arms empty-space click");
+
+        step(esc, bothUsable, bothEmpty, rightHand, rightHand, noHand, out);
+        step(esc, noHand, bothEmpty, rightHand, noHand, noHand, out);
+        step(esc, bothUsable, bothEmpty, noHand, noHand, rightHand, out);
+        Check(!out[1], "becoming unusable mid-hold cancels empty-space click");
+    }
 }
 
 static void MouseHandTests() {
@@ -253,6 +379,7 @@ static void ClampTests() {
 int main() {
     LaserSleepTests();
     ButtonTapTests();
+    EmptySpaceClickTests();
     MouseHandTests();
     ClampTests();
     std::puts("desktop input tests passed");

@@ -10,6 +10,16 @@
 
 #include "rc/platform.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#endif
+
 namespace rc {
 
 namespace {
@@ -40,24 +50,58 @@ inline void CpuRelax() {
 #endif
 }
 
+#ifdef _WIN32
+bool WaitHighResNs(int64_t waitNs) {
+    if (waitNs <= 0) return false;
+    struct WaitTimer {
+        HANDLE handle = nullptr;
+        bool highResolution = false;
+        WaitTimer() {
+            handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            highResolution = handle != nullptr;
+        }
+        ~WaitTimer() {
+            if (handle) CloseHandle(handle);
+        }
+    };
+    static thread_local WaitTimer timer;
+    if (!timer.handle || !timer.highResolution) return false;
+    LARGE_INTEGER due;
+    due.QuadPart = -std::max<int64_t>(1, waitNs / 100);
+    if (!SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) return false;
+    WaitForSingleObject(timer.handle, DWORD(waitNs / 1'000'000 + 50));
+    return true;
+}
+#endif
+
 // Holds a datagram until at most burstNs ahead of its paced time `due`.
 void PaceUntil(int64_t due, int64_t burstNs) {
-    if (due - NowNs() <= burstNs) return;
-    if (burstNs >= 1'000'000) {
-        // Coarse (internet paths): small bursts are fine and timers are coarse, so one
-        // ~1 ms nap; the next datagrams check again. Cheap on CPU.
-        SleepMs(1);
-        return;
-    }
-    // Fine (LAN micro-pacing, gaps of ~10 us): sleep only while far ahead (a 1 ms sleep can
-    // overshoot), then yield, and spin for the last few microseconds.
     const int64_t target = due - burstNs;
+    if (burstNs >= 1'000'000) {
+        // Coarse (internet/desktop paths): loop until within burstNs of `due`.
+        for (;;) {
+            const int64_t ahead = target - NowNs();
+            if (ahead <= 0) return;
+#ifdef _WIN32
+            if (WaitHighResNs(ahead)) continue;
+#endif
+            SleepMs(1);
+        }
+    }
+    // Fine (LAN micro-pacing, gaps of ~10 us): wait cleanly with a high-res timer while
+    // far ahead, yield for tens of microseconds, and spin only for the final stretch.
     for (;;) {
         const int64_t ahead = target - NowNs();
         if (ahead <= 0) return;
+#ifdef _WIN32
+        if (ahead > 500'000 && WaitHighResNs(ahead - 350'000)) continue;
+#else
         if (ahead > 2'000'000) {
             SleepMs(1);
-        } else if (ahead > 50'000) {
+            continue;
+        }
+#endif
+        if (ahead > 50'000) {
             std::this_thread::yield();
         } else {
             CpuRelax();
@@ -149,7 +193,11 @@ size_t VideoPacketizer::SendFrame(uint8_t streamId, VideoCodec codec, uint8_t fr
 void VideoReassembler::Reset() {
     std::lock_guard lock(m_mutex);
     m_pending.clear();
+    m_completed.clear();
     m_hasComplete = false;
+    m_hasCounted = false;
+    m_lastComplete = 0;
+    m_countedFrame = 0;
 }
 
 ReassemblyStats VideoReassembler::TakeStats() {
@@ -164,6 +212,8 @@ VideoReassembler::Assembly* VideoReassembler::Find(uint32_t frameIndex, uint8_t 
     // Every fragment carries at least one byte and at most a datagram.
     if (fragmentCount == 0 || frameSize < fragmentCount || frameSize > size_t(fragmentCount) * kMaxDatagram)
         return nullptr;
+    if (m_completed.count(frameIndex)) return nullptr;
+    if (m_pending.find(frameIndex) == m_pending.end() && m_pending.size() >= 32) return nullptr;
     auto [it, inserted] = m_pending.try_emplace(frameIndex);
     Assembly& a = it->second;
     if (inserted) {
@@ -201,6 +251,7 @@ void VideoReassembler::HandleFragment(const uint8_t* payload, size_t size) {
 
     std::unique_lock lock(m_mutex);
     if (m_hasComplete && !FrameNewer(h.frameIndex, m_lastComplete)) return;  // stale
+    if (m_completed.count(h.frameIndex)) return;
     m_stats.fragmentsReceived++;
     m_stats.bytesReceived += size;
 
@@ -227,6 +278,7 @@ void VideoReassembler::HandleFragment(const uint8_t* payload, size_t size) {
     a.received++;
     if (a.fecGroupSize) TryRecover(a, uint16_t(h.fragmentIndex / a.fecGroupSize));
     TryComplete(h.frameIndex);
+    if (!m_completed.empty()) FlushReady(lock, NowNs());
 }
 
 void VideoReassembler::HandleParity(const uint8_t* payload, size_t size) {
@@ -238,6 +290,7 @@ void VideoReassembler::HandleParity(const uint8_t* payload, size_t size) {
     if (h.fecGroupSize == 0 || h.fragmentCount < 2) return;  // never sent for these
     std::unique_lock lock(m_mutex);
     if (m_hasComplete && !FrameNewer(h.frameIndex, m_lastComplete)) return;
+    if (m_completed.count(h.frameIndex)) return;
     Assembly* ap = Find(h.frameIndex, h.streamId, h.fragmentCount, h.fecGroupSize, h.frameSize);
     if (!ap) return;
     Assembly& a = *ap;
@@ -253,6 +306,7 @@ void VideoReassembler::HandleParity(const uint8_t* payload, size_t size) {
     a.parityPresent[h.groupIndex] = 1;
     TryRecover(a, h.groupIndex);
     TryComplete(h.frameIndex);
+    if (!m_completed.empty()) FlushReady(lock, NowNs());
 }
 
 void VideoReassembler::TryRecover(Assembly& a, uint16_t group) {
@@ -315,11 +369,75 @@ void VideoReassembler::TryComplete(uint32_t frameIndex) {
     out.firstFragmentNs = a.firstNs;
     out.completeNs = NowNs();
     m_stats.spreadMsSum += NsToMs(out.completeNs - out.firstFragmentNs);
+    m_pending.erase(it);
 
-    // Everything older than this frame is now useless; count unfinished ones as lost.
+    m_completed[frameIndex] = std::move(out);
+}
+
+bool VideoReassembler::HasFreshOlderPending(uint32_t frameIndex, int64_t nowNs) const {
+    for (const auto& [pendingIdx, asmEntry] : m_pending) {
+        if (FrameNewer(frameIndex, pendingIdx) && nowNs - asmEntry.firstNs <= kReorderGraceNs) return true;
+    }
+    return false;
+}
+
+void VideoReassembler::FlushReady(std::unique_lock<std::mutex>& lock, int64_t nowNs) {
+    std::vector<ReceivedFrame> ready;
+    while (!m_completed.empty()) {
+        auto oldestIt = m_completed.begin();
+        for (auto it = std::next(oldestIt); it != m_completed.end(); ++it) {
+            if (FrameNewer(oldestIt->first, it->first)) oldestIt = it;
+        }
+        const uint32_t frameIndex = oldestIt->first;
+        const bool resetChain = (oldestIt->second.flags & (kVideoKeyframe | kVideoRecovery)) != 0;
+        const bool inOrder = m_hasComplete && frameIndex == m_lastComplete + 1;
+        const bool force = m_completed.size() > kMaxCompletedHold;
+        if (!resetChain && !inOrder && !force && HasFreshOlderPending(frameIndex, nowNs)) break;
+
+        // Drop any older incomplete frames now that we are advancing past them; missing
+        // fragments are recorded here, while frame-loss count is computed monotonically below
+        // via m_countedFrame so partial frames are never double-counted with Expire().
+        for (auto p = m_pending.begin(); p != m_pending.end();) {
+            if (!FrameNewer(p->first, frameIndex)) {
+                if (FrameNewer(frameIndex, p->first)) {
+                    m_stats.fragmentsLost += p->second.fragmentCount - p->second.received;
+                    m_lostSinceExpire = true;
+                }
+                p = m_pending.erase(p);
+            } else {
+                ++p;
+            }
+        }
+        if (m_hasCounted) {
+            if (FrameNewer(frameIndex, m_countedFrame + 1)) {
+                m_stats.framesLost += frameIndex - m_countedFrame - 1;
+                m_lostSinceExpire = true;
+            }
+            if (FrameNewer(frameIndex, m_countedFrame)) m_countedFrame = frameIndex;
+        } else {
+            m_countedFrame = frameIndex;
+            m_hasCounted = true;
+        }
+        m_lastComplete = frameIndex;
+        m_hasComplete = true;
+        m_stats.framesComplete++;
+        ready.push_back(std::move(oldestIt->second));
+        m_completed.erase(oldestIt);
+    }
+    if (ready.empty()) return;
+    auto handler = m_handler;
+    lock.unlock();
+    for (auto& f : ready) handler(std::move(f));
+    lock.lock();
+}
+
+bool VideoReassembler::Expire(int64_t nowNs, int64_t timeoutNs) {
+    std::unique_lock lock(m_mutex);
+    if (!m_completed.empty()) FlushReady(lock, nowNs);
+    std::vector<uint32_t> expired;
     for (auto p = m_pending.begin(); p != m_pending.end();) {
-        if (!FrameNewer(p->first, frameIndex) && p->first != frameIndex) {
-            m_stats.framesLost++;
+        if (nowNs - p->second.firstNs > timeoutNs) {
+            expired.push_back(p->first);
             m_stats.fragmentsLost += p->second.fragmentCount - p->second.received;
             m_lostSinceExpire = true;
             p = m_pending.erase(p);
@@ -327,32 +445,15 @@ void VideoReassembler::TryComplete(uint32_t frameIndex) {
             ++p;
         }
     }
-    m_pending.erase(frameIndex);
-    // Detect gaps in frame numbering (whole frames lost without a single fragment).
-    if (m_hasComplete && frameIndex - m_lastComplete > 1) {
-        m_stats.framesLost += frameIndex - m_lastComplete - 1;
-        m_lostSinceExpire = true;
-    }
-    m_lastComplete = frameIndex;
-    m_hasComplete = true;
-    m_stats.framesComplete++;
-
-    auto handler = m_handler;
-    m_mutex.unlock();
-    handler(std::move(out));
-    m_mutex.lock();
-}
-
-bool VideoReassembler::Expire(int64_t nowNs, int64_t timeoutNs) {
-    std::lock_guard lock(m_mutex);
-    for (auto p = m_pending.begin(); p != m_pending.end();) {
-        if (nowNs - p->second.firstNs > timeoutNs) {
+    std::sort(expired.begin(), expired.end(), [](uint32_t a, uint32_t b) { return FrameNewer(b, a); });
+    for (uint32_t frameIndex : expired) {
+        if (!m_hasCounted) {
             m_stats.framesLost++;
-            m_stats.fragmentsLost += p->second.fragmentCount - p->second.received;
-            m_lostSinceExpire = true;
-            p = m_pending.erase(p);
-        } else {
-            ++p;
+            m_countedFrame = frameIndex;
+            m_hasCounted = true;
+        } else if (FrameNewer(frameIndex, m_countedFrame)) {
+            m_stats.framesLost += frameIndex - m_countedFrame;
+            m_countedFrame = frameIndex;
         }
     }
     const bool lost = m_lostSinceExpire;

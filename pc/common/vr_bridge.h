@@ -417,12 +417,17 @@ class BridgeClient {
     }
 #endif
 
-    // Claims a slot for writing: a free one, or the oldest ready one the
+    // Claims a slot for writing: a free one (scanned round-robin so consecutive frames don't
+    // hammer slot 0 while the GPU hasn't finished reading it), or the oldest ready one the
     // streamer hasn't picked up yet (newest frame wins). Returns -1 if all busy.
     int AcquireSlot() {
         if (!m_shared) return -1;
         for (int i = 0; i < kFrameSlots; i++) {
-            if (InterlockedCompareExchange(&m_shared->slots[i].state, kSlotWriting, kSlotFree) == kSlotFree) return i;
+            const int idx = (m_nextSlot + i) % kFrameSlots;
+            if (InterlockedCompareExchange(&m_shared->slots[idx].state, kSlotWriting, kSlotFree) == kSlotFree) {
+                m_nextSlot = (idx + 1) % kFrameSlots;
+                return idx;
+            }
         }
         int oldest = -1;
         uint64_t oldestIndex = ~0ull;
@@ -433,8 +438,10 @@ class BridgeClient {
             }
         }
         if (oldest >= 0 &&
-            InterlockedCompareExchange(&m_shared->slots[oldest].state, kSlotWriting, kSlotReady) == kSlotReady)
+            InterlockedCompareExchange(&m_shared->slots[oldest].state, kSlotWriting, kSlotReady) == kSlotReady) {
+            m_nextSlot = (oldest + 1) % kFrameSlots;
             return oldest;
+        }
         return -1;
     }
 
@@ -459,6 +466,25 @@ class BridgeClient {
     }
     // Waits while Untaken, up to timeoutNs; false if it timed out.
     bool WaitTaken(int slot, uint64_t frameIndex, int64_t timeoutNs) const {
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION  // Windows SDKs before 10.0.17134
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+        struct WaitTimer {
+            HANDLE handle = nullptr;
+            bool highResolution = false;
+            WaitTimer() {
+                handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                TIMER_ALL_ACCESS);
+                highResolution = handle != nullptr;
+                if (!handle) handle = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+            }
+            ~WaitTimer() {
+                if (handle) CloseHandle(handle);
+            }
+        };
+        static thread_local WaitTimer timer;
+#endif
         const int64_t start = QpcNowNs();
         while (Untaken(slot, frameIndex)) {
             const int64_t waited = QpcNowNs() - start;
@@ -468,6 +494,14 @@ class BridgeClient {
                 YieldProcessor();
             } else {
 #ifdef _WIN32
+                if (timer.handle && timer.highResolution) {
+                    LARGE_INTEGER due;
+                    due.QuadPart = -5000;  // 500 us relative wait; avoids Win11 15.6 ms Sleep() throttling
+                    if (SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+                        WaitForSingleObject(timer.handle, 10);
+                        continue;
+                    }
+                }
                 Sleep(1);
 #else
                 usleep(1000);
@@ -500,6 +534,7 @@ class BridgeClient {
     LONG m_trackingSeen = 0;
 #endif
     Shared* m_shared = nullptr;
+    int m_nextSlot = 0;
 };
 
 }  // namespace rcvr

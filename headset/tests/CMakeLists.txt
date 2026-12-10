@@ -44,6 +44,16 @@ if(MSVC)
 endif()
 add_test(NAME mic-settings COMMAND mic-settings-tests)
 
+# Extended display refresh rate normalization, UI tier curation, and high-Hz phase bounds.
+add_executable(refresh-rate-tests refresh_rate_tests.cpp)
+target_compile_features(refresh-rate-tests PRIVATE cxx_std_20)
+target_include_directories(refresh-rate-tests PRIVATE ../app/src/main/cpp)
+target_compile_definitions(refresh-rate-tests PRIVATE NOMINMAX)
+if(MSVC)
+  target_compile_options(refresh-rate-tests PRIVATE /utf-8)
+endif()
+add_test(NAME refresh-rate COMMAND refresh-rate-tests)
+
 # Optional host test of the actual OpenXR mask lifecycle. GLES headers are needed
 # by xr_context.h, but no graphics libraries or headset are used by this test.
 set(RINCAST_GLES_HEADERS "" CACHE PATH "Directory containing EGL/, GLES2/, GLES3/ and KHR/ headers")

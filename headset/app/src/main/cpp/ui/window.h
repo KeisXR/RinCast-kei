@@ -58,7 +58,7 @@ struct Window {
     std::function<void(Ui&, const Rect&)> build;
     RenderTarget rt;
     RenderTarget chromeRt;
-    int chromeHash = 0;
+    uint64_t chromeHash = 0;
     bool needsRedraw = true;
     uint64_t lastHash = 0;
     // When the canvas was last drawn and pointed at (WindowManager::RenderCanvases), the time
@@ -217,6 +217,7 @@ class WindowManager {
     // (PC monitors) drawn here, not as layers, go through `videoPost`.
     void Draw(SceneRenderer& scene, const DesktopPostProcess& videoPost = {});
     bool Dragging() const { return m_drag.window != nullptr; }
+    void CancelDrag();
     // This hand's grip press took hold of a window, and the grip is still held.
     bool GripGrabbed(int hand) const { return m_gripGrabbed[hand]; }
     Ui& UiContext() { return *m_ui; }

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -79,7 +80,9 @@ class VrStream {
     struct EncodeJob {
 #ifdef _WIN32
         ComPtr<ID3D11Texture2D> yuv;  // kept alive here: the converter may move on to a new size
+        std::shared_ptr<SharedTextureHandle> yuvShared;
         DXGI_FORMAT format = DXGI_FORMAT_NV12;
+        uint64_t convFenceVal = 0;
 #endif
         uint32_t width = 0, height = 0;  // encoded size
         uint32_t srcWidth = 0, srcHeight = 0;
@@ -107,8 +110,8 @@ class VrStream {
     void Run();
     void RunEncoder();
     void RunSender();
-    // Waits until the encoder is about to want the next frame (see Run).
-    void WaitForEncoder(int64_t convertAvgNs);
+    // Waits until the previous pre-converted frame has been taken by the encoder (1-deep overlap).
+    void WaitForEncoder();
     // Where frames went, every 10 s while streaming (see Run).
     void LogFrameFlow(int64_t now);
     // Where each eye's full-density square starts for this frame, from the gaze.
@@ -131,15 +134,19 @@ class VrStream {
     std::optional<EncodeJob> m_job;  // the newest converted frame, not yet taken by the encoder
 #ifdef _WIN32
     ID3D11Texture2D* m_encoding = nullptr;  // the YUV target the encoder is reading
+    ComPtr<ID3D11Fence> m_convFence;
+    std::atomic<uint64_t> m_convFenceSeq{0};
 #endif
-    // When the encoder started its frame and how long a frame usually takes it: the conversion
-    // thread takes the game's next frame just in time for the encoder (see Run).
-    std::atomic<int64_t> m_encodeStartNs{0}, m_encodeAvgNs{0};
     // Frame flow since the last report: given by the game, replaced in the bridge before
     // conversion, replaced while waiting for the encoder, encoded; conversion and encoding time,
     // and how long the game's frames were held back so the encoder could keep up.
     std::atomic<uint32_t> m_flowGiven{0}, m_flowReplacedBridge{0}, m_flowReplacedQueue{0}, m_flowEncoded{0};
     std::atomic<int64_t> m_flowConvertNs{0}, m_flowEncodeNs{0}, m_flowHeldNs{0};
+    std::mutex m_flowStatsMutex;
+    std::vector<float> m_flowEncodeSamples;
+    std::atomic<uint64_t> m_flowConvGpuNs{0};
+    std::atomic<int64_t> m_flowConvWaitNs{0};
+    std::atomic<uint32_t> m_flowConvGpuCount{0}, m_flowConvPending{0}, m_flowBitrateChanges{0}, m_flowKeyframes{0};
     int64_t m_flowSinceNs = 0;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_streaming{false};

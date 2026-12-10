@@ -287,7 +287,11 @@ void VrBridgeHost::ShiftVsync(int64_t shiftNs) {
     // Proportional for the offset, gentle integral for real PC-vs-headset crystal drift
     // (capped at +/-300 ppm = +/-0.3 ms/s so a one-time phase step or margin change cannot
     // wind up the integrator and drive frames across a latch during slip blind windows).
-    m_pendingShiftNs.fetch_add(0.5 * s);
+    double prevShift = m_pendingShiftNs.load();
+    double nextShift;
+    do {
+        nextShift = std::clamp(prevShift + 0.5 * s, -15e6, 15e6);
+    } while (!m_pendingShiftNs.compare_exchange_weak(prevShift, nextShift));
     double prev = m_driftNsPerS.load();
     double next;
     do {
@@ -359,6 +363,14 @@ void VrBridgeHost::RecoverFromDeadProducer() {
 }
 
 void VrBridgeHost::HeartbeatLoop() {
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    HANDLE waitTimer =
+        CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!waitTimer) waitTimer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+#endif
     // Haptics are latency sensitive: poll at 1 kHz-ish, heartbeat at 10 Hz.
     int64_t lastBeat = 0;
     int64_t lastProducerCheck = 0;
@@ -367,14 +379,40 @@ void VrBridgeHost::HeartbeatLoop() {
     if (!m_epochBaseNs) m_epochBaseNs = lastPhase;
     while (m_running) {
         const int64_t now = rcvr::QpcNowNs();
-        // The driver's vsyncs fall on vsyncEpochNs + k * period.
-        phaseNs += m_pendingShiftNs.exchange(0) + m_driftNsPerS.load() * double(now - lastPhase) / 1e9;
+        const double dtNs = double(std::max<int64_t>(0, now - lastPhase));
+        // The driver's vsyncs fall on vsyncEpochNs + k * period. Drain pending phase shifts
+        // smoothly (~2.5% rate, ~0.28 ms per 90 Hz frame) so large steps never jump SteamVR
+        // across a frame deadline, while drift tracks clock rate differences.
+        constexpr double kMaxShiftRate = 0.025;
+        if (const double shift = m_pendingShiftNs.load(); shift != 0.0 && dtNs > 0.0) {
+            const double maxStep = kMaxShiftRate * dtNs;
+            double prev = shift;
+            double next;
+            do {
+                if (prev == 0.0) {
+                    next = 0.0;
+                    break;
+                }
+                const double s = std::clamp(prev, -maxStep, maxStep);
+                next = prev - s;
+            } while (!m_pendingShiftNs.compare_exchange_weak(prev, next));
+            phaseNs += (prev - next);
+        }
+        phaseNs += m_driftNsPerS.load() * dtNs / 1e9;
         // A slip in small steps, so no vsync comes much later than the one before: games see a
         // frame rate a few percent lower for a moment, not a frame missing.
-        if (const double slip = m_pendingSlipNs.load(); slip > 0) {
-            const double step = std::min(slip, rc::kVrPhaseSlipRate * double(now - lastPhase));
-            phaseNs += step;
-            m_pendingSlipNs.fetch_sub(step);
+        if (const double slip = m_pendingSlipNs.load(); slip > 0.0 && dtNs > 0.0) {
+            const double maxSlip = rc::kVrPhaseSlipRate * dtNs;
+            double prev = slip;
+            double next;
+            do {
+                if (prev <= 0.0) {
+                    next = 0.0;
+                    break;
+                }
+                next = prev - std::min(prev, maxSlip);
+            } while (!m_pendingSlipNs.compare_exchange_weak(prev, next));
+            phaseNs += (prev - next);
         }
         lastPhase = now;
         InterlockedExchange64(&m_shared->vsyncEpochNs, m_epochBaseNs + int64_t(phaseNs));
@@ -387,7 +425,8 @@ void VrBridgeHost::HeartbeatLoop() {
             if (const DWORD pid = DWORD(m_shared->producerPid)) {
 #ifdef _WIN32
                 HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
-                const bool alive = process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+                const bool alive = process ? (WaitForSingleObject(process, 0) == WAIT_TIMEOUT)
+                                           : (GetLastError() == ERROR_ACCESS_DENIED);
                 if (process) CloseHandle(process);
 #else
                 const bool alive = kill(pid_t(pid), 0) == 0 || errno == EPERM;
@@ -410,11 +449,19 @@ void VrBridgeHost::HeartbeatLoop() {
             m_hapticsRead++;
         }
 #ifdef _WIN32
-        Sleep(1);
+        LARGE_INTEGER due;
+        due.QuadPart = -10000;  // 1 ms relative
+        if (waitTimer && SetWaitableTimer(waitTimer, &due, 0, nullptr, nullptr, FALSE))
+            WaitForSingleObject(waitTimer, 10);
+        else
+            Sleep(1);
 #else
         usleep(1000);
 #endif
     }
+#ifdef _WIN32
+    if (waitTimer) CloseHandle(waitTimer);
+#endif
 }
 
 }  // namespace rcs

@@ -142,8 +142,9 @@ class Connection {
     uint32_t m_pingId = 0;
     double m_srttMs = 0;
     double m_rttVarMs = 0;
-    double m_minRttMs = 1e9;
-    int64_t m_minRttAtNs = 0;
+    double m_prevMinRttMs = 1e9;
+    double m_curMinRttMs = 1e9;
+    int64_t m_minWindowStartNs = 0;
     std::atomic<int64_t> m_clockOffsetNs{0};
     std::atomic<bool> m_hasClockOffset{false};
     std::atomic<bool> m_peerDisconnected{false};

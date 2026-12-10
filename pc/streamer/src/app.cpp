@@ -76,6 +76,14 @@ bool App::Init() {
 
 #ifdef _WIN32
     timeBeginPeriod(1);
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+    PROCESS_POWER_THROTTLING_STATE pts{};
+    pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pts.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    pts.StateMask = 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
 #endif
     SettingsStore::Get().Load();
     ScanScreenshots();
@@ -347,9 +355,11 @@ json App::FirewallJson() {
 }
 
 void App::Tick() {
-    if (m_firewallTicks-- <= 0) {
-        m_firewallTicks = 10;
-        CheckFirewall();
+    if (!m_streaming) {
+        if (m_firewallTicks-- <= 0) {
+            m_firewallTicks = 30;
+            CheckFirewall();
+        }
     }
     // The headset gave up while the prompt was open: nothing is left to answer.
     std::string asking;

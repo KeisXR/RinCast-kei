@@ -7,6 +7,7 @@
 #include "capture/hdr_tonemap.h"
 #include "capture/monitor_diff.h"
 #include "input/clipboard_sync.h"
+#include "stream/desktop_pacer.h"
 
 using namespace rcs;
 
@@ -138,11 +139,27 @@ static void TestClipboardSync() {
     Check(!st.OnLocalPoll(16, true, tooBig, out), "oversized local clipboard is rejected");
 }
 
+static void TestDesktopPacer() {
+    // Fixed-bitrate mode (adaptive=false) never drops to half rate even at low bits-per-pixel.
+    DesktopPacer fixedPacer(60.f);
+    const uint32_t fixedKbps = fixedPacer.EncoderKbps(5000, 3840, 2160, 40000, false);
+    Check(fixedKbps == 5000 && !fixedPacer.HalfRate(), "non-adaptive desktop pacer never enables half-rate");
+    Check(fixedPacer.Interval(true) == int64_t(1e9 / 60.f), "non-adaptive desktop pacer keeps full frame interval");
+
+    // Adaptive mode with maxKbps inside the old 0.05..0.08 bpp dead band must recover once bitrate rises.
+    DesktopPacer adaptivePacer(60.f);
+    const uint32_t lowKbps = adaptivePacer.EncoderKbps(4000, 2560, 1440, 15000, true);
+    Check(adaptivePacer.HalfRate() && lowKbps == 8000, "adaptive desktop pacer enters half-rate under severe drop");
+    const uint32_t recoveredKbps = adaptivePacer.EncoderKbps(14500, 2560, 1440, 15000, true);
+    Check(!adaptivePacer.HalfRate() && recoveredKbps == 14500, "adaptive desktop pacer exits half-rate near maxKbps");
+}
+
 int main() {
     TestSdrWhite();
     TestToneMap();
     TestMonitorDiff();
     TestClipboardSync();
+    TestDesktopPacer();
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

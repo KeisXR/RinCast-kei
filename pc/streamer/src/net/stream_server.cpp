@@ -296,6 +296,9 @@ void StreamServer::HandleHello(const uint8_t* data, size_t size, const rc::NetAd
 }
 
 void StreamServer::ReceiveLoop() {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
     std::vector<uint8_t> buffer(2048);
     rc::NetAddress from;
     int64_t lastTick = 0;

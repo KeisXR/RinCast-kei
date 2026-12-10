@@ -301,5 +301,68 @@ int main() {
         Check(Near(a->HeightM(), b->HeightM(), 1e-3f), "horizontal snap matches height");
     }
 
+    // ---- Decoupled dock & CancelDrag ----
+    {
+        WindowManager wm;
+        Window* dock = wm.Create("dock", WindowKind::Ui, false);
+        dock->visible = true;
+        dock->appear = 1;
+        dock->resizable = false;
+        dock->pose = {Quat{}, {0.0f, -0.4f, -0.9f}};
+
+        Window* mon = wm.Create("monitor-1", WindowKind::Video, false);
+        mon->visible = true;
+        mon->appear = 1;
+        mon->pose = {Quat{}, {0.0f, 1.2f, -1.5f}};
+        const Pose monInitial = mon->pose;
+        const Pose dockInitial = dock->pose;
+
+        // Grip-dragging the decoupled dock leaves monitors unmoved.
+        WindowManager::HandRay hands[2];
+        WindowHit hits[2];
+        hands[1].valid = hands[1].gripDown = hands[1].gripPressed = true;
+        hands[1].origin = dock->pose.Transform({0, 0, 0.8f});
+        hands[1].dir = {0, 0, -1};
+        hands[1].aim = {Quat{}, hands[1].origin};
+        wm.Update(hands, {}, 0.016f, 0.1f, hits);
+        Check(wm.Dragging() && wm.GripGrabbed(1), "grip starts dock drag");
+        hands[1].gripPressed = false;
+        hands[1].aim.position.x += 0.4f;
+        wm.Update(hands, {}, 0.016f, 0.2f, hits);
+        Check(!Near(dock->pose.position, dockInitial.position), "dock moves on grip drag");
+        CheckPose(mon->pose, monInitial, "decoupled dock drag does not move monitor");
+
+        // CancelDrag cleanly clears active drag state.
+        wm.CancelDrag();
+        Check(!wm.Dragging() && !wm.GripGrabbed(0) && !wm.GripGrabbed(1), "CancelDrag clears active drag");
+
+        // Tracked-hand dragging the decoupled dock handle also leaves monitors unmoved.
+        hands[1] = {};
+        hands[1].valid = hands[1].isHand = hands[1].triggerDown = hands[1].triggerPressed = true;
+        hands[1].origin = dock->ChromePose().Transform({0, 0, 1});
+        hands[1].dir = dock->pose.Forward();
+        wm.Update(hands, {}, 0.016f, 0.3f, hits);
+        Check(wm.Dragging(), "tracked hand handle starts dock drag");
+        hands[1].triggerPressed = false;
+        hands[1].origin.x -= 0.3f;
+        wm.Update(hands, {}, 0.016f, 0.4f, hits);
+        CheckPose(mon->pose, monInitial, "tracked-hand decoupled dock drag does not move monitor");
+        wm.CancelDrag();
+
+        // Moving the monitor leaves the dock unmoved.
+        const Pose dockBeforeMonDrag = dock->pose;
+        hands[1] = {};
+        hands[1].valid = hands[1].gripDown = hands[1].gripPressed = true;
+        hands[1].origin = mon->pose.Transform({0, 0, 1.0f});
+        hands[1].dir = {0, 0, -1};
+        hands[1].aim = {Quat{}, hands[1].origin};
+        wm.Update(hands, {}, 0.016f, 0.5f, hits);
+        hands[1].gripPressed = false;
+        hands[1].aim.position.y += 0.3f;
+        wm.Update(hands, {}, 0.016f, 0.6f, hits);
+        Check(!Near(mon->pose.position, monInitial.position), "monitor moves on grip drag");
+        CheckPose(dock->pose, dockBeforeMonDrag, "moving monitor leaves dock unmoved");
+    }
+
     std::puts("Window pinning tests passed");
 }

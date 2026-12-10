@@ -49,6 +49,7 @@ class VrBridgeHost {
 #ifdef _WIN32
     HANDLE FrameEvent() const { return m_frameEvent; }
     ID3D11Device* Device() const { return m_device.Get(); }
+    LUID AdapterLuid() const { return m_gpu.luid; }
 #endif
     UINT VendorId() const { return m_gpu.vendorId; }
     // Shared texture for a slot (same device as Device()).

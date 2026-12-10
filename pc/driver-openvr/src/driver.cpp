@@ -87,6 +87,45 @@ rc::BatteryState LiveBattery(const rcvr::TrackingSnapshot& tracking, int device,
     return {tracking.battery[device].level, tracking.battery[device].flags};
 }
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION  // Windows SDKs before 10.0.17134
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+
+// Sleeps until targetNs (rcvr::QpcNowNs) using a high-resolution waitable timer, then spins briefly.
+void SleepUntilQpcNs(int64_t targetNs) {
+    struct WaitTimer {
+        HANDLE handle = nullptr;
+        bool highResolution = false;
+        WaitTimer() {
+            handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            highResolution = handle != nullptr;
+            if (!handle) handle = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+        }
+        ~WaitTimer() {
+            if (handle) CloseHandle(handle);
+        }
+    };
+    static thread_local WaitTimer timer;
+    const int64_t margin = timer.highResolution ? 400'000 : 1'500'000;
+    for (;;) {
+        const int64_t left = targetNs - rcvr::QpcNowNs();
+        if (left <= margin) break;
+        const int64_t sleepNs = left - margin;
+        LARGE_INTEGER due;
+        due.QuadPart = -std::max<int64_t>(1, sleepNs / 100);
+        if (timer.handle && SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer.handle, DWORD(sleepNs / 1'000'000 + 50));
+        } else {
+            if (sleepNs < 1'000'000) break;
+            Sleep(DWORD(sleepNs / 1'000'000));
+        }
+    }
+    while (rcvr::QpcNowNs() < targetNs) YieldProcessor();
+}
+
 void Log(const char* fmt, ...) {
     char buf[1024];
     va_list args;
@@ -933,11 +972,13 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         if (it == m_swapSets.end()) return;
         const auto set = it->second;
         for (auto h : set->handles) m_swapSets.erase(h);
+        m_clearSrvs.store(true, std::memory_order_release);
     }
     void DestroyAllSwapTextureSets(uint32_t pid) override {
         std::lock_guard lock(m_layerMutex);
         for (auto it = m_swapSets.begin(); it != m_swapSets.end();)
             it = it->second->pid == pid ? m_swapSets.erase(it) : std::next(it);
+        m_clearSrvs.store(true, std::memory_order_release);
     }
     void GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t handles[2], uint32_t (*indices)[2]) override {
         std::lock_guard lock(m_layerMutex);
@@ -999,12 +1040,13 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             if (syncMutex) syncMutex->ReleaseSync(0);
             return;
         }
+        if (m_clearSrvs.exchange(false, std::memory_order_acquire) || m_layerSrvs.size() > 64) m_layerSrvs.clear();
         D3D11_TEXTURE2D_DESC dd;
         dst->GetDesc(&dd);
         for (int eye = 0; eye < 2; eye++) {
             const D3D11_VIEWPORT vp{float(eye * dd.Width / 2), 0, float(dd.Width / 2), float(dd.Height), 0, 1};
             for (size_t i = 0; i < layers.size(); i++)
-                if (textures[i][eye]) DrawLayer(textures[i][eye].Get(), layers[i][eye].bounds, dst, vp, i > 0);
+                if (textures[i][eye]) DrawLayer(textures[i][eye].Get(), layers[i][eye].bounds, slot, dst, vp, i > 0);
         }
         if (dstMutex) dstMutex->ReleaseSync(0);
         m_ctx->Flush();
@@ -1065,12 +1107,21 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     // needs. Held that way, a frame that is late already goes on without waiting for a vsync.
     void PostPresent(const Throttling_t*) override {
         const int64_t now = rcvr::QpcNowNs();
+        const int64_t period = m_vsyncPeriodNs;
+        // If Present() just overran this frame's target vsync by less than one period,
+        // avoid sleeping another full refresh until vsync[k+1]: run WaitForStreamer()
+        // and return immediately so SteamVR can catch the next refresh.
+        if (m_pacedVsync && now >= m_pacedVsync + period && now < m_pacedVsync + 2 * period) {
+            m_pacedVsync = NextVsync(now, m_pacedVsync) - period;
+            WaitForStreamer();
+            return;
+        }
         const int64_t next = NextVsync(now, m_pacedVsync);
         m_pacedVsync = next;
+        // WaitForStreamer() can block for several milliseconds; re-read QpcNowNs inside SleepUntilQpcNs
+        // instead of sleeping relative to the pre-wait timestamp.
         if (WaitForStreamer() && rcvr::QpcNowNs() >= next) return;
-        const int64_t coarse = next - 1'500'000;
-        if (coarse > now) Sleep(DWORD((coarse - now) / 1'000'000));
-        while (rcvr::QpcNowNs() < next) YieldProcessor();
+        SleepUntilQpcNs(next);
     }
     // Until the streamer has taken the frame just presented; false if it didn't need waiting
     // for. A streamer that doesn't take frames (stuck, or not streaming) stops the holding for
@@ -1095,7 +1146,9 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     int64_t NextVsync(int64_t now, int64_t last = 0) const {
         const int64_t period = m_vsyncPeriodNs;
         const int64_t epoch = VsyncEpochNs();
-        int64_t next = epoch + ((now - epoch) / period + 1) * period;
+        const int64_t diff = now - epoch;
+        const int64_t q = diff >= 0 ? diff / period : -((-diff + period - 1) / period);
+        int64_t next = epoch + (q + 1) * period;
         if (last && next - last < period / 2) next += period;
         return next;
     }
@@ -1203,6 +1256,10 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
         if (m_textureGeneration != s->configGeneration || !m_slots[slot]) {
             if (m_textureGeneration != s->configGeneration) {
                 for (auto& t : m_slots) t.Reset();
+                for (auto& r : m_slotRtvs) {
+                    r[0].Reset();
+                    r[1].Reset();
+                }
                 m_textureGeneration = s->configGeneration;
             }
             if (FAILED(m_device->OpenSharedResourceByName(s->textureNames[slot], DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
@@ -1219,8 +1276,8 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     // the stored values pass through unchanged: an sRGB texture is decoded on sampling
     // and encoded again on writing, plain 8/10-bit ones are copied as they are, and float
     // (linear) ones are encoded to sRGB.
-    void DrawLayer(ID3D11Texture2D* src, const vr::VRTextureBounds_t& b, ID3D11Texture2D* dst, const D3D11_VIEWPORT& vp,
-                   bool blend) {
+    void DrawLayer(ID3D11Texture2D* src, const vr::VRTextureBounds_t& b, int slot, ID3D11Texture2D* dst,
+                   const D3D11_VIEWPORT& vp, bool blend) {
         D3D11_TEXTURE2D_DESC sdesc;
         src->GetDesc(&sdesc);
         if (sdesc.SampleDesc.Count > 1) return;  // SteamVR resolves before handing layers over
@@ -1238,28 +1295,40 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
             case DXGI_FORMAT_R32G32B32A32_FLOAT: srgbOut = true; break;
             default: break;
         }
-        D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
-        srvd.Format = srvFormat;
-        srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        srvd.Texture2D.MipLevels = 1;
-        ComPtr<ID3D11ShaderResourceView> srv;
-        if (FAILED(m_device->CreateShaderResourceView(src, &srvd, &srv))) return;
-        D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
-        rtvd.Format = srgbOut ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
-        rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-        ComPtr<ID3D11RenderTargetView> rtv;
-        if (FAILED(m_device->CreateRenderTargetView(dst, &rtvd, &rtv))) return;
+        ID3D11ShaderResourceView* srvPtr = nullptr;
+        auto srvIt = m_layerSrvs.find(src);
+        if (srvIt != m_layerSrvs.end() && srvIt->second.first == srvFormat) {
+            srvPtr = srvIt->second.second.Get();
+        } else {
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+            srvd.Format = srvFormat;
+            srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvd.Texture2D.MipLevels = 1;
+            ComPtr<ID3D11ShaderResourceView> srv;
+            if (FAILED(m_device->CreateShaderResourceView(src, &srvd, &srv))) return;
+            m_layerSrvs[src] = {srvFormat, srv};
+            srvPtr = srv.Get();
+        }
+        const int rtvIdx = srgbOut ? 1 : 0;
+        ComPtr<ID3D11RenderTargetView>& rtv = m_slotRtvs[slot][rtvIdx];
+        if (!rtv) {
+            D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
+            rtvd.Format = srgbOut ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+            rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            if (FAILED(m_device->CreateRenderTargetView(dst, &rtvd, &rtv))) return;
+        }
+        ID3D11RenderTargetView* rtvPtr = rtv.Get();
         const float rect[4] = {b.uMin, b.vMin, b.uMax, b.vMax};
         m_ctx->UpdateSubresource(m_rectBuffer.Get(), 0, nullptr, rect, 0, 0);
         m_ctx->RSSetViewports(1, &vp);
-        m_ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        m_ctx->OMSetRenderTargets(1, &rtvPtr, nullptr);
         m_ctx->OMSetBlendState(blend ? m_blend.Get() : nullptr, nullptr, 0xFFFFFFFF);
         m_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_ctx->IASetInputLayout(nullptr);
         m_ctx->VSSetShader(m_vs.Get(), nullptr, 0);
         m_ctx->VSSetConstantBuffers(0, 1, m_rectBuffer.GetAddressOf());
         m_ctx->PSSetShader(m_ps.Get(), nullptr, 0);
-        m_ctx->PSSetShaderResources(0, 1, srv.GetAddressOf());
+        m_ctx->PSSetShaderResources(0, 1, &srvPtr);
         m_ctx->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
         m_ctx->RSSetState(nullptr);
         m_ctx->Draw(3, 0);
@@ -1306,6 +1375,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
                 best = &t;
             }
         }
+        if (!best) return g_shared->frameTracking;
         if (bestScore > 0.01 && m_poseMismatchLogs < 5) {
             m_poseMismatchLogs++;
             Log("Frame pose matches no recent tracking sample closely (difference %.4f)", bestScore);
@@ -1338,6 +1408,9 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     ComPtr<ID3D11SamplerState> m_sampler;
     std::map<vr::SharedTextureHandle_t, ComPtr<ID3D11Texture2D>> m_backbuffers;
     ComPtr<ID3D11Texture2D> m_slots[rcvr::kFrameSlots];
+    ComPtr<ID3D11RenderTargetView> m_slotRtvs[rcvr::kFrameSlots][2];
+    std::map<ID3D11Texture2D*, std::pair<DXGI_FORMAT, ComPtr<ID3D11ShaderResourceView>>> m_layerSrvs;
+    std::atomic<bool> m_clearSrvs{false};
     LONG m_textureGeneration = -1;
 
     struct SwapSet {
@@ -1450,6 +1523,11 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         VR_INIT_SERVER_DRIVER_CONTEXT(context);
         g_shared = new Shared();
         timeBeginPeriod(1);
+        PROCESS_POWER_THROTTLING_STATE pts{};
+        pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        pts.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        pts.StateMask = 0;
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
         Log("RinCast driver loaded");
         TryAddDevices();
         m_running = true;
@@ -1468,6 +1546,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         for (auto& t : m_trackers) t.reset();
         delete g_shared;
         g_shared = nullptr;
+        timeEndPeriod(1);
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
     }
 
@@ -1578,6 +1657,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     // Pushes poses once per (virtual) vsync, right before SteamVR starts a frame,
     // and remembers which sample that frame will be rendered with.
     void TrackingLoop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         int64_t lastPushed = 0, lastVsync = 0;
         LONG configGeneration = -1;
         rcvr::TrackingSnapshot previous{};
@@ -1610,36 +1690,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
             lastVsync = nextVsync;
             // Wake ~1 ms before vsync so the pose is in place when the compositor samples it.
             const int64_t wake = nextVsync - 1'000'000;
-            {
-                // A high-resolution waitable timer to just before the wake, then a short spin:
-                // Sleep() rounds to the timer tick and could wake past it (and past the vsync).
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION  // Windows SDKs before 10.0.17134
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
-#endif
-                struct WaitTimer {
-                    HANDLE handle = nullptr;
-                    bool highResolution = false;
-                    WaitTimer() {
-                        handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                                        TIMER_ALL_ACCESS);
-                        highResolution = handle != nullptr;
-                        if (!handle) handle = CreateWaitableTimerW(nullptr, TRUE, nullptr);  // before Windows 10 1803
-                    }
-                    ~WaitTimer() {
-                        if (handle) CloseHandle(handle);
-                    }
-                };
-                static thread_local WaitTimer timer;  // one per thread, kept
-                const int64_t margin = timer.highResolution ? 400'000 : 1'500'000;  // what it may overshoot by
-                const int64_t sleepNs = wake - margin - now;
-                LARGE_INTEGER due;
-                due.QuadPart = -std::max<int64_t>(1, sleepNs / 100);  // relative, in 100 ns units
-                if (sleepNs > 0 && timer.handle && SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE))
-                    WaitForSingleObject(timer.handle, DWORD(sleepNs / 1'000'000 + 50));
-                else if (sleepNs >= 1'000'000)
-                    Sleep(DWORD(sleepNs / 1'000'000));
-            }
-            while (rcvr::QpcNowNs() < wake) YieldProcessor();
+            SleepUntilQpcNs(wake);
 
             rcvr::TrackingSnapshot t{};
             const bool have = rcvr::ReadTracking(s, t);
@@ -1707,9 +1758,12 @@ class Provider : public vr::IServerTrackedDeviceProvider {
                     if (m_hands[i]) m_hands[i]->Update(t, nullptr, false, 0);
                 }
             }
-            m_hmd->UpdateBattery(t, have && connected);
-            for (int hand = 0; hand < 2; ++hand)
-                if (m_controllers[hand]) m_controllers[hand]->UpdateBattery(t, have && connected);
+            hmd->UpdateBattery(t, have && connected);
+            {
+                std::lock_guard deviceLock(m_deviceMutex);
+                for (int hand = 0; hand < 2; ++hand)
+                    if (m_controllers[hand]) m_controllers[hand]->UpdateBattery(t, have && connected);
+            }
             UpdateBodyTrackers(s, connected);
             // While a headset is connected but no picture reaches the streamer, say every 10 s how
             // far SteamVR got: no textures, no layers, no presents, or frames dropped on the way.

@@ -127,9 +127,9 @@ class App {
     const std::string& ConnectionProblem() const { return m_problem; }
     bool Reconnecting() const { return m_retryUntil > m_time; }
     int ReconnectAttempt() const { return m_retryAttempt; }
-    float GamesRequestedAgo() const { return m_time - m_gamesRequestedAt; }
+    float GamesRequestedAgo() const { return float(m_time - m_gamesRequestedAt); }
     bool GamesAnswered() const { return m_gamesAnswered; }
-    float Time() const { return m_time; }
+    float Time() const { return float(m_time); }
     bool CanRetry() const { return m_haveLast; }
     void RetryConnection();
     void DismissProblem() { m_problem.clear(); m_retryUntil = 0; }
@@ -251,7 +251,7 @@ class App {
         bool lastIsCloud = false;
         DiscoveredPc lastLan;
         CloudPc lastCloud;
-        float retryUntil = 0, lastRetry = 0;
+        double retryUntil = 0, lastRetry = 0;
         std::string problem;
         bool audioMuted = false;
     };
@@ -298,6 +298,8 @@ class App {
     StreamClient* HostClient(int hostIndex);
     const StreamClient* HostClient(int hostIndex) const;
     void UpdateDockPopup();
+    void SummonDock(int hand = -1);
+    static Pose DefaultLayoutAnchor(const Pose& head);
     std::string PcKey() const;
     std::map<std::string, MonitorLayout>& SavedMonitors() { return m_settings.monitorLayouts[PcKey()]; }
     Window* MonitorWindow(const std::string& hostKey, const std::string& monitorId);
@@ -354,16 +356,23 @@ class App {
 
     bool m_initialized = false;
     std::atomic<bool> m_exit = false;
+    std::atomic<bool> m_xrRunning{false};
+    std::atomic<bool> m_autoSendScreenshots{true};
     // One screenshot at a time: the PC confirms each with screenshot.saved before the next.
     std::atomic<bool> m_shotSending = false;
     int64_t m_shotSendingSince = 0;
     bool m_disconnectRequested = false;
     Mode m_mode = Mode::Home;
     float m_modeTime = 0;
-    float m_time = 0;
+    float m_vrIdleS = 0;
+    double m_time = 0;
     int64_t m_lastFrameNs = 0;
     Pose m_head;
+    bool m_haveHead = false;
     int m_spaceGeneration = 0;
+    int m_recenterGeneration = 0;
+    Pose m_layoutAnchor;
+    bool m_haveLayoutAnchor = false;
 
     // Network -> main thread
     std::mutex m_netMutex;
@@ -383,26 +392,27 @@ class App {
     bool m_vrLeftByUser = false;  // the user left VR: stay on the desktop until they return
     // When the PC last reported VR as launching or running (m_time), to tell a VR app that
     // just started from the same one coming back after a stream restart.
-    float m_vrLastActive = -1e9f;
+    double m_vrLastActive = -1e9;
     // The display's rate when it stays off the one asked for (0: it's on it), for the PC to
     // render at, and since when it has been off (m_time).
     float m_displayHzForPc = 0;
-    float m_displayOffSince = -1;
-    float m_displayCheckAt = 0;
+    double m_displayOffSince = -1;
+    double m_displayCheckAt = 0;
 
     // Video
     std::string m_problem;
     bool m_haveLast = false, m_lastIsCloud = false;
     DiscoveredPc m_lastLan;
     CloudPc m_lastCloud;
-    float m_retryUntil = 0, m_lastRetry = 0;
+    double m_retryUntil = 0, m_lastRetry = 0;
     int m_retryAttempt = 0;
-    float m_gamesRequestedAt = -100;
+    double m_gamesRequestedAt = -100;
     bool m_gamesAnswered = false;
-    float m_noPcsSince = -1;
-    float m_storageNoticeAt = 0;      // app time to check storage once at (0/-1: done or n/a)
+    double m_noPcsSince = -1;
+    double m_storageNoticeAt = 0;      // app time to check storage once at (0/-1: done or n/a)
     bool m_requestedStorage = false;  // asked for the storage permission this session
     float m_abHeld = 0;
+    float m_xyHeld = 0;     // X+Y on left hand, for the keyboard
     float m_gripsHeld = 0;  // both grips, for the keyboard
     float m_sticksHeld = 0;  // both thumbsticks held in, for the performance overlay
     std::string m_spokenProblem;
@@ -433,8 +443,8 @@ class App {
     bool m_primaryAudioMuted = false;
     std::string m_lastClipboardText;
     int m_lastClipboardHost = -1;
-    float m_autoCompanionUntil = 0;
-    float m_lastAutoCompanionCheck = 0;
+    double m_autoCompanionUntil = 0;
+    double m_lastAutoCompanionCheck = 0;
     DockPopup m_dockPopup = DockPopup::None;
     float m_dockPopupAnchor = 0;             // px on the dock's canvas
     bool m_micMuted = false;                 // the dock's mute: the microphone stays open, nothing is sent
@@ -514,6 +524,7 @@ class App {
     int64_t m_timingLogNs = 0;
     GLuint m_vrTimer = 0;
     bool m_vrTimerChecked = false, m_vrTimerRunning = false, m_vrTimerPending = false;
+    uint32_t m_vrTimerSkip = 0;
     double m_latchLeadNs = 0;          // late latch -> display, averaged
     double m_phaseMarginNs = 3e6;      // how early a frame should be ready, from how much arrivals vary
     std::vector<double> m_phaseErrors;
@@ -602,6 +613,7 @@ class App {
     uint32_t m_pointerSeq = 0;
     LaserSleep m_laserSleep[2];  // a resting laser leaves the PC's own mouse alone
     ButtonTaps m_backForwardTaps;  // X (left) / A (right) tap: back / forward
+    EmptySpaceClick m_emptySpaceClick;
     // A PC mouse button held by a laser: that hand keeps the mouse, across monitors of that host
     // and past their edges, until it lets go.
     int m_dragHand = -1, m_dragSlot = -1;
@@ -619,7 +631,7 @@ class App {
     Quat m_tunnelOrientation;
 
     Stats m_stats;
-    float m_lastDebugPoll = 0;
+    double m_lastDebugPoll = 0;
     std::string m_debugUi, m_debugTab, m_debugPc;
     float m_debugPreLatchMs = 0;    // debug.rincast.prelatch_ms
     bool m_debugSlip = true;        // debug.rincast.slip

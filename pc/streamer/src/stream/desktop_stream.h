@@ -2,8 +2,11 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <thread>
 
 #ifdef _WIN32
@@ -55,8 +58,17 @@ class DesktopStream {
     bool Failed() const { return m_failed; }
 
    private:
+    struct SendJob {
+        EncodedFrame frame;
+        rc::DesktopFrameMetadata meta{};
+        double encodeMs = 0;
+        bool recovery = false;
+    };
+
     // Captures, encodes and sends until Stop: the platform's part (see desktop_stream_common.cpp).
     void Run();
+    void RunSender();
+    void QueueSend(EncodedFrame&& frame, const rc::DesktopFrameMetadata& meta, double encodeMs, bool recovery);
 
     rc::Connection* m_connection;
     uint8_t m_streamId;
@@ -64,6 +76,10 @@ class DesktopStream {
     DesktopStreamConfig m_config;
     VideoSender m_sender;
     std::thread m_thread;
+    std::thread m_sendThread;
+    std::mutex m_sendMutex;
+    std::condition_variable m_sendCv;
+    std::optional<SendJob> m_send;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_active{true};
     std::atomic<bool> m_failed{false};

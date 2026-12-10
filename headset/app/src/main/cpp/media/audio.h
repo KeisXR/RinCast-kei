@@ -23,9 +23,10 @@ class AudioPlayer {
     ~AudioPlayer() { Stop(); }
     bool Start();
     void Stop();
+    void PollRestart();
     bool Running() const {
 #ifdef __ANDROID__
-        return m_stream != nullptr;
+        return m_started.load();
 #else
         return m_running;
 #endif
@@ -45,16 +46,20 @@ class AudioPlayer {
         rc::JitterBuffer jitter;
         std::atomic<float> volume{1.f};
         std::atomic<bool> muted{false};
-        bool active = false;
-        bool initialized = false;
+        std::atomic<bool> active{false};
+        std::atomic<bool> initialized{false};
         uint32_t lastSeq = 0;
         std::mutex mutex;
     };
+    bool StartLocked();
+    void StopLocked();
     void Mix(int16_t* out, int32_t frames);
+    std::mutex m_streamMutex;
 #ifdef __ANDROID__
     static aaudio_data_callback_result_t Callback(AAudioStream*, void* user, void* audio, int32_t frames);
     static void ErrorCallback(AAudioStream*, void* user, aaudio_result_t error);
     AAudioStream* m_stream = nullptr;
+    std::atomic<bool> m_started{false};
 #else
     void Run();
     void* m_stream = nullptr;  // pa_simple

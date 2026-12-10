@@ -6,15 +6,29 @@
 #include <d3d11_4.h>
 
 #include <cstdint>
+#include <memory>
 
 #include "../util.h"
 
 namespace rcs {
 
+struct SharedTextureHandle {
+    HANDLE handle = nullptr;
+    bool ntHandle = false;  // true: owned NT handle (CloseHandle + OpenSharedResource1); false: KMT handle (OpenSharedResource)
+    SharedTextureHandle() = default;
+    SharedTextureHandle(HANDLE h, bool nt) : handle(h), ntHandle(nt) {}
+    ~SharedTextureHandle() {
+        if (ntHandle && handle) CloseHandle(handle);
+    }
+    SharedTextureHandle(const SharedTextureHandle&) = delete;
+    SharedTextureHandle& operator=(const SharedTextureHandle&) = delete;
+};
+
 class ColorConverter {
    public:
-    // Creates the YUV target (NV12 or P010) of the given size.
-    bool Init(ID3D11Device* device, UINT width, UINT height, bool tenBit);
+    // Creates the YUV target (NV12 or P010) of the given size. When `shared` is true, creates a
+    // cross-device shareable target (NT handle, or legacy KMT handle fallback) exposed via SharedHandle().
+    bool Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool shared = false);
     // Converts `rgb` (any size; scaled to fit) into the YUV target.
     bool Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb);
     // Foveated encoding (see Foveator, whose squeeze this is): `frame` holds both eyes side by
@@ -24,16 +38,20 @@ class ColorConverter {
     bool ConvertFoveated(ID3D11DeviceContext* ctx, ID3D11Texture2D* frame, uint32_t eyeWidth, uint32_t eyeHeight,
                          float fovea, const float foveaStart[2][2]);
     ID3D11Texture2D* Output() const { return m_yuv.Get(); }
+    std::shared_ptr<SharedTextureHandle> SharedHandle() const { return m_sharedHandle; }
     DXGI_FORMAT Format() const { return m_tenBit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12; }
+    // Clears cached input SRVs (e.g. when shared VR bridge textures are recreated).
+    void ResetInputCache();
 
    private:
-    // The input's view, cached for the most recent texture.
+    // Input texture SRV cache (4 entries covers the 3-slot VR bridge without churn).
     bool CacheInput(ID3D11Texture2D* rgb);
     // Draws the Y plane with psY, then the UV plane with psUV.
     void DrawPlanes(ID3D11DeviceContext* ctx, ID3D11PixelShader* psY, ID3D11PixelShader* psUV);
 
     ComPtr<ID3D11Device> m_device;
     ComPtr<ID3D11Texture2D> m_yuv;
+    std::shared_ptr<SharedTextureHandle> m_sharedHandle;
     ComPtr<ID3D11RenderTargetView> m_rtvY;
     ComPtr<ID3D11RenderTargetView> m_rtvUV;
     ComPtr<ID3D11VertexShader> m_vs;
@@ -45,9 +63,13 @@ class ColorConverter {
     ComPtr<ID3D11PixelShader> m_fovPsY;
     ComPtr<ID3D11PixelShader> m_fovPsUV;
     ComPtr<ID3D11Buffer> m_fovParams;
-    // SRV cache for the most recent input texture.
-    ID3D11Texture2D* m_lastInput = nullptr;
-    ComPtr<ID3D11ShaderResourceView> m_inputSrv;
+    struct InputCacheEntry {
+        ID3D11Texture2D* tex = nullptr;
+        ComPtr<ID3D11ShaderResourceView> srv;
+    };
+    InputCacheEntry m_inputCache[4];
+    size_t m_inputCacheNext = 0;
+    ID3D11ShaderResourceView* m_activeSrv = nullptr;
     UINT m_width = 0, m_height = 0;
     bool m_tenBit = false;
 };
