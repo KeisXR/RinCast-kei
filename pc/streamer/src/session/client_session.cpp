@@ -322,7 +322,7 @@ void ClientSession::OnPacket(rc::PacketType type, const uint8_t* payload, size_t
                 for (int device = 0; device < 3; ++device)
                     s.battery[device] = {battery.devices[device].level, battery.devices[device].flags};
             App::Get().Bridge().PublishTracking(s);
-            MeasurePoseWait(s.receivedPcNs);
+            if (!(t.flags & rc::kTrackPoseBackup)) MeasurePoseWait(s.receivedPcNs);
             // Where the eyes look comes after the poses, from headsets doing foveated encoding.
             if (size >= sizeof(t) + sizeof(rc::GazePayload)) {
                 rc::GazePayload g;
@@ -824,16 +824,21 @@ void ClientSession::MeasurePoseWait(int64_t receivedNs) {
     }
     double mean = std::atan2(sinSum, cosSum) / k;
     if (mean < 0) mean += p;
-    // Each one against that, within half a period either way; the 2% that waited least.
+    // Each one against that, within half a period either way; the 2%, 10%, and 50% percentiles.
     std::vector<double> waited;
     waited.reserve(m_poseWaits.size());
     for (int64_t w : m_poseWaits) waited.push_back(mean + std::fmod(double(w) - mean + 1.5 * p, p) - p / 2);
     m_poseWaits.clear();
-    const size_t low = waited.size() / 50;
-    std::nth_element(waited.begin(), waited.begin() + low, waited.end());
+    std::sort(waited.begin(), waited.end());
+    const size_t n = waited.size();
+    const double low02 = waited[n / 50];
+    const double low10 = waited[n / 10];
+    const double median = waited[n / 2];
     SendControl({{"type", rc::msg::kVrPoseWait},
                  {"waitNs", int64_t(mean)},
-                 {"lowNs", int64_t(waited[low])},
+                 {"lowNs", int64_t(low02)},
+                 {"low10Ns", int64_t(low10)},
+                 {"medianNs", int64_t(median)},
                  {"periodNs", period}});
 }
 
@@ -856,6 +861,7 @@ void ClientSession::SendServerInfo() {
         {"gpu", App::Get().Gpu().name},
         {"vrBitrateMbps", s.vrBitrateMbps},
         {"vrPhaseSlip", true},  // "slipNs" in vr.phase is understood
+        {"vrPoseDual", true},   // safety + JIT poses with kTrackPoseBackup supported
         {"encoder",
          {{"backend", caps.backend}, {"h264", caps.h264}, {"hevc", caps.hevc}, {"av1", caps.av1},
           {"hevc10", caps.hevc10}, {"av110", caps.av110}}},

@@ -7,18 +7,25 @@
 #include <chrono>
 #include <fstream>
 #include <android_native_app_glue.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/system_properties.h>
+#include <time.h>
 #include <unistd.h>
 #else
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
+#ifndef _WIN32
+#include <time.h>
+#endif
 #endif
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 
@@ -32,6 +39,7 @@
 #include "stb/stb_image.h"
 #include "monitor_layout.h"
 #include "multi_host.h"
+#include "pose_schedule.h"
 #include "refresh_rates.h"
 #include "strings.h"
 
@@ -255,7 +263,7 @@ void App::Shutdown() {
     {
         std::lock_guard lock(m_poseMutex);
         m_poseThreadStop = true;
-        m_heldPose.reset();
+        m_poseQueue.clear();
     }
     m_poseCv.notify_all();
     if (m_poseThread.joinable()) m_poseThread.join();
@@ -1601,6 +1609,18 @@ void App::EnterMode(Mode m) {
                 if (c && c->client.GetState() == StreamClient::State::Connected)
                     c->client.SendControl({{"type", rc::msg::kStopDesktop}});
             {
+                std::shared_ptr<VideoDecoder> vrDec;
+                {
+                    std::lock_guard lock(m_decoderMutex);
+                    auto it = m_decoders.find(rc::kVrStreamId);
+                    if (it != m_decoders.end()) vrDec = it->second;
+                }
+                if (vrDec) {
+                    vrDec->SetTargetQueue(m_queueWanted);
+                    vrDec->DropExcess(size_t(std::max(1, m_queueWanted)));
+                }
+            }
+            {
                 std::vector<std::shared_ptr<VideoDecoder>> removed;
                 std::lock_guard lock(m_decoderMutex);
                 for (auto it = m_decoders.begin(); it != m_decoders.end();) {
@@ -1624,6 +1644,18 @@ void App::EnterMode(Mode m) {
             for (const auto& c : m_companionSlots)
                 if (c && c->client.GetState() == StreamClient::State::Connected)
                     c->client.SendControl({{"type", rc::msg::kStopDesktop}});
+            {
+                std::shared_ptr<VideoDecoder> vrDec;
+                {
+                    std::lock_guard lock(m_decoderMutex);
+                    auto it = m_decoders.find(rc::kVrStreamId);
+                    if (it != m_decoders.end()) vrDec = it->second;
+                }
+                if (vrDec) {
+                    vrDec->SetTargetQueue(m_queueWanted);
+                    vrDec->DropExcess(size_t(std::max(1, m_queueWanted)));
+                }
+            }
             if (m_settings.vrMenuHints < 3) {
                 m_settings.vrMenuHints++;
                 SaveSettings();
@@ -1647,8 +1679,10 @@ void App::EnterMode(Mode m) {
 //                                                          kept waiting; on by default, for A/B tests
 //   adb shell setprop debug.rincast.pose_hold 0            send poses as soon as they are located,
 //                                                          not held back for SteamVR's pickup
+//   adb shell setprop debug.rincast.pose_dual 0            disable early safety pose backup (single
+//                                                          pose per frame)
 // On Linux the same come from the environment: DEBUG_RINCAST_PC, DEBUG_RINCAST_TAB, DEBUG_RINCAST_UI,
-// DEBUG_RINCAST_PRELATCH_MS, DEBUG_RINCAST_SLIP, DEBUG_RINCAST_POSE_HOLD.
+// DEBUG_RINCAST_PRELATCH_MS, DEBUG_RINCAST_SLIP, DEBUG_RINCAST_POSE_HOLD, DEBUG_RINCAST_POSE_DUAL.
 static void DebugProperty(const char* name, char (&value)[92]) {
 #ifdef __ANDROID__
     __system_property_get(name, value);
@@ -1703,8 +1737,17 @@ void App::PollDebugProperties() {
     if (const bool hold = value[0] != '0'; hold != m_debugPoseHold) {
         m_debugPoseHold = hold;
         m_poseHoldNs = 0;
+        m_poseWakeLeadNs = 0;
+        m_poseBridgeNext = false;
         RC_LOGI("debug.rincast.pose_hold = %d: poses are %s", int(hold),
                 hold ? "held back until just before SteamVR takes them" : "sent as soon as located");
+    }
+    value[0] = 0;
+    DebugProperty("debug.rincast.pose_dual", value);
+    if (const bool dual = value[0] != '0'; dual != m_debugPoseDual) {
+        m_debugPoseDual = dual;
+        m_poseBridgeNext = false;
+        RC_LOGI("debug.rincast.pose_dual = %d: dual-pose backup is %s", int(dual), dual ? "enabled" : "disabled");
     }
 }
 
@@ -2514,8 +2557,9 @@ void App::ConfigureVrStream(const json& s) {
     m_vrHasFrame = false;
     m_motionMoves = false;
     // A new stream starts with nothing waiting and nothing known about its timing.
-    m_behindSinceNs = m_slipUntilNs = m_slipCooldownUntilNs = m_slipRetryNs = m_queueKeptUntilNs = 0;
+    m_behindSinceNs = m_slipUntilNs = m_slipSteerGraceUntilNs = m_slipCooldownUntilNs = m_slipRetryNs = m_queueKeptUntilNs = 0;
     m_slips.clear();
+    m_queuedSlips.clear();
     m_arrivalSpread.clear();
     m_queueWanted = 1;
     m_queueDrainPending = false;
@@ -2980,10 +3024,20 @@ void App::LogVrTiming(const FrameState& frame, int64_t wokeNs) {
                 m_queueWanted ? "one picture may wait" : "no picture meant to wait", m_flowWaiting[0],
                 m_flowWaiting[1], m_flowWaiting[2], m_flowSlips);
     }
-    if (now - m_poseWaitAtNs < 5'000'000'000LL)
-        RC_LOGI("VR poses: held back %.1f ms before sending; on the PC they waited %.1f ms for SteamVR to take "
-                "them, the 2%% that waited least %.1f ms (below 0: missed one)",
-                m_poseHoldNs / 1e6, double(m_poseWaitNs) / 1e6, double(m_poseWaitLowNs) / 1e6);
+    if (now - m_poseWaitAtNs < 5'000'000'000LL) {
+        if (PcDualPose() && m_poseWaitHasP10) {
+            RC_LOGI("VR poses: held back %.1f ms (dual, safety -%.1f ms); on the PC JIT waited %.1f ms (p50 %.1f, "
+                    "p10 %.1f, p02 %.1f ms; below 0: missed)",
+                    m_poseHoldNs / 1e6,
+                    double(ComputePoseSafetyLeadNs(frame.period > 0 ? frame.period : m_poseWaitPeriodNs)) / 1e6,
+                    double(m_poseWaitNs) / 1e6, double(m_poseWaitMedianNs) / 1e6, double(m_poseWaitP10Ns) / 1e6,
+                    double(m_poseWaitLowNs) / 1e6);
+        } else {
+            RC_LOGI("VR poses: held back %.1f ms before sending; on the PC they waited %.1f ms for SteamVR to take "
+                    "them, the 2%% that waited least %.1f ms (below 0: missed one)",
+                    m_poseHoldNs / 1e6, double(m_poseWaitNs) / 1e6, double(m_poseWaitLowNs) / 1e6);
+        }
+    }
     m_flowSlackMs.clear();
     m_flowWaiting[0] = m_flowWaiting[1] = m_flowWaiting[2] = 0;
     m_flowSlips = 0;
@@ -3457,21 +3511,37 @@ void App::PoseThread() {
     // thread would cost the game a fresh pose. Raised, and known to the runtime as app work.
     const pid_t tid = gettid();
     if (setpriority(PRIO_PROCESS, id_t(tid), -10) != 0) RC_LOGW("Pose thread: priority not raised");
+    prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
     m_xr.RegisterWorkerThread(int32_t(tid));
 #endif
     std::unique_lock lock(m_poseMutex);
     while (!m_poseThreadStop) {
-        if (!m_heldPose) {
+        if (m_poseQueue.empty()) {
             m_poseCv.wait(lock);
             continue;
         }
-        const int64_t wait = m_heldPose->sendAtNs - rc::NowNs();
-        if (wait > 0) {
-            m_poseCv.wait_for(lock, std::chrono::nanoseconds(wait));
+        const int64_t targetNs = m_poseQueue.front().sendAtNs;
+        const int64_t wait = targetNs - rc::NowNs();
+        if (wait > 300'000) {
+            m_poseCv.wait_for(lock, std::chrono::nanoseconds(wait - 250'000));
             continue;
         }
-        HeldPose p = *m_heldPose;
-        m_heldPose.reset();
+        if (wait > 0) {
+            lock.unlock();
+#if defined(__ANDROID__) || defined(__linux__)
+            timespec ts{};
+            ts.tv_sec = time_t(targetNs / 1'000'000'000LL);
+            ts.tv_nsec = long(targetNs % 1'000'000'000LL);
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
+            }
+#else
+            std::this_thread::sleep_for(std::chrono::nanoseconds(wait));
+#endif
+            lock.lock();
+            continue;
+        }
+        HeldPose p = std::move(m_poseQueue.front());
+        m_poseQueue.pop_front();
         lock.unlock();
         SendPose(p);
         lock.lock();
@@ -3482,7 +3552,8 @@ void App::PoseThread() {
 // the PC renders with is that much fresher, and predicted that much less far ahead.
 void App::SendPose(HeldPose& p) {
     rc::TrackingPayload& t = p.t;
-    if (p.relocateHead || p.relocateGrip[0] || p.relocateGrip[1]) {
+    if ((p.relocateHead || p.relocateGrip[0] || p.relocateGrip[1]) &&
+        (p.mustRelocate || rc::NowNs() - int64_t(t.sampleTimeNs) >= 300'000)) {
         t.sampleTimeNs = uint64_t(rc::NowNs());
         Pose pose;
         Vec3 lin, ang;
@@ -3514,33 +3585,24 @@ void App::OnPoseWait(const json& m) {
     const int64_t period = m.value("periodNs", int64_t(0));
     m_poseWaitNs = m.value("waitNs", int64_t(0));
     m_poseWaitLowNs = m.value("lowNs", int64_t(0));
+    m_poseWaitPeriodNs = period;
+    m_poseWaitHasP10 = m.contains("low10Ns");
+    m_poseWaitP10Ns = m.value("low10Ns", m_poseWaitLowNs);
+    m_poseWaitMedianNs = m.value("medianNs", m_poseWaitNs);
     m_poseWaitAtNs = rc::NowNs();
     if (!m_debugPoseHold || period <= 0) {
         m_poseHoldNs = 0;
+        m_poseBridgeNext = false;
         return;
     }
     // While the PC is slipping its vsync (and for the 1 s reporting window after), poses land
     // across a moving vsync; don't let that smeared sample yank the hold off target.
     if (m_lastSlipEndNs && m_poseWaitAtNs < m_lastSlipEndNs + 1'200'000'000LL) return;
-    // Each report already counts the hold it was sent with. Wait wraps modulo one period on the
-    // PC, so the hold must wrap modulo one period too: clamping at a ceiling traps it a full
-    // vsync late when the target phase lies past the cap.
-    const double p = double(period);
-    const double move = double(m_poseWaitLowNs) - 1e6;
-    const double step = move > 0 ? 0.65 * move : (m_poseWaitLowNs < 0 ? move : 0.5 * move);
-    double next = m_poseHoldNs + step;
-    if (next < 0) {
-        // Cross zero backward only when poses actually missed; otherwise stay at 0 rather than
-        // adding almost a full frame of hold for a sub-millisecond margin shortfall.
-        next = m_poseWaitLowNs < 0 ? std::min(next + p, 0.90 * p) : 0.0;
-    } else if (next >= p) {
-        next = std::fmod(next, p);
-        if (next > 0.90 * p) next = 0.0;
-    } else if (next > 0.90 * p) {
-        // Past 90% of a period risks UpdateTracking flushing the held pose early on wake jitter.
-        next = step > 0 ? 0.0 : 0.90 * p;
-    }
-    m_poseHoldNs = next;
+    const bool dual = PcDualPose() && m_poseWaitHasP10;
+    const int64_t controlLowNs = dual ? m_poseWaitP10Ns : m_poseWaitLowNs;
+    const PoseHoldStep step = StepPoseHold(m_poseHoldNs, controlLowNs, period, dual);
+    m_poseHoldNs = step.nextHoldNs;
+    if (step.wrappedBackward) m_poseBridgeNext = true;
 }
 
 void App::UpdateTracking(const FrameState& frame) {
@@ -3708,23 +3770,55 @@ void App::UpdateTracking(const FrameState& frame) {
             f.valid = true;
         }
     }
-    // Held back only while the PC says how long poses wait there (SteamVR games); otherwise
+    // Held back on the display grid only while the PC reports pose wait (SteamVR games); otherwise
     // sent at once, as it always was.
-    if (!m_debugPoseHold || m_mode != Mode::Vr || now - m_poseWaitAtNs > 3'000'000'000LL) m_poseHoldNs = 0;
-    const bool hold = m_poseHoldNs >= 300'000;
-    held.sendAtNs = int64_t(t.sampleTimeNs) + int64_t(m_poseHoldNs);
-    std::optional<HeldPose> previous;
-    {
-        std::lock_guard lock(m_poseMutex);
-        previous = std::exchange(m_heldPose, std::nullopt);
-        if (hold) m_heldPose = held;
-    }
-    if (previous) SendPose(*previous);  // this frame came before the last one's packet went: now
-    if (hold) {
-        m_poseCv.notify_one();
-    } else {
+    const bool poseHoldActive =
+        m_debugPoseHold && m_mode == Mode::Vr && now - m_poseWaitAtNs <= 3'000'000'000LL && frame.period > 0;
+    if (!poseHoldActive) {
+        m_poseHoldNs = 0;
+        m_poseWakeLeadNs = 0;
+        m_poseBridgeNext = false;
+        {
+            std::lock_guard lock(m_poseMutex);
+            m_poseQueue.clear();
+        }
         held.relocateHead = held.relocateGrip[0] = held.relocateGrip[1] = false;  // just located
         SendPose(held);
+    } else {
+        const bool dual = PcDualPose();
+        const bool bridge = std::exchange(m_poseBridgeNext, false);
+        const int64_t displayNs = m_xr.ToMonotonicNs(frame.predictedDisplayTime);
+        const FramePosePlan plan =
+            PlanFramePoses(now, displayNs, frame.period, m_poseWakeLeadNs, m_poseHoldNs, dual, bridge);
+        {
+            std::lock_guard lock(m_poseMutex);
+            for (int i = 0; i < plan.count; i++) {
+                HeldPose item = held;
+                item.sendAtNs = plan.slots[i].sendAtNs;
+                item.target = target + XrTime(plan.slots[i].targetOffsetNs);
+                // Distinct LSB avoids m_trackingSent key collisions between safety (LSB 0) and JIT (LSB 1)
+                // poses targeting the same predicted display time.
+                const uint64_t monoTarget = uint64_t(m_xr.ToMonotonicNs(item.target)) & ~uint64_t(1);
+                item.t.targetDisplayTimeNs = plan.slots[i].isBackup ? monoTarget : (monoTarget | uint64_t(1));
+                if (plan.slots[i].isBackup) item.t.flags |= rc::kTrackPoseBackup;
+                else item.t.flags &= ~rc::kTrackPoseBackup;
+                item.mustRelocate = plan.slots[i].mustRelocate;
+                bool replaced = false;
+                for (auto& existing : m_poseQueue) {
+                    if ((existing.t.flags & rc::kTrackPoseBackup) == (item.t.flags & rc::kTrackPoseBackup) &&
+                        std::llabs(existing.sendAtNs - item.sendAtNs) < 1'500'000LL) {
+                        existing = std::move(item);
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) m_poseQueue.push_back(std::move(item));
+            }
+            std::stable_sort(m_poseQueue.begin(), m_poseQueue.end(),
+                             [](const HeldPose& a, const HeldPose& b) { return a.sendAtNs < b.sendAtNs; });
+            while (m_poseQueue.size() > 4) m_poseQueue.pop_front();
+        }
+        m_poseCv.notify_one();
     }
     UpdateFace(frame);
 }
@@ -4126,7 +4220,9 @@ void App::SteerVrTiming(const FrameState& frame) {
         m_arrivalSpread.clear();
         m_queueWanted = 1;
         m_queueDrainPending = false;
+        m_slipSteerGraceUntilNs = 0;
         m_slipCooldownUntilNs = 0;
+        m_queuedSlips.clear();
         m_phaseSentNs = now;
         return;
     }
@@ -4246,6 +4342,7 @@ void App::SteerVrTiming(const FrameState& frame) {
 void App::CatchUpVr(VideoDecoder& decoder, int waiting, const FrameState& frame) {
     const int64_t now = rc::NowNs();
     m_flowWaiting[std::clamp(waiting, 0, 2)]++;
+    decoder.SetTargetQueue(m_queueWanted);
     if (!PcSlips() || frame.period <= 0) return;  // the decoder's own way
     if (now < m_slipUntilNs) {
         m_slipLeast = std::min(m_slipLeast, waiting);
@@ -4257,11 +4354,15 @@ void App::CatchUpVr(VideoDecoder& decoder, int waiting, const FrameState& frame)
         // move this game's frames, so the decoder's own way it is, for a while.
         m_slipUntilNs = 0;
         m_behindSinceNs = 0;
-        // Let SteerVrTiming run at least once (+250 ms) and settle before another non-urgent
-        // 1-frame slip can fire; otherwise back-to-back 100 ms slips starve phase steering.
+        // Let SteerVrTiming run at least once (+250 ms) uninterrupted before even an urgent
+        // multi-frame slip can fire, then wait out the remaining cooldown for 1-frame slips.
+        m_slipSteerGraceUntilNs = now + 350'000'000LL;
         m_slipCooldownUntilNs = now + 600'000'000LL;
         if (std::min(m_slipLeast, waiting) >= m_slipFrom) {
             m_slipRetryNs = now + 60'000'000'000LL;
+            m_queuedSlips.clear();
+            decoder.DropExcess(size_t(m_queueWanted));
+            decoder.HoldCatchUp(0);
             RC_LOGW("VR frames: still %d waiting after the PC was asked to let them run out; skipping them instead "
                     "for the next minute", waiting);
         }
@@ -4275,6 +4376,11 @@ void App::CatchUpVr(VideoDecoder& decoder, int waiting, const FrameState& frame)
     if (now < m_slipRetryNs) return;
     // Either the one waiting is wanted, or the PC is about to be asked: no skipping.
     decoder.HoldCatchUp(std::max(now + 1'000'000'000LL, m_slipCooldownUntilNs + 100'000'000LL));
+    // Protect the first post-slip SteerVrTiming window unconditionally so urgent slips never starve steering.
+    if (now < m_slipSteerGraceUntilNs) {
+        m_behindSinceNs = 0;
+        return;
+    }
     // During post-slip settle grace, wait for SteerVrTiming before firing another 1-frame slip,
     // while still letting an urgent multi-frame backlog (>= 2 waiting) drain immediately.
     if (now < m_slipCooldownUntilNs && waiting < std::max(2, m_queueWanted + 1)) {
@@ -4283,7 +4389,7 @@ void App::CatchUpVr(VideoDecoder& decoder, int waiting, const FrameState& frame)
     }
     // Looked at 100 ms at a time: more waiting than wanted at four displays in five. Not at
     // every one, or a single late frame would start the count again, as it did for the decoder.
-    // Two or more waiting at two displays running is a frame and more behind already (over
+    // Two or more waiting at three displays running is a frame and more behind already (over
     // 20 ms at 90 Hz): no need to watch the rest of the window.
     if (!m_behindSinceNs) {
         m_behindSinceNs = now;
@@ -4293,7 +4399,7 @@ void App::CatchUpVr(VideoDecoder& decoder, int waiting, const FrameState& frame)
     m_behindLeast = std::min(m_behindLeast, waiting);
     m_behindLatches++;
     if (waiting > m_queueWanted) m_behindOver++;
-    const bool urgent = m_behindLatches >= 2 && m_behindLeast >= std::max(2, m_queueWanted + 1);
+    const bool urgent = m_behindLatches >= 3 && m_behindLeast >= std::max(2, m_queueWanted + 1);
     if (!urgent && now - m_behindSinceNs < 100'000'000LL) return;
     const int over = m_behindOver, latches = m_behindLatches, least = m_behindLeast;
     m_behindSinceNs = 0;  // the next 100 ms count anew
@@ -4308,11 +4414,11 @@ void App::CatchUpVr(VideoDecoder& decoder, int waiting, const FrameState& frame)
     if (m_queueWanted == 0) {
         if (m_queueDrainPending) {
             m_queueDrainPending = false;
-        } else if (m_slips.size() >= 3) {
-            m_queueKeptUntilNs = now + 30'000'000'000LL;
+        } else if (m_slips.size() >= 5) {
+            m_queueKeptUntilNs = now + 15'000'000'000LL;
             m_queueWanted = 1;
             m_slips.clear();
-            RC_LOGI("VR frames: a picture waited again four times in 15 s after running out; one is kept waiting for 30 s");
+            RC_LOGI("VR frames: a picture waited again six times in 15 s after running out; one is kept waiting for 15 s");
             return;
         } else {
             m_slips.push_back(now);
@@ -4321,6 +4427,19 @@ void App::CatchUpVr(VideoDecoder& decoder, int waiting, const FrameState& frame)
             const VrPhaseMarginBounds bounds = ComputeVrPhaseMarginBounds(double(frame.period));
             m_phaseMarginNs = std::min(m_phaseMarginNs + bounds.slipBumpNs, bounds.maxZeroQueueNs);
         }
+    }
+    while (!m_queuedSlips.empty() && now - m_queuedSlips.front() > 10'000'000'000LL) m_queuedSlips.pop_front();
+    if (m_queueWanted > 0) {
+        if (m_queuedSlips.size() >= 3) {
+            m_slipRetryNs = now + 15'000'000'000LL;
+            m_queuedSlips.clear();
+            decoder.DropExcess(size_t(m_queueWanted));
+            decoder.HoldCatchUp(0);
+            RC_LOGW("VR frames: %d waiting persisted across 3 slips in 10 s (%d wanted); letting decoder catch up for 15 s",
+                    least, m_queueWanted);
+            return;
+        }
+        m_queuedSlips.push_back(now);
     }
     const int excess = std::max(1, least - m_queueWanted);
     const int64_t slip = int64_t(excess) * frame.period;

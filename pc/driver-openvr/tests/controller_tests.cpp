@@ -3,6 +3,7 @@
 #include <thread>
 #include "controller_models.h"
 #include "native_model_cache.h"
+#include "vsync_pacing.h"
 
 using namespace rincast::controllers;
 namespace fs = std::filesystem;
@@ -178,12 +179,79 @@ static void TestModelCache() {
     CHECK(rejected);
 }
 
+static void TestVsyncPacing() {
+    constexpr int64_t kPeriod = 11'111'111;  // ~90 Hz
+    const int64_t epoch0 = 100'000'000;
+
+    // 1. Initial frame and steady-state pacing.
+    auto p = rcvr::PlanPostPresent(epoch0 + 2'000'000, 0, epoch0, kPeriod);
+    CHECK(p.shouldSleep);
+    CHECK(p.pacedVsync == epoch0 + kPeriod);
+
+    p = rcvr::PlanPostPresent(p.pacedVsync + 3'000'000, p.pacedVsync, epoch0, kPeriod);
+    CHECK(p.shouldSleep);
+    CHECK(p.pacedVsync == epoch0 + 2 * kPeriod);
+
+    // 2. Positive slip (+3% / frame): `now` just past unshifted `last + period` must still sleep
+    // until the shifted target and never rewind `pacedVsync`.
+    int64_t lastPaced = epoch0 + 2 * kPeriod;
+    int64_t epoch = epoch0;
+    const int64_t slipPerFrame = int64_t(0.03 * double(kPeriod));
+    for (int i = 0; i < 30; ++i) {
+        epoch += slipPerFrame;
+        // Finish slightly later than an unshifted period after `lastPaced`, yet before shifted target.
+        const int64_t now = lastPaced + kPeriod + 100'000;
+        p = rcvr::PlanPostPresent(now, lastPaced, epoch, kPeriod);
+        CHECK(p.shouldSleep);
+        CHECK(p.pacedVsync > lastPaced + kPeriod);
+        lastPaced = p.pacedVsync;
+    }
+
+    // 3. Negative shift (-2.5% / frame): advances monotonically without skipping frames unexpectedly.
+    epoch = epoch0;
+    lastPaced = epoch0 + kPeriod;
+    const int64_t negShiftPerFrame = int64_t(0.025 * double(kPeriod));
+    for (int i = 0; i < 10; ++i) {
+        epoch -= negShiftPerFrame;
+        const int64_t now = lastPaced + 4'000'000;
+        p = rcvr::PlanPostPresent(now, lastPaced, epoch, kPeriod);
+        CHECK(p.shouldSleep);
+        CHECK(p.pacedVsync > lastPaced + kPeriod / 2);
+        CHECK(p.pacedVsync <= lastPaced + kPeriod);
+        lastPaced = p.pacedVsync;
+    }
+
+    // 4. Genuine small overrun (< 1 period) followed by a fast frame: overrun skips sleep and advances
+    // `pacedVsync` monotonically to `target`; next fast frame sleeps to `target + period` (no burst).
+    const int64_t target2 = epoch0 + 2 * kPeriod;
+    p = rcvr::PlanPostPresent(target2 + 1'500'000, epoch0 + kPeriod, epoch0, kPeriod);
+    CHECK(!p.shouldSleep);
+    CHECK(p.pacedVsync == target2);
+    p = rcvr::PlanPostPresent(target2 + 4'000'000, p.pacedVsync, epoch0, kPeriod);
+    CHECK(p.shouldSleep);
+    CHECK(p.pacedVsync == epoch0 + 3 * kPeriod);
+
+    // 5. Consecutive small overruns advance `pacedVsync` monotonically by one period each.
+    p = rcvr::PlanPostPresent(epoch0 + 4 * kPeriod + 1'000'000, epoch0 + 3 * kPeriod, epoch0, kPeriod);
+    CHECK(!p.shouldSleep);
+    CHECK(p.pacedVsync == epoch0 + 4 * kPeriod);
+    p = rcvr::PlanPostPresent(epoch0 + 5 * kPeriod + 2'000'000, p.pacedVsync, epoch0, kPeriod);
+    CHECK(!p.shouldSleep);
+    CHECK(p.pacedVsync == epoch0 + 5 * kPeriod);
+
+    // 6. Multi-period stall re-anchors via NextVsyncAt(now, lastPaced, ...).
+    p = rcvr::PlanPostPresent(epoch0 + 8 * kPeriod + 500'000, epoch0 + 5 * kPeriod, epoch0, kPeriod);
+    CHECK(p.shouldSleep);
+    CHECK(p.pacedVsync == epoch0 + 9 * kPeriod);
+}
+
 int main() {
     try {
         TestProfilesAndRegistration();
         TestFramesAndBones();
         TestConfigSnapshots();
         TestModelCache();
+        TestVsyncPacing();
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());
         ++failures;

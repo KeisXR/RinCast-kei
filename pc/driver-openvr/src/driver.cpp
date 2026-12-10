@@ -37,7 +37,9 @@
 #include "nlohmann/json.hpp"
 #include "openvr/openvr_driver.h"
 #include "vr_bridge.h"
+#include "vsync_pacing.h"
 #include "rc/battery.h"
+#include "rc/protocol.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -1049,8 +1051,8 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
                 if (textures[i][eye]) DrawLayer(textures[i][eye].Get(), layers[i][eye].bounds, slot, dst, vp, i > 0);
         }
         if (dstMutex) dstMutex->ReleaseSync(0);
-        m_ctx->Flush();
         if (syncMutex) syncMutex->ReleaseSync(0);
+        m_ctx->Flush();
 
         // The size the game's eye images come in, for streaming at SteamVR's resolution.
         // Skip vrcompositor.exe's system/overlay layers (which can appear at layers[0] or alone
@@ -1107,21 +1109,16 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     // needs. Held that way, a frame that is late already goes on without waiting for a vsync.
     void PostPresent(const Throttling_t*) override {
         const int64_t now = rcvr::QpcNowNs();
-        const int64_t period = m_vsyncPeriodNs;
-        // If Present() just overran this frame's target vsync by less than one period,
-        // avoid sleeping another full refresh until vsync[k+1]: run WaitForStreamer()
-        // and return immediately so SteamVR can catch the next refresh.
-        if (m_pacedVsync && now >= m_pacedVsync + period && now < m_pacedVsync + 2 * period) {
-            m_pacedVsync = NextVsync(now, m_pacedVsync) - period;
+        const rcvr::PostPresentPlan plan = rcvr::PlanPostPresent(now, m_pacedVsync, VsyncEpochNs(), m_vsyncPeriodNs);
+        m_pacedVsync = plan.pacedVsync;
+        if (!plan.shouldSleep) {
             WaitForStreamer();
             return;
         }
-        const int64_t next = NextVsync(now, m_pacedVsync);
-        m_pacedVsync = next;
         // WaitForStreamer() can block for several milliseconds; re-read QpcNowNs inside SleepUntilQpcNs
         // instead of sleeping relative to the pre-wait timestamp.
-        if (WaitForStreamer() && rcvr::QpcNowNs() >= next) return;
-        SleepUntilQpcNs(next);
+        if (WaitForStreamer() && rcvr::QpcNowNs() >= plan.pacedVsync) return;
+        SleepUntilQpcNs(plan.pacedVsync);
     }
     // Until the streamer has taken the frame just presented; false if it didn't need waiting
     // for. A streamer that doesn't take frames (stuck, or not streaming) stops the holding for
@@ -1144,13 +1141,7 @@ class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponen
     // the streamer moves the epoch a little at a time, and moved later, the vsync just passed
     // comes up again (measured: 160-190 vsync events a second at 120 Hz).
     int64_t NextVsync(int64_t now, int64_t last = 0) const {
-        const int64_t period = m_vsyncPeriodNs;
-        const int64_t epoch = VsyncEpochNs();
-        const int64_t diff = now - epoch;
-        const int64_t q = diff >= 0 ? diff / period : -((-diff + period - 1) / period);
-        int64_t next = epoch + (q + 1) * period;
-        if (last && next - last < period / 2) next += period;
-        return next;
+        return rcvr::NextVsyncAt(now, last, VsyncEpochNs(), m_vsyncPeriodNs);
     }
 
     int64_t VsyncPeriodNs() const { return m_vsyncPeriodNs; }
@@ -1665,7 +1656,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         int64_t lastFrameReportNs = rcvr::QpcNowNs();
         int64_t lastPoseReportNs = lastFrameReportNs;
         double poseWaitMs = 0, poseWaitMaxMs = 0;
-        int poseWaits = 0, poseRepeats = 0;
+        int poseWaits = 0, poseRepeats = 0, poseBackups = 0;
         while (m_running) {
             Hmd* hmd = nullptr;
             {
@@ -1698,6 +1689,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
             if (connected && have && t.sequence == uint64_t(lastPushed)) poseRepeats++;
             if (have && t.sequence != uint64_t(lastPushed)) {
                 lastPushed = int64_t(t.sequence);
+                if (t.flags & rc::kTrackPoseBackup) poseBackups++;
                 // How long this sample waited here for the vsync: time the headset could have
                 // sampled later by, had it known when SteamVR takes it.
                 const double waitedMs = double(rcvr::QpcNowNs() - t.receivedPcNs) / 1e6;
@@ -1765,6 +1757,10 @@ class Provider : public vr::IServerTrackedDeviceProvider {
                     if (m_controllers[hand]) m_controllers[hand]->UpdateBattery(t, have && connected);
             }
             UpdateBodyTrackers(s, connected);
+            // Direct mode: SteamVR paces its frames by these.
+            while (rcvr::QpcNowNs() < nextVsync) YieldProcessor();
+            vr::VRServerDriverHost()->VsyncEvent(0.0);
+            InterlockedExchange64(&s->producerHeartbeatNs, rcvr::QpcNowNs());
             // While a headset is connected but no picture reaches the streamer, say every 10 s how
             // far SteamVR got: no textures, no layers, no presents, or frames dropped on the way.
             if (connected && rcvr::QpcNowNs() - lastFrameReportNs > 10'000'000'000LL) {
@@ -1782,15 +1778,12 @@ class Provider : public vr::IServerTrackedDeviceProvider {
                 lastPoseReportNs = rcvr::QpcNowNs();
                 if (poseWaits > 100)
                     Log("Headset poses waited %.1f ms for their vsync on average (longest %.1f ms, one vsync is %.1f ms); "
-                        "%d of %d vsyncs had no new pose",
-                        poseWaitMs / poseWaits, poseWaitMaxMs, double(period) / 1e6, poseRepeats, poseWaits + poseRepeats);
+                        "%d of %d vsyncs had no new pose (%d used safety pose)",
+                        poseWaitMs / poseWaits, poseWaitMaxMs, double(period) / 1e6, poseRepeats,
+                        poseWaits + poseRepeats, poseBackups);
                 poseWaitMs = poseWaitMaxMs = 0;
-                poseWaits = poseRepeats = 0;
+                poseWaits = poseRepeats = poseBackups = 0;
             }
-            // Direct mode: SteamVR paces its frames by these.
-            while (rcvr::QpcNowNs() < nextVsync) YieldProcessor();
-            vr::VRServerDriverHost()->VsyncEvent(0.0);
-            InterlockedExchange64(&s->producerHeartbeatNs, rcvr::QpcNowNs());
         }
     }
 

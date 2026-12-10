@@ -542,16 +542,21 @@ class App {
     bool PcSlips() const {
         return m_debugSlip && m_serverInfo.value("vrPhaseSlip", false) && m_vrProducer == "steamvr";
     }
+    bool PcDualPose() const {
+        return m_debugPoseHold && m_debugPoseDual && m_serverInfo.value("vrPoseDual", false) && m_vrProducer == "steamvr";
+    }
     int64_t m_behindSinceNs = 0;    // pictures have been waiting since: the 100 ms being looked at
     int m_behindLeast = 0;          // the fewest waiting in that time
     int m_behindLatches = 0, m_behindOver = 0;  // displays in that time, and those with more waiting than wanted
     int64_t m_slipUntilNs = 0;          // the PC is moving its frames later until then
+    int64_t m_slipSteerGraceUntilNs = 0;  // unconditional settle grace so SteerVrTiming runs once post-slip
     int64_t m_slipCooldownUntilNs = 0;  // post-slip settle grace so SteerVrTiming re-centers before another 1-frame slip
     int64_t m_lastSlipEndNs = 0;        // when the most recent slip ended (to ignore smeared pose reports)
     int m_slipFrom = 0;             // how many waited when it was asked to
     int m_slipLeast = 0;            // the fewest waiting since
     int64_t m_slipRetryNs = 0;      // asking didn't help: not again before
     std::deque<int64_t> m_slips;    // when it was asked with no picture meant to wait, lately
+    std::deque<int64_t> m_queuedSlips;  // when it was asked while one picture was meant to wait, lately
     int64_t m_queueKeptUntilNs = 0;  // pictures waited again right after running out: one stays until then
     // m_queueWanted just went from 1 to 0: the picture that was meant to wait is let run out
     // once, and that slip isn't a late frame (it doesn't count towards m_slips).
@@ -575,6 +580,7 @@ class App {
         XrTime target = 0;
         bool relocateHead = false;
         bool relocateGrip[2] = {false, false};
+        bool mustRelocate = false;
         int64_t sendAtNs = 0;
     };
     void PoseThread();
@@ -583,10 +589,14 @@ class App {
     std::thread m_poseThread;
     std::mutex m_poseMutex;
     std::condition_variable m_poseCv;
-    std::optional<HeldPose> m_heldPose;
+    std::deque<HeldPose> m_poseQueue;
     bool m_poseThreadStop = false;
     double m_poseHoldNs = 0;       // how long poses are held back (main thread)
+    double m_poseWakeLeadNs = 0;   // smoothed displayNs - wakeNs baseline for display-grid anchoring
+    bool m_poseBridgeNext = false; // backward wrap across 0 needs an immediate backup pose once
     int64_t m_poseWaitNs = -1, m_poseWaitLowNs = 0, m_poseWaitAtNs = 0;  // the PC's last report
+    int64_t m_poseWaitP10Ns = 0, m_poseWaitMedianNs = 0, m_poseWaitPeriodNs = 0;
+    bool m_poseWaitHasP10 = false;
 
     // Input state
     struct HandState {
@@ -636,6 +646,7 @@ class App {
     float m_debugPreLatchMs = 0;    // debug.rincast.prelatch_ms
     bool m_debugSlip = true;        // debug.rincast.slip
     bool m_debugPoseHold = true;    // debug.rincast.pose_hold
+    bool m_debugPoseDual = true;    // debug.rincast.pose_dual
     std::set<std::string> m_placed;  // windows that have been positioned at least once
     int64_t m_statsWindowStart = 0;
     uint32_t m_statsFrames = 0;

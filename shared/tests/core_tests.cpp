@@ -1358,6 +1358,29 @@ static void TestVideoReassemblyReorderAndLoss() {
         CHECK(s4.framesLost == 0);
     }
     CHECK(!r.Expire(NowNs(), 20'000'000LL));
+
+    // Reorder grace expires after 4 ms: a dropped older frame no longer blocks newer frames for
+    // an entire 90 Hz / 120 Hz display period, and flushed frames carry the flush timestamp.
+    done.clear();
+    const int64_t graceStartNs = NowNs();
+    sendFrag(7, 0);
+    sendFrag(8, 0);
+    sendFrag(8, 1);
+    CHECK(done.empty());
+    while (NowNs() - graceStartNs < 5'000'000LL) SleepMs(1);
+    sendFrag(9, 0);
+    sendFrag(9, 1);
+    CHECK(done.size() == 2);
+    if (done.size() == 2) {
+        CHECK(done[0].frameIndex == 8);
+        CHECK(done[1].frameIndex == 9);
+        CHECK(done[0].completeNs - done[0].firstFragmentNs >= 4'000'000LL);
+    }
+    {
+        const ReassemblyStats s5 = r.TakeStats();
+        CHECK(s5.framesLost == 1);
+        CHECK(s5.fragmentsLost == 1);
+    }
 }
 
 int main() {

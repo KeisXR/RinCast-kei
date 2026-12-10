@@ -285,7 +285,7 @@ void VrBridgeHost::ShiftVsync(int64_t shiftNs) {
     if (m_pendingSlipNs.load() > 0) return;
     const double s = std::clamp(double(shiftNs), -10e6, 10e6);
     // Proportional for the offset, gentle integral for real PC-vs-headset crystal drift
-    // (capped at +/-300 ppm = +/-0.3 ms/s so a one-time phase step or margin change cannot
+    // (capped at +/-150 ppm = +/-0.15 ms/s so a one-time phase step or margin change cannot
     // wind up the integrator and drive frames across a latch during slip blind windows).
     double prevShift = m_pendingShiftNs.load();
     double nextShift;
@@ -295,13 +295,14 @@ void VrBridgeHost::ShiftVsync(int64_t shiftNs) {
     double prev = m_driftNsPerS.load();
     double next;
     do {
-        next = std::clamp(prev + 0.04 * s, -300'000.0, 300'000.0);
+        next = std::clamp(prev + 0.005 * s, -150'000.0, 150'000.0);
     } while (!m_driftNsPerS.compare_exchange_weak(prev, next));
 }
 
 void VrBridgeHost::SlipVsync(int64_t slipNs) {
     if (slipNs <= 0) return;
     m_pendingShiftNs.store(0);
+    m_driftNsPerS.store(0.0);
     // A few frames at most: more than that waiting is no longer a matter of timing.
     double prev = m_pendingSlipNs.load();
     double next;

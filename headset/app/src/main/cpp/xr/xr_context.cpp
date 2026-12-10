@@ -801,25 +801,28 @@ float XrContext::RefreshRate() const {
 void XrContext::SetPerformanceLevels(bool highPerformance) {
     m_highPerformance = highPerformance;
     if (!HasExtension(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) || !m_running || !m_session) return;
-    const bool thermalThrottled = m_cpuThermalThrottled || m_gpuThermalThrottled;
-    const bool cpuHigh = highPerformance && !thermalThrottled && !m_rateLoweredBySystem;
-    const int level = cpuHigh ? 1 : 0;
+    const bool cpuHigh = highPerformance && !m_cpuThermalThrottled && !m_rateLoweredBySystem;
+    const bool gpuHigh = highPerformance && !m_gpuThermalThrottled && !m_rateLoweredBySystem;
+    const int level = (cpuHigh ? 1 : 0) | (gpuHigh ? 2 : 0);
     if (m_perfApplied == level) return;
     auto set = GetProc<PFN_xrPerfSettingsSetPerformanceLevelEXT>(m_instance, "xrPerfSettingsSetPerformanceLevelEXT");
     if (!set) return;
     const XrPerfSettingsLevelEXT cpuLevel =
         cpuHigh ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT : XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
+    // Raise the GPU clock floor during VR streaming unless a GPU thermal warning or runtime rate
+    // step-down is active, avoiding low-floor compositor/shader wake-up slowdowns.
+    const XrPerfSettingsLevelEXT gpuLevel =
+        gpuHigh ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT : XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
     const XrResult cpu = set(m_session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, cpuLevel);
-    // RinCast composites lightweight textured quads on the headset; keeping GPU at sustained_low
-    // saves thermal headroom so Meta does not step the display down to 72 Hz on long sessions.
-    const XrResult gpu = set(m_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT);
+    const XrResult gpu = set(m_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, gpuLevel);
     // Remembered even when refused, so a refusal isn't asked again every frame.
     m_perfApplied = level;
     if (XR_SUCCEEDED(cpu) && XR_SUCCEEDED(gpu))
-        RC_LOGI("Performance level: CPU sustained %s, GPU sustained low", cpuHigh ? "high" : "low");
+        RC_LOGI("Performance level: CPU sustained %s, GPU sustained %s", cpuHigh ? "high" : "low",
+                gpuHigh ? "high" : "low");
     else
-        RC_LOGW("Performance level: CPU sustained %s (CPU %s, GPU %s)", cpuHigh ? "high" : "low",
-                XrResultString(cpu), XrResultString(gpu));
+        RC_LOGW("Performance level: CPU sustained %s, GPU sustained %s (CPU %s, GPU %s)", cpuHigh ? "high" : "low",
+                gpuHigh ? "high" : "low", XrResultString(cpu), XrResultString(gpu));
 }
 
 void XrContext::RegisterWorkerThread(int32_t tid) {
