@@ -41,18 +41,6 @@ jobs:
           cmake --build build/headset-tests --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build/headset-tests -C Release --output-on-failure
-      - name: Upload Windows Release build
-        uses: actions/upload-artifact@v4
-        with:
-          name: RinCast-windows-release
-          path: |
-            build/pc/bin/Release/RinCast Streamer.exe
-            build/pc/bin/Release/RinCast Helper.exe
-            build/pc/bin/Release/rincast-audio-setup.exe
-            build/pc/bin/Release/ui/**
-            build/pc/bin/Release/driver/**
-          if-no-files-found: error
-          retention-days: 7
 
   audio-driver:
     name: Audio driver
@@ -101,14 +89,7 @@ jobs:
         working-directory: headset
         run: |
           chmod +x gradlew
-          ./gradlew assembleStandardProfile --console=plain
-      - name: Upload Android Release-optimized (profile) APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: RinCast-android-profile-apk
-          path: headset/app/build/outputs/apk/standard/profile/app-standard-profile.apk
-          if-no-files-found: error
-          retention-days: 7
+          ./gradlew assembleDebug --console=plain
 
   linux:
     name: Linux streamer (shared layer)
