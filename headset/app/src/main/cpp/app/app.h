@@ -269,6 +269,10 @@ class App {
     void UpdateTracking(const FrameState& frame);
     void UpdateBody(const FrameState& frame);
     void CreateVrSwapchain();
+    bool VrBackdropActive() const;
+    void SyncVrBackground();
+    float TargetVrBackdropBlurPx() const;
+    void UpdateVrBackdrop(float dt);
     void ReadMotion(const std::vector<uint8_t>& metadata);
     void GenerateFrame(const FrameState& frame);
     void ProcessNetwork();
@@ -469,6 +473,12 @@ class App {
     bool m_vrUpscaleSetting = false;  // the setting m_vrSwapchain was made for
     bool m_vrUpscaled = false;        // m_vrSwapchain is sized for the upscaler
     bool m_vrHasFrame = false;
+    bool m_vrKeptValid = false;       // m_scene holds the latest VR frame for backdrop redraws
+    float m_vrBackdropBlend = 0.f;    // 0 = full VR, 1 = blurred/dimmed desktop backdrop
+    float m_vrBackdropBlurSmooth = 0.f;
+    float m_vrDrawnBlurPx = -1.f;
+    float m_vrDrawnBrightness = -1.f;
+    bool m_vrDrawnBackdrop = false;
     float m_vrNoPicture = 0;  // seconds the PC has said "running" without a picture we could show
     rc::VrFrameMetadata m_vrMeta{};
     std::vector<int8_t> m_motionGrid;

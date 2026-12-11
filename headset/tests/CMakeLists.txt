@@ -64,6 +64,16 @@ if(MSVC)
 endif()
 add_test(NAME refresh-rate COMMAND refresh-rate-tests)
 
+# Desktop VR background: bitrate-density adaptive blur math and settings persistence.
+add_executable(vr-backdrop-tests vr_backdrop_tests.cpp ../app/src/main/cpp/app/settings.cpp)
+target_compile_features(vr-backdrop-tests PRIVATE cxx_std_20)
+target_include_directories(vr-backdrop-tests PRIVATE ../app/src/main/cpp ../../shared/include ../../third_party)
+target_compile_definitions(vr-backdrop-tests PRIVATE NOMINMAX)
+if(MSVC)
+  target_compile_options(vr-backdrop-tests PRIVATE /utf-8)
+endif()
+add_test(NAME vr-backdrop COMMAND vr-backdrop-tests)
+
 # Optional host test of the actual OpenXR mask lifecycle. GLES headers are needed
 # by xr_context.h, but no graphics libraries or headset are used by this test.
 set(RINCAST_GLES_HEADERS "" CACHE PATH "Directory containing EGL/, GLES2/, GLES3/ and KHR/ headers")

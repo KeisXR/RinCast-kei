@@ -40,6 +40,44 @@ float2 psUV10(V i) : SV_Target {
 }
 )";
 
+// Side-by-side stereo pre-encode low-pass blur + BT.709 limited-range YUV conversion.
+// Samples stay strictly within each eye's half (u < 0.5 vs u >= 0.5) so eye edges never bleed.
+static const char* kBlurShader = R"(
+Texture2D src : register(t0);
+SamplerState samp : register(s0);
+cbuffer BlurParams : register(b0) {
+    float4 params;  // 1/srcW, 1/srcH, radiusPx, 0
+};
+struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+static const float3 kY = float3(0.2126, 0.7152, 0.0722);
+static const float3 kU = float3(-0.1146, -0.3854, 0.5);
+static const float3 kV = float3(0.5, -0.4542, -0.0458);
+float3 SampleEye(float2 uv, float2 off, float minX, float maxX) {
+    float2 p = float2(clamp(uv.x + off.x, minX, maxX), saturate(uv.y + off.y));
+    return src.SampleLevel(samp, p, 0).rgb;
+}
+float3 SoftRgb(float2 uv) {
+    float eye = uv.x < 0.5 ? 0.0 : 0.5;
+    float minX = eye + params.x * 0.5;
+    float maxX = eye + 0.5 - params.x * 0.5;
+    float2 r = params.xy * params.z;
+    float2 rIn = r * 0.6;
+    float3 c = SampleEye(uv, float2(0.0, 0.0), minX, maxX) * 0.20;
+    c += (SampleEye(uv, float2(rIn.x, 0.0), minX, maxX) + SampleEye(uv, float2(-rIn.x, 0.0), minX, maxX) +
+          SampleEye(uv, float2(0.0, rIn.y), minX, maxX) + SampleEye(uv, float2(0.0, -rIn.y), minX, maxX)) * 0.12;
+    c += (SampleEye(uv, float2(r.x, r.y), minX, maxX) + SampleEye(uv, float2(-r.x, r.y), minX, maxX) +
+          SampleEye(uv, float2(r.x, -r.y), minX, maxX) + SampleEye(uv, float2(-r.x, -r.y), minX, maxX)) * 0.08;
+    return saturate(c);
+}
+float psY(V i) : SV_Target {
+    return dot(SoftRgb(i.uv), kY) * (219.0 / 255.0) + 16.0 / 255.0;
+}
+float2 psUV(V i) : SV_Target {
+    float3 rgb = SoftRgb(i.uv);
+    return float2(dot(rgb, kU), dot(rgb, kV)) * (224.0 / 255.0) + 128.0 / 255.0;
+}
+)";
+
 // Foveated: the same Y and UV as Foveator::Squeeze into an RGB frame and kShader from that,
 // in one pass from the game's frame. Squeezed() is Foveator's pixel shader (keep the two in
 // step), evaluated at a squeezed-frame position; saturate() stands for its 8-bit target's
@@ -51,7 +89,7 @@ Texture2D src : register(t0);
 SamplerState samp : register(s0);
 cbuffer Params : register(b0) {
     float4 start;    // left eye x, y, right eye x, y
-    float4 layout;   // F, density x, density y
+    float4 layout;   // F, density x, density y, optional pre-blur radius (px)
     float4 texel;    // 1 / full frame width, 1 / height, 1 / squeezed frame width, 1 / height
 };
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -73,16 +111,23 @@ float3 Squeezed(float2 e) {
     float ux = Unsqueeze(e.x * 2 - eye, a.x, layout.y);
     float uy = Unsqueeze(e.y, a.y, layout.z);
     // Stay inside this eye's half.
-    float2 uv = float2(clamp((ux + eye) * 0.5, eye * 0.5 + texel.x, eye * 0.5 + 0.5 - texel.x), uy);
-    // Taps a quarter of the covered stretch either side of the centre.
+    float minX = eye * 0.5 + texel.x;
+    float maxX = eye * 0.5 + 0.5 - texel.x;
+    float2 uv = float2(clamp((ux + eye) * 0.5, minX, maxX), uy);
+    // Taps a quarter of the covered stretch either side of the centre (or wider when pre-blurring).
     float2 o = float2(ux < a.x || ux >= a.x + layout.x ? 0.25 * texel.x / layout.y : 0,
                       uy < a.y || uy >= a.y + layout.x ? 0.25 * texel.y / layout.z : 0);
+    if (layout.w > 0.05) o = max(o, float2(layout.w * texel.x, layout.w * texel.y));
     float3 c;
     if (o.x == 0 && o.y == 0) {
         c = src.SampleLevel(samp, uv, 0).rgb;
     } else {
-        c = 0.25 * (src.SampleLevel(samp, uv + float2(-o.x, -o.y), 0).rgb + src.SampleLevel(samp, uv + float2(o.x, -o.y), 0).rgb +
-                    src.SampleLevel(samp, uv + float2(-o.x, o.y), 0).rgb + src.SampleLevel(samp, uv + float2(o.x, o.y), 0).rgb);
+        float2 p0 = float2(clamp(uv.x - o.x, minX, maxX), saturate(uv.y - o.y));
+        float2 p1 = float2(clamp(uv.x + o.x, minX, maxX), saturate(uv.y - o.y));
+        float2 p2 = float2(clamp(uv.x - o.x, minX, maxX), saturate(uv.y + o.y));
+        float2 p3 = float2(clamp(uv.x + o.x, minX, maxX), saturate(uv.y + o.y));
+        c = 0.25 * (src.SampleLevel(samp, p0, 0).rgb + src.SampleLevel(samp, p1, 0).rgb +
+                    src.SampleLevel(samp, p2, 0).rgb + src.SampleLevel(samp, p3, 0).rgb);
     }
     return saturate(c);
 }
@@ -115,6 +160,11 @@ struct FoveatedParams {
 };
 static_assert(sizeof(FoveatedParams) % 16 == 0, "constant buffers are whole 16-byte registers");
 
+struct BlurParams {
+    float params[4];
+};
+static_assert(sizeof(BlurParams) % 16 == 0, "constant buffers are whole 16-byte registers");
+
 }  // namespace
 
 bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool shared) {
@@ -122,6 +172,9 @@ bool ColorConverter::Init(ID3D11Device* device, UINT width, UINT height, bool te
         m_fovPsY.Reset();
         m_fovPsUV.Reset();
         m_fovParams.Reset();
+        m_blurPsY.Reset();
+        m_blurPsUV.Reset();
+        m_blurParams.Reset();
     }
     m_device = device;
     m_width = width;
@@ -222,6 +275,8 @@ bool ColorConverter::CacheInput(ID3D11Texture2D* rgb) {
     for (const auto& e : m_inputCache) {
         if (e.tex == rgb && e.srv) {
             m_activeSrv = e.srv.Get();
+            m_inputWidth = e.width;
+            m_inputHeight = e.height;
             return true;
         }
     }
@@ -240,7 +295,11 @@ bool ColorConverter::CacheInput(ID3D11Texture2D* rgb) {
     m_inputCacheNext = (m_inputCacheNext + 1) % std::size(m_inputCache);
     slot.tex = rgb;
     slot.srv = srv;
+    slot.width = desc.Width;
+    slot.height = desc.Height;
     m_activeSrv = srv.Get();
+    m_inputWidth = desc.Width;
+    m_inputHeight = desc.Height;
     return true;
 }
 
@@ -276,14 +335,43 @@ void ColorConverter::DrawPlanes(ID3D11DeviceContext* ctx, ID3D11PixelShader* psY
     ctx->PSSetShaderResources(0, 1, &nullSrv);
 }
 
-bool ColorConverter::Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb) {
+bool ColorConverter::Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb, float preBlurPx) {
     if (!CacheInput(rgb)) return false;
+    if (preBlurPx > 0.05f && m_inputWidth >= 4 && m_inputHeight >= 4) {
+        if (!m_blurParams) {
+            static ID3DBlob* const psY = CompileShader(kBlurShader, "psY", "ps_5_0").Detach();
+            static ID3DBlob* const psUV = CompileShader(kBlurShader, "psUV", "ps_5_0").Detach();
+            if (psY && psUV &&
+                SUCCEEDED(m_device->CreatePixelShader(psY->GetBufferPointer(), psY->GetBufferSize(), nullptr, &m_blurPsY)) &&
+                SUCCEEDED(m_device->CreatePixelShader(psUV->GetBufferPointer(), psUV->GetBufferSize(), nullptr, &m_blurPsUV))) {
+                D3D11_BUFFER_DESC bd{};
+                bd.ByteWidth = sizeof(BlurParams);
+                bd.Usage = D3D11_USAGE_DYNAMIC;
+                bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                m_device->CreateBuffer(&bd, nullptr, &m_blurParams);
+            }
+        }
+        if (m_blurParams && m_blurPsY && m_blurPsUV) {
+            BlurParams p{{1.f / float(m_inputWidth), 1.f / float(m_inputHeight), preBlurPx, 0.f}};
+            D3D11_MAPPED_SUBRESOURCE mapped;
+            if (SUCCEEDED(ctx->Map(m_blurParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                std::memcpy(mapped.pData, &p, sizeof(p));
+                ctx->Unmap(m_blurParams.Get(), 0);
+                ctx->PSSetConstantBuffers(0, 1, m_blurParams.GetAddressOf());
+                DrawPlanes(ctx, m_blurPsY.Get(), m_blurPsUV.Get());
+                ID3D11Buffer* nullBuffer = nullptr;
+                ctx->PSSetConstantBuffers(0, 1, &nullBuffer);
+                return true;
+            }
+        }
+    }
     DrawPlanes(ctx, m_psY.Get(), m_psUV.Get());
     return true;
 }
 
 bool ColorConverter::ConvertFoveated(ID3D11DeviceContext* ctx, ID3D11Texture2D* frame, uint32_t eyeWidth,
-                                     uint32_t eyeHeight, float fovea, const float foveaStart[2][2]) {
+                                     uint32_t eyeHeight, float fovea, const float foveaStart[2][2], float preBlurPx) {
     if (!eyeWidth || !eyeHeight || !(fovea > 0 && fovea < 1) || m_width < 2 || m_height < 2) return false;
     if (!m_fovParams) {
         // Compiled once for the process: every converter (one per YUV target and size) shares it.
@@ -314,6 +402,7 @@ bool ColorConverter::ConvertFoveated(ID3D11DeviceContext* ctx, ID3D11Texture2D* 
     p.layout[0] = F;
     p.layout[1] = (float(m_width / 2) / eyeWidth - F) / (1 - F);
     p.layout[2] = (float(m_height) / eyeHeight - F) / (1 - F);
+    p.layout[3] = preBlurPx > 0.05f ? preBlurPx : 0.f;
     p.texel[0] = 1.f / (eyeWidth * 2);
     p.texel[1] = 1.f / eyeHeight;
     p.texel[2] = 1.f / m_width;

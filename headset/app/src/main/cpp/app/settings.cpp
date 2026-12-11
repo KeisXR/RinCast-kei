@@ -88,6 +88,9 @@ json HeadsetSettings::ToJson() const {
             {"skyBrightness", skyBrightness},
             {"passthroughHands", passthroughHands},
             {"passthroughArms", passthroughArms},
+            {"desktopVrBackground", desktopVrBackground},
+            {"desktopVrBitrateMbps", desktopVrBitrateMbps},
+            {"desktopVrBlur", desktopVrBlur},
             {"language", language},
             {"vrQuality", vrQuality},
             {"vrScale", vrScale},
@@ -176,6 +179,11 @@ void HeadsetSettings::FromJson(const json& j) {
     get("skyBrightness", skyBrightness);
     get("passthroughHands", passthroughHands);
     get("passthroughArms", passthroughArms);
+    get("desktopVrBackground", desktopVrBackground);
+    get("desktopVrBitrateMbps", desktopVrBitrateMbps);
+    desktopVrBitrateMbps = rc::ClampVrBackdropBitrateMbps(desktopVrBitrateMbps);
+    get("desktopVrBlur", desktopVrBlur);
+    desktopVrBlur = rc::ClampVrBackdropBlurScale(desktopVrBlur);
     get("language", language);
     get("vrQuality", vrQuality);
     // Settings from before the resolution slider: the preset's scale.

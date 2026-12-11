@@ -304,8 +304,10 @@ void App::ApplyStreamSettings() {
     // A new rate gets its own chance before the PC is told the display is elsewhere.
     m_displayHzForPc = 0;
     m_displayOffSince = -1;
-    if (m_client.GetState() == StreamClient::State::Connected)
+    if (m_client.GetState() == StreamClient::State::Connected) {
         m_client.SendControl({{"type", rc::msg::kUpdateSettings}, {"settings", StreamSettingsForPc()}});
+        if (m_mode == Mode::Desktop) SyncVrBackground();
+    }
     for (auto& slot : m_companionSlots) {
         if (slot && slot->client.GetState() == StreamClient::State::Connected) {
             slot->client.SendControl(
@@ -507,6 +509,9 @@ void App::DisconnectNow() {
     m_monitorPost.clear();
     m_xr.DestroySwapchain(m_vrSwapchain);
     m_vrHasFrame = false;
+    m_vrKeptValid = false;
+    m_vrBackdropBlend = 0.f;
+    m_vrDrawnBackdrop = false;
     m_vrState = "idle";
     // A new connection starts from nothing: nothing was left behind to stay away from.
     m_vrLeftByUser = false;
@@ -715,8 +720,72 @@ void App::LaunchGame(const std::string& id) {
     EnterMode(Mode::LaunchingVr);
 }
 
+bool App::VrBackdropActive() const {
+    return m_mode == Mode::Desktop && m_settings.desktopVrBackground &&
+           m_vrState == "running" && m_vrHasFrame && m_vrSwapchain.handle != XR_NULL_HANDLE;
+}
+
+void App::SyncVrBackground() {
+    if (m_client.GetState() != StreamClient::State::Connected) return;
+    json msg = {{"type", rc::msg::kStopVr},
+                {"background", m_settings.desktopVrBackground},
+                {"bitrateMbps", rc::ClampVrBackdropBitrateMbps(m_settings.desktopVrBitrateMbps)},
+                {"fps", rc::kVrBackdropDefaultFps},
+                {"blur", rc::ClampVrBackdropBlurScale(m_settings.desktopVrBlur)}};
+    m_client.SendControl(msg);
+}
+
+float App::TargetVrBackdropBlurPx() const {
+    double bitrateKbps = double(rc::ClampVrBackdropBitrateMbps(m_settings.desktopVrBitrateMbps)) * 1000.0;
+    double fps = double(rc::kVrBackdropDefaultFps);
+    if (m_serverStats.contains("vr") && m_serverStats["vr"].is_object()) {
+        const auto& v = m_serverStats["vr"];
+        const double targetKbps = v.value("bitrateKbps", 0.0);
+        const double actualMbps = v.value("mbps", 0.0);
+        if (targetKbps > 0.0) {
+            bitrateKbps = actualMbps > 0.2 ? std::min(targetKbps, actualMbps * 1000.0) : targetKbps;
+        } else if (actualMbps > 0.2) {
+            bitrateKbps = actualMbps * 1000.0;
+        }
+        const double actualFps = v.value("fps", 0.0);
+        if (actualFps >= 5.0) fps = actualFps;
+    }
+    const uint32_t w = uint32_t(std::max(1, m_vrEyeWidth * 2));
+    const uint32_t h = uint32_t(std::max(1, m_vrEyeHeight));
+    const float blurAmt = rc::VrBackdropAutoBlur(bitrateKbps, w, h, fps, m_settings.desktopVrBlur);
+    return rc::VrBackdropHeadsetBlurPx(blurAmt);
+}
+
+void App::UpdateVrBackdrop(float dt) {
+    if (!VrBackdropActive()) {
+        m_vrBackdropBlend = 0.f;
+        m_vrDrawnBackdrop = false;
+        return;
+    }
+    const float targetBlur = TargetVrBackdropBlurPx();
+    if (m_vrBackdropBlend <= 0.001f && !m_vrDrawnBackdrop) m_vrBackdropBlurSmooth = targetBlur;
+    m_vrBackdropBlend = Damp(m_vrBackdropBlend, 1.f, 7.f, dt);
+    if (m_vrBackdropBlend > 0.995f) m_vrBackdropBlend = 1.f;
+    m_vrBackdropBlurSmooth = Damp(m_vrBackdropBlurSmooth, targetBlur, 3.5f, dt);
+    const float blurPx = m_vrBackdropBlurSmooth * m_vrBackdropBlend;
+    const float brightness = 1.f + (rc::VrBackdropBrightness(m_settings.skyBrightness) - 1.f) * m_vrBackdropBlend;
+    if (m_vrKeptValid && m_vrSwapchain.handle &&
+        (!m_vrDrawnBackdrop || std::fabs(blurPx - m_vrDrawnBlurPx) > 0.15f ||
+         std::fabs(brightness - m_vrDrawnBrightness) > 0.01f)) {
+        if (const GLuint fbo = m_xr.AcquireImage(m_vrSwapchain)) {
+            m_scene.DrawKeptBackdrop(fbo, m_vrSwapchain.width, m_vrSwapchain.height, blurPx, brightness);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            m_xr.ReleaseImage(m_vrSwapchain);
+            glFlush();
+            m_vrDrawnBackdrop = true;
+            m_vrDrawnBlurPx = blurPx;
+            m_vrDrawnBrightness = brightness;
+        }
+    }
+}
+
 void App::ExitVr(bool byUser) {
-    m_client.SendControl({{"type", rc::msg::kStopVr}});
+    SyncVrBackground();
     // A game that keeps running keeps reporting "running", and a stream restart reports
     // "waiting" and then "running" whenever it happens; none of that is a reason to pull
     // the user back in. When the user asks to leave, stay on the desktop until they ask to
@@ -1599,6 +1668,9 @@ void App::EnterMode(Mode m) {
             m_arrival = 0;
             // Wait for a new picture, not the one from when VR was left.
             m_vrHasFrame = false;
+            m_vrKeptValid = false;
+            m_vrBackdropBlend = 0.f;
+            m_vrDrawnBackdrop = false;
             m_motionMoves = false;
             m_vrNoPicture = 0;
             // The desktop isn't shown in VR: stop its streams and free their decoders before the
@@ -1636,6 +1708,8 @@ void App::EnterMode(Mode m) {
             ToggleWindow("launch", true);
             break;
         case Mode::Vr:
+            m_vrBackdropBlend = 0.f;
+            m_vrDrawnBackdrop = false;
             for (auto& w : m_windows.All()) w->visible = false;
             // The performance overlay stays if it's on: it's in a game that it's wanted most.
             if (m_settings.showStats) ToggleWindow("stats", true);
@@ -2321,7 +2395,18 @@ void App::HandleControl(const json& m) {
         // A new one also ends a deliberate leave: that app is gone.
         if (newVrApp) m_vrLeftByUser = false;
         // Never while one the user deliberately left is still running there.
-        if (newVrApp && !m_vrLeftByUser && m_mode == Mode::Desktop) EnterMode(Mode::LaunchingVr);
+        if (newVrApp && !m_vrLeftByUser && m_mode == Mode::Desktop) {
+            EnterMode(Mode::LaunchingVr);
+        } else if (m_mode == Mode::Desktop) {
+            if (m_vrState == "running") {
+                SyncVrBackground();
+            } else if (!vrActive) {
+                m_vrHasFrame = false;
+                m_vrKeptValid = false;
+                m_vrBackdropBlend = 0.f;
+                m_vrDrawnBackdrop = false;
+            }
+        }
     } else if (type == rc::msg::kGames) {
         m_gamesAnswered = true;
         std::vector<GameInfo> games;
@@ -2818,7 +2903,8 @@ void App::Frame() {
 
     // Environment / passthrough.
     const Environment env = EnvironmentFromKey(m_settings.environment);
-    m_xr.SetPassthrough(env == Environment::Passthrough && m_mode != Mode::Vr);
+    const bool vrBackdrop = VrBackdropActive();
+    m_xr.SetPassthrough(env == Environment::Passthrough && m_mode != Mode::Vr && !vrBackdrop);
     const bool passthroughHands = m_settings.passthroughHands && m_xr.PassthroughMaskSupported();
     m_hands.Update(m_input, frame.predictedDisplayTime,
                    m_mode != Mode::Vr || m_vrOverlay || passthroughHands);
@@ -2874,6 +2960,7 @@ void App::Frame() {
     }
     m_lateLatchNs = rc::NowNs();
     LatchVideo(frame, true);
+    UpdateVrBackdrop(dt);
     {
         const double lead = double(m_xr.ToMonotonicNs(frame.predictedDisplayTime) - m_lateLatchNs);
         if (lead > 0 && lead < 1e8) m_latchLeadNs = m_latchLeadNs > 0 ? m_latchLeadNs * 0.95 + lead * 0.05 : lead;
@@ -4029,6 +4116,8 @@ void App::LatchVideo(const FrameState& frame, bool late) {
         }
         const int64_t latchNs = rc::NowNs();
         if (slot == rc::kVrStreamId) {
+            const bool backdrop = m_mode == Mode::Desktop && m_settings.desktopVrBackground;
+            if (m_mode == Mode::Desktop && !backdrop) continue;
             m_vrLatchNs = latchNs;
             const bool haveMeta = info.metadata.size() >= sizeof(rc::VrFrameMetadata);
             if (haveMeta) std::memcpy(&m_vrMeta, info.metadata.data(), sizeof(m_vrMeta));
@@ -4041,19 +4130,44 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             if (m_settings.upscaling != m_vrUpscaleSetting && m_vrSwapchain.handle) CreateVrSwapchain();
             if (m_vrSwapchain.handle) {
                 if (const GLuint fbo = m_xr.AcquireImage(m_vrSwapchain)) {
-                    TimeVrDraw(true);
-                    // Generating a frame needs the last picture afterwards, too.
-                    const bool keep = m_settings.frameGeneration && m_scene.UpscalerReady();
-                    if (m_vrUpscaled || keep) {
-                        m_scene.KeepVideo(dec->Texture(), dec->Crop(), m_vrEyeWidth * 2, m_vrEyeHeight, foveation);
-                        if (m_vrUpscaled) m_scene.DrawKeptUpscaled(fbo, m_vrSwapchain.width, m_vrSwapchain.height);
-                        else m_scene.DrawKept(fbo, m_vrSwapchain.width, m_vrSwapchain.height);
+                    if (!backdrop) TimeVrDraw(true);
+                    if (backdrop) {
+                        if (m_scene.UpscalerReady()) {
+                            m_scene.KeepVideo(dec->Texture(), dec->Crop(), m_vrEyeWidth * 2, m_vrEyeHeight, foveation);
+                            m_vrKeptValid = true;
+                            const float targetBlur = TargetVrBackdropBlurPx();
+                            if (m_vrBackdropBlend <= 0.001f && !m_vrDrawnBackdrop) m_vrBackdropBlurSmooth = targetBlur;
+                            const float blurPx = m_vrBackdropBlurSmooth * m_vrBackdropBlend;
+                            const float brightness =
+                                1.f + (rc::VrBackdropBrightness(m_settings.skyBrightness) - 1.f) * m_vrBackdropBlend;
+                            m_scene.DrawKeptBackdrop(fbo, m_vrSwapchain.width, m_vrSwapchain.height, blurPx, brightness);
+                            m_vrDrawnBackdrop = true;
+                            m_vrDrawnBlurPx = blurPx;
+                            m_vrDrawnBrightness = brightness;
+                        } else {
+                            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                            m_scene.BlitExternal(dec->Texture(), m_vrSwapchain.width, m_vrSwapchain.height, dec->Crop(),
+                                                 0, 0, 1, 1, foveation);
+                            m_vrKeptValid = false;
+                            m_vrDrawnBackdrop = false;
+                        }
                     } else {
-                        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-                        m_scene.BlitExternal(dec->Texture(), m_vrSwapchain.width, m_vrSwapchain.height, dec->Crop(), 0,
-                                             0, 1, 1, foveation);
+                        // Generating a frame needs the last picture afterwards, too.
+                        const bool keep = m_settings.frameGeneration && m_scene.UpscalerReady();
+                        if (m_vrUpscaled || keep) {
+                            m_scene.KeepVideo(dec->Texture(), dec->Crop(), m_vrEyeWidth * 2, m_vrEyeHeight, foveation);
+                            m_vrKeptValid = true;
+                            if (m_vrUpscaled) m_scene.DrawKeptUpscaled(fbo, m_vrSwapchain.width, m_vrSwapchain.height);
+                            else m_scene.DrawKept(fbo, m_vrSwapchain.width, m_vrSwapchain.height);
+                        } else {
+                            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                            m_scene.BlitExternal(dec->Texture(), m_vrSwapchain.width, m_vrSwapchain.height, dec->Crop(),
+                                                 0, 0, 1, 1, foveation);
+                            m_vrKeptValid = false;
+                        }
+                        m_vrDrawnBackdrop = false;
                     }
-                    TimeVrDraw(false);
+                    if (!backdrop) TimeVrDraw(false);
                     m_xr.ReleaseImage(m_vrSwapchain);
                     // The GPU starts on the picture now, while the rest of the frame is put
                     // together, not when the frame is handed in.
@@ -4062,6 +4176,7 @@ void App::LatchVideo(const FrameState& frame, bool late) {
             }
             m_vrHasFrame = true;
             m_vrLatched = true;
+            if (backdrop) continue;
             ReadMotion(info.metadata);
             m_vrFrames++;
             // Latency feedback: the frame was rendered for `trackingTimestampNs` and will be
@@ -4140,7 +4255,8 @@ void App::LatchVideo(const FrameState& frame, bool late) {
                 m_latencyCount++;
             }
         }
-        m_statsFrames += slot == rc::kVrStreamId || m_mode != Mode::Vr ? 1 : 0;
+        const bool vrMode = m_mode == Mode::Vr || m_mode == Mode::LaunchingVr;
+        m_statsFrames += (slot == rc::kVrStreamId) == vrMode ? 1 : 0;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
@@ -4471,7 +4587,7 @@ void App::AddStages(const double (&ms)[kStageCount]) {
 
 void App::RenderEyes(const FrameState& frame, float dt) {
     const Environment env = EnvironmentFromKey(m_settings.environment);
-    const bool inVr = m_mode == Mode::Vr;
+    const bool inVr = m_mode == Mode::Vr || VrBackdropActive();
     m_sky.Prepare(inVr ? Environment::Passthrough : env, float(m_time));
     m_windows.SortForDrawing(frame.head.position);
     for (int eye = 0; eye < 2; eye++) {
@@ -4627,8 +4743,10 @@ void App::BuildLayers(const FrameState& frame) {
     m_layerSettings.reserve(32);
 
     // VR stream: the PC frame with the exact pose it was rendered for; the Quest
-    // compositor reprojects it to the current head pose.
-    if (m_mode == Mode::Vr && m_vrHasFrame && m_vrSwapchain.handle) {
+    // compositor reprojects it to the current head pose. Also shown behind desktop mode
+    // when desktopVrBackground is enabled while a VR session is running.
+    const bool showVrLayer = m_mode == Mode::Vr || VrBackdropActive();
+    if (showVrLayer && m_vrHasFrame && m_vrSwapchain.handle) {
         const Pose head{{m_vrMeta.renderPose.orientation[0], m_vrMeta.renderPose.orientation[1],
                          m_vrMeta.renderPose.orientation[2], m_vrMeta.renderPose.orientation[3]},
                         {m_vrMeta.renderPose.position[0], m_vrMeta.renderPose.position[1], m_vrMeta.renderPose.position[2]}};
@@ -4648,8 +4766,8 @@ void App::BuildLayers(const FrameState& frame) {
         m_vrLayer.space = m_xr.AppSpace();
         m_vrLayer.viewCount = 2;
         m_vrLayer.views = m_vrViews;
-        // Sharpening shows up compression artifacts, so only with bits to spare.
-        if (m_xr.LayerSettings() && m_stats.mbps >= 40) {
+        // Sharpening shows up compression artifacts, so only in active VR with bits to spare.
+        if (m_mode == Mode::Vr && m_xr.LayerSettings() && m_stats.mbps >= 40) {
             XrCompositionLayerSettingsFB s{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
             s.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB;
             m_layerSettings.push_back(s);

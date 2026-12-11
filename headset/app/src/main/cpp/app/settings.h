@@ -10,6 +10,7 @@
 #include "gfx/desktop_post.h"
 #include "keyboard/kb_config.h"
 #include "nlohmann/json.hpp"
+#include "rc/vr_backdrop.h"
 
 namespace rv {
 
@@ -45,6 +46,9 @@ struct HeadsetSettings {
     float skyBrightness = 1.0f;
     bool passthroughHands = false;      // camera imagery over the tracked hand silhouettes
     bool passthroughArms = false;       // extend the mask using body tracking (approximate outline)
+    bool desktopVrBackground = false;   // show running VR stream at low bitrate behind desktop mode
+    int desktopVrBitrateMbps = rc::kVrBackdropDefaultBitrateMbps;  // 4..30 Mbps
+    float desktopVrBlur = rc::kVrBackdropDefaultBlurScale;         // 0 (off) .. 1.5 (1 = auto from bitrate)
 
     // Interface
     std::string language = "auto";      // auto | en | zh-CN | de | es | fr | ja

@@ -17,6 +17,7 @@
 #include "../encode/encoder.h"
 #include "rc/platform.h"
 #include "rc/protocol.h"
+#include "rc/vr_backdrop.h"
 #include "video_sender.h"
 
 namespace rcs {
@@ -45,6 +46,16 @@ struct VrStreamConfig {
     float foveaSize = 0.45f;  // the full-detail share of each eye (Foveator)
 };
 
+// Low-bitrate background VR stream shown behind the headset's desktop mode.
+struct VrBackgroundConfig {
+    bool enabled = false;
+    uint32_t bitrateKbps = uint32_t(rc::kVrBackdropDefaultBitrateMbps) * 1000u;
+    float fps = rc::kVrBackdropDefaultFps;
+    float blurScale = rc::kVrBackdropDefaultBlurScale;
+};
+
+enum class VrStreamMode : uint8_t { Active = 0, Paused = 1, Background = 2 };
+
 class VrStream {
    public:
     // state: "waiting" (armed, no frames) / "running"; producer: steamvr/openxr
@@ -56,13 +67,60 @@ class VrStream {
     bool Start();
     void Stop();
     void RequestKeyframe() { m_sender.RequestKeyframe(); }
-    void SetMaxBitrate(uint32_t kbps) { m_sender.SetMaxBitrate(kbps); }
+    void SetMaxBitrate(uint32_t kbps) {
+        m_activeMaxKbps.store(kbps, std::memory_order_relaxed);
+        if (!InBackground()) m_sender.SetMaxBitrate(kbps);
+    }
     // The headset left the VR view: nothing is encoded or sent, but the game's frames still
     // count for Running(). Resuming starts with a keyframe.
     void SetPaused(bool paused) {
-        if (m_paused.exchange(paused) && !paused) m_sender.RequestKeyframe();
+        const uint32_t activeMax = m_activeMaxKbps.load(std::memory_order_relaxed);
+        if (paused) {
+            const VrStreamMode prev = m_mode.exchange(VrStreamMode::Paused);
+            if (prev == VrStreamMode::Background) {
+                m_sender.SetMaxBitrate(activeMax);
+                if (m_savedActiveTargetKbps) m_sender.RestoreTargetBitrate(m_savedActiveTargetKbps);
+            }
+        } else {
+            const VrStreamMode prev = m_mode.exchange(VrStreamMode::Active);
+            if (prev != VrStreamMode::Active) {
+                m_sender.SetMaxBitrate(activeMax);
+                if (prev == VrStreamMode::Background && m_savedActiveTargetKbps)
+                    m_sender.RestoreTargetBitrate(m_savedActiveTargetKbps);
+                m_sender.RequestKeyframe();
+            }
+        }
     }
-    bool Paused() const { return m_paused; }
+    // Streams VR at a capped low bitrate and reduced frame rate behind desktop mode.
+    void SetBackground(const VrBackgroundConfig& bg) {
+        if (!bg.enabled) {
+            SetPaused(true);
+            return;
+        }
+        VrBackgroundConfig clamped = bg;
+        const uint32_t minKbps = uint32_t(rc::kVrBackdropMinBitrateMbps) * 1000u;
+        const uint32_t maxKbps = uint32_t(rc::kVrBackdropMaxBitrateMbps) * 1000u;
+        clamped.bitrateKbps = std::clamp(bg.bitrateKbps, minKbps, maxKbps);
+        clamped.fps = rc::ClampVrBackdropFps(bg.fps);
+        clamped.blurScale = rc::ClampVrBackdropBlurScale(bg.blurScale);
+        {
+            std::lock_guard lock(m_bgMutex);
+            m_bgConfig = clamped;
+        }
+        const VrStreamMode prev = m_mode.exchange(VrStreamMode::Background);
+        if (prev == VrStreamMode::Active) m_savedActiveTargetKbps = m_sender.TargetBitrateKbps();
+        const uint32_t activeMax = m_activeMaxKbps.load(std::memory_order_relaxed);
+        const uint32_t cap = std::min(activeMax, clamped.bitrateKbps);
+        m_sender.SetMaxBitrate(cap);
+        m_sender.RestoreTargetBitrate(cap);
+        if (prev == VrStreamMode::Paused) m_sender.RequestKeyframe();
+    }
+    bool Paused() const { return m_mode.load(std::memory_order_relaxed) != VrStreamMode::Active; }
+    bool InBackground() const { return m_mode.load(std::memory_order_relaxed) == VrStreamMode::Background; }
+    VrBackgroundConfig BackgroundConfig() const {
+        std::lock_guard lock(m_bgMutex);
+        return m_bgConfig;
+    }
     void OnFeedback(const rc::VideoFeedbackPayload& fb) { m_sender.OnFeedback(fb); }
     // Where the eyes look, as the headset tracked it (foveated encoding).
     void SetGaze(const rc::GazePayload& gaze) {
@@ -87,7 +145,8 @@ class VrStream {
 #endif
         uint32_t width = 0, height = 0;  // encoded size
         uint32_t srcWidth = 0, srcHeight = 0;
-        bool halfRate = false;
+        float rateScale = 1.f;           // encoder bitrate multiplier when frames are decimated
+        bool background = false;         // low-bitrate desktop backdrop frame
         bool foveated = false;  // squeezed around the gaze (foveaStart)
         float foveaStart[2][2] = {};
         uint64_t frameIndex = 0;
@@ -151,7 +210,11 @@ class VrStream {
     int64_t m_flowSinceNs = 0;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_streaming{false};
-    std::atomic<bool> m_paused{false};
+    std::atomic<VrStreamMode> m_mode{VrStreamMode::Active};
+    mutable std::mutex m_bgMutex;
+    VrBackgroundConfig m_bgConfig{};
+    std::atomic<uint32_t> m_activeMaxKbps{150000};
+    std::atomic<uint32_t> m_savedActiveTargetKbps{0};
     std::mutex m_gazeMutex;
     rc::GazePayload m_gaze{};
     int64_t m_gazeNs = 0;

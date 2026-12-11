@@ -221,6 +221,10 @@ const Entry kEn[] = {
     {"kbd.reset", "Reset its size and place"},
 
     {"env.brightness", "Background brightness"},
+    {"env.vrBackground", "VR background on desktop"},
+    {"env.vrBackgroundHint", "Show your running VR game behind the desktop at a low bitrate, softened automatically to hide compression noise."},
+    {"env.vrBackgroundBitrate", "VR background bitrate"},
+    {"env.vrBackgroundBlur", "VR background blur"},
     {"env.passthroughHands", "Passthrough hands"},
     {"env.passthroughHandsHint", "See your real hands over the desktop and games. Experimental; edges may include some of the room."},
     {"env.passthroughArms", "Include arms"},
@@ -2416,6 +2420,10 @@ const Entry kJa[] = {
     {"kbd.reset", "サイズと場所をリセット"},
 
     {"env.brightness", "背景の明るさ"},
+    {"env.vrBackground", "デスクトップの背景に VR 画面を表示"},
+    {"env.vrBackgroundHint", "VR 実行中、低ビットレートで VR 画面を背景に表示します。ビットレートに応じて自動でブラーを調整します。"},
+    {"env.vrBackgroundBitrate", "VR 背景のビットレート"},
+    {"env.vrBackgroundBlur", "VR 背景のブラー"},
     {"env.space-violet", "バイオレット星雲"},
     {"env.space-blue", "ブルー星雲"},
     {"env.space-cyan", "シアン星雲"},

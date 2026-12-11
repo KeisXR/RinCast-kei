@@ -55,10 +55,14 @@ class SceneRenderer {
     // Whether the adjustments are applied (the driver built their shaders).
     bool DesktopPostReady() const { return m_desktopPostReady; }
     bool UpscalerReady() const { return m_upscalerReady; }
+    bool BackdropReady() const { return m_backdropReady; }
     // Keeps a width x height video frame as a normal texture, gamma-encoded, then draws it to dstFbo:
     void KeepVideo(GLuint texture, const float* crop, int width, int height, const VideoFoveation* foveation = nullptr);
     void DrawKept(GLuint dstFbo, int dstW, int dstH);
     void DrawKeptUpscaled(GLuint dstFbo, int dstW, int dstH);  // through Snapdragon Game Super Resolution
+    // Draws the kept VR frame softened and dimmed for the desktop background.
+    // blurPx: 0 (sharp) .. ~16+ (heavy frost); brightness: 0..1 dimming multiplier.
+    void DrawKeptBackdrop(GLuint dstFbo, int dstW, int dstH, float blurPx, float brightness);
     // With its contents moved along the motion field, for frame generation. scaleX, scaleY: a
     // full field value, as a part of the picture. fieldU, fieldV: picture to field coordinates.
     void DrawKeptMoved(GLuint dstFbo, int dstW, int dstH, float scaleX, float scaleY, float fieldU, float fieldV);
@@ -69,14 +73,17 @@ class SceneRenderer {
 
    private:
     Program m_panel2D, m_panelExt, m_beam, m_dot, m_blitExt, m_blit2D, m_blitExtGamma, m_gsr, m_kept, m_keptMoved,
-        m_blitExtDesktop;
+        m_blitExtDesktop, m_blurDown, m_blurPass, m_blurComposite;
     bool m_desktopPostReady = false;
+    bool m_backdropReady = false;
     GLuint m_motionTexture = 0;
     int m_motionWidth = 0, m_motionHeight = 0;
     bool m_upscalerReady = false;
     bool m_rawSrgbWrites = false;  // GL_EXT_sRGB_write_control: video goes into sRGB images as it is
     GLuint m_gsrTexture = 0, m_gsrFbo = 0;
     int m_gsrWidth = 0, m_gsrHeight = 0;
+    GLuint m_blurTex[2] = {0, 0}, m_blurFbo[2] = {0, 0};
+    int m_blurWidth = 0, m_blurHeight = 0;
     GLuint m_gridVao = 0, m_gridVbo = 0;
     int m_gridSegments = 48;
     Mat4 m_viewProj;
