@@ -371,7 +371,7 @@ void VrStream::Run() {
                 continue;
         }
         // Not before the encoder has room in the 1-deep pre-converted slot; excess frames wait in the bridge.
-        if (streaming && !m_paused) WaitForEncoder();
+        if (streaming && active) WaitForEncoder();
 
         const LONG64 latest = shared->latestReadySlot;
         if (latest < 0) continue;
