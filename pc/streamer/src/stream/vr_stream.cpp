@@ -159,7 +159,8 @@ VrStream::VrStream(rc::Connection* connection, VrBridgeHost* bridge, const VrStr
       m_bridge(bridge),
       m_config(config),
       m_sender(connection, rc::kVrStreamId, config.codec, config.bitrateKbps, config.fecPercent, config.adaptive),
-      m_onState(std::move(onState)) {
+      m_onState(std::move(onState)),
+      m_activeMaxKbps(config.bitrateKbps) {
     if (config.startBitrateKbps) m_sender.StartAt(config.startBitrateKbps);
 }
 
@@ -300,8 +301,9 @@ void VrStream::Run() {
     uint64_t lastFrameIndex = 0;
     LONG lastProducerPid = 0;
     int64_t lastFrameNs = 0;
+    int64_t lastBgEncodeNs = 0;
     bool streaming = false;
-    bool wasPaused = false;
+    bool wasInactive = false;
     rcvr::ProducerKind lastProducer = rcvr::ProducerKind::None;
     std::string lastApp;
     MotionEstimator motion;
@@ -318,6 +320,9 @@ void VrStream::Run() {
     uint32_t lastTexGen = m_bridge->TextureGeneration();
     while (m_running) {
         WaitForSingleObject(m_bridge->FrameEvent(), 50);
+        const VrStreamMode mode = m_mode.load(std::memory_order_relaxed);
+        const bool active = mode == VrStreamMode::Active;
+        const bool background = mode == VrStreamMode::Background;
         const int64_t now = rc::NowNs();
         // No picture: say every 10 s what the bridge looks like, so a log shows whether the
         // driver never sent a frame or frames arrive and get dropped here.
@@ -330,7 +335,7 @@ void VrStream::Run() {
                     shared->producerHeartbeatNs ? double(rcvr::QpcNowNs() - shared->producerHeartbeatNs) / 1e9 : -1.0,
                     convertersReady ? "ready" : "not created");
         }
-        if (streaming && !m_paused) LogFrameFlow(now);
+        if (streaming && active) LogFrameFlow(now);
 
         const rcvr::ProducerKind producer = m_bridge->ActiveProducer();
         const LONG producerPid = shared->producerPid;
@@ -366,7 +371,7 @@ void VrStream::Run() {
                 continue;
         }
         // Not before the encoder has room in the 1-deep pre-converted slot; excess frames wait in the bridge.
-        if (streaming && !m_paused) WaitForEncoder();
+        if (streaming && active) WaitForEncoder();
 
         const LONG64 latest = shared->latestReadySlot;
         if (latest < 0) continue;
@@ -376,14 +381,15 @@ void VrStream::Run() {
         if (fs.frameIndex <= lastFrameIndex && lastFrameIndex != 0) continue;
         if (InterlockedCompareExchange(&fs.state, rcvr::kSlotReading, rcvr::kSlotReady) != rcvr::kSlotReady) continue;
         // Frames the game finished that were replaced before this one was taken.
-        if (lastFrameIndex && !m_paused) {
+        if (lastFrameIndex && active) {
             const uint64_t given = fs.frameIndex - lastFrameIndex;
             m_flowGiven += uint32_t(given);
             m_flowReplacedBridge += uint32_t(given - 1);
         }
 
-        if (m_paused) {
-            wasPaused = true;
+        if (mode == VrStreamMode::Paused) {
+            wasInactive = true;
+            lastBgEncodeNs = 0;
             lastFrameIndex = fs.frameIndex;
             lastFrameNs = rc::NowNs();
             InterlockedExchange(&fs.state, rcvr::kSlotFree);
@@ -395,8 +401,27 @@ void VrStream::Run() {
             }
             continue;
         }
-        if (wasPaused) {
-            wasPaused = false;
+        VrBackgroundConfig bg{};
+        if (background) {
+            wasInactive = true;
+            bg = BackgroundConfig();
+            const int64_t intervalNs = int64_t(1e9 / double(bg.fps));
+            if (lastBgEncodeNs && now - lastBgEncodeNs < intervalNs) {
+                lastFrameIndex = fs.frameIndex;
+                lastFrameNs = now;
+                InterlockedExchange(&fs.state, rcvr::kSlotFree);
+                motion.Reset();
+                if (!streaming) {
+                    streaming = true;
+                    m_streaming = true;
+                    m_onState("running", ProducerName(producer), app);
+                }
+                continue;
+            }
+            lastBgEncodeNs = now;
+        } else if (wasInactive) {
+            wasInactive = false;
+            lastBgEncodeNs = 0;
             m_bridge->ResetPhase();
         }
 
@@ -446,24 +471,37 @@ void VrStream::Run() {
         }
         // On a narrow path a clean image at half the frames beats a smeared one at all of
         // them: the headset keeps reprojecting the last frame to the current head pose.
-        if (!m_config.adaptive) {
+        // Background mode already decimates to bg.fps and pre-blurs according to bit density.
+        float rateScale = 1.f;
+        float preBlurPx = 0.f;
+        if (background) {
             halfRate = false;
-        } else {
+            skipNext = false;
+            rateScale = std::clamp(m_config.fps / std::max(5.f, bg.fps), 1.f, 8.f);
             const uint32_t target = m_sender.TargetBitrateKbps();
-            const uint32_t maxKbps = m_sender.MaxBitrateKbps();
-            const double denom = double(encWidth) * encHeight * m_config.fps;
-            const double bitsPerPixel = denom > 0 ? target * 1000.0 / denom : 1.0;
-            const double maxBpp = denom > 0 && maxKbps > 0 ? maxKbps * 1000.0 / denom : 1.0;
-            const double exitBpp = std::min(kFullRateAboveBpp, maxBpp * 0.92);
-            const double enterBpp = std::min(kHalfRateBelowBpp, exitBpp * 0.85);
-            if (bitsPerPixel < enterBpp && target < maxKbps) halfRate = true;
-            else if (bitsPerPixel > exitBpp || (maxKbps > 0 && target >= maxKbps * 95 / 100)) halfRate = false;
-        }
-        skipNext = halfRate && !skipNext;
-        if (skipNext) {
-            lastFrameIndex = fs.frameIndex;
-            InterlockedExchange(&fs.state, rcvr::kSlotFree);
-            continue;
+            const float blurAmt = rc::VrBackdropAutoBlur(double(target), encWidth, encHeight, double(bg.fps), bg.blurScale);
+            preBlurPx = rc::VrBackdropPcPreBlurPx(blurAmt);
+        } else {
+            if (!m_config.adaptive) {
+                halfRate = false;
+            } else {
+                const uint32_t target = m_sender.TargetBitrateKbps();
+                const uint32_t maxKbps = m_sender.MaxBitrateKbps();
+                const double denom = double(encWidth) * encHeight * m_config.fps;
+                const double bitsPerPixel = denom > 0 ? target * 1000.0 / denom : 1.0;
+                const double maxBpp = denom > 0 && maxKbps > 0 ? maxKbps * 1000.0 / denom : 1.0;
+                const double exitBpp = std::min(kFullRateAboveBpp, maxBpp * 0.92);
+                const double enterBpp = std::min(kHalfRateBelowBpp, exitBpp * 0.85);
+                if (bitsPerPixel < enterBpp && target < maxKbps) halfRate = true;
+                else if (bitsPerPixel > exitBpp || (maxKbps > 0 && target >= maxKbps * 95 / 100)) halfRate = false;
+            }
+            skipNext = halfRate && !skipNext;
+            if (skipNext) {
+                lastFrameIndex = fs.frameIndex;
+                InterlockedExchange(&fs.state, rcvr::kSlotFree);
+                continue;
+            }
+            rateScale = halfRate ? 2.f : 1.f;
         }
         ComPtr<IDXGIKeyedMutex> mutex;
         tex->QueryInterface(IID_PPV_ARGS(&mutex));
@@ -515,8 +553,8 @@ void VrStream::Run() {
         // Foveated: squeezed and converted in one pass, no RGB copy of the squeezed frame between.
         const bool converted =
             converter && (foveated ? converter->ConvertFoveated(ctx.Get(), tex, srcWidth / 2, srcHeight, m_config.foveaSize,
-                                                                foveaStart)
-                                   : converter->Convert(ctx.Get(), tex));
+                                                                foveaStart, preBlurPx)
+                                   : converter->Convert(ctx.Get(), tex, preBlurPx));
         if (timingConv) {
             ctx->End(curTimer.end.Get());
             ctx->End(curTimer.disjoint.Get());
@@ -529,7 +567,9 @@ void VrStream::Run() {
             ctx4->Signal(m_convFence.Get(), convFenceVal);
         }
         bool motionValid = false;
-        if (converted && motionReady) {
+        if (background) {
+            motion.Reset();
+        } else if (converted && motionReady) {
             ComPtr<ID3D11ShaderResourceView>& view = motionViews[tex];
             if (!view) {
                 D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
@@ -567,7 +607,8 @@ void VrStream::Run() {
         job.height = encHeight;
         job.srcWidth = srcWidth;
         job.srcHeight = srcHeight;
-        job.halfRate = halfRate;
+        job.rateScale = rateScale;
+        job.background = background;
         job.foveated = foveated;
         std::memcpy(job.foveaStart, foveaStart, sizeof(foveaStart));
         job.frameIndex = slotCopy.frameIndex;
@@ -721,15 +762,18 @@ void VrStream::RunEncoder() {
             }
         }
 
-        // The encoder budgets bitrate / fps per frame, so half the frames need twice the rate.
+        // The encoder budgets bitrate / fps per frame, so decimated frames scale up proportionally
+        // so the real wire bitrate matches target while each frame keeps full quality budget.
         const uint32_t target = m_sender.TargetBitrateKbps();
-        const uint32_t encoderKbps = job.halfRate ? target * 2 : target;
+        const uint32_t maxEncKbps = std::max(m_config.bitrateKbps, 500000u) * 2u;
+        const uint32_t encoderKbps =
+            uint32_t(std::clamp<double>(double(target) * double(job.rateScale), 1000.0, double(maxEncKbps)));
         if (encoderKbps != appliedKbps) {
             encoder->SetBitrate(encoderKbps);
             appliedKbps = encoderKbps;
             m_flowBitrateChanges++;
         }
-        if (m_config.foveated && !job.foveated) encoder->SetFoveation(job.fovTan);
+        if (!job.background && m_config.foveated && !job.foveated) encoder->SetFoveation(job.fovTan);
         const bool keyframe = m_sender.BeginFrame(*encoder);
         if (keyframe) m_flowKeyframes++;
         // Wait for colour conversion to retire on GPU before starting AMF/VCN so 3D-queue wait is

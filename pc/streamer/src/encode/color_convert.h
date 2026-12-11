@@ -30,13 +30,15 @@ class ColorConverter {
     // cross-device shareable target (NT handle, or legacy KMT handle fallback) exposed via SharedHandle().
     bool Init(ID3D11Device* device, UINT width, UINT height, bool tenBit, bool shared = false);
     // Converts `rgb` (any size; scaled to fit) into the YUV target.
-    bool Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb);
+    // preBlurPx > 0 applies a gentle eye-clamped low-pass blur before YUV conversion
+    // (used for low-bitrate background VR to suppress high-frequency blocking artifacts).
+    bool Convert(ID3D11DeviceContext* ctx, ID3D11Texture2D* rgb, float preBlurPx = 0.f);
     // Foveated encoding (see Foveator, whose squeeze this is): `frame` holds both eyes side by
     // side at eyeWidth x eyeHeight each; the YUV target (Init's size) is the squeezed frame.
     // One pass straight from the game's frame to YUV, without the squeezed RGB copy in between.
     // foveaStart: per eye, where the full-density square starts (x, y from the top, 0..1).
     bool ConvertFoveated(ID3D11DeviceContext* ctx, ID3D11Texture2D* frame, uint32_t eyeWidth, uint32_t eyeHeight,
-                         float fovea, const float foveaStart[2][2]);
+                         float fovea, const float foveaStart[2][2], float preBlurPx = 0.f);
     ID3D11Texture2D* Output() const { return m_yuv.Get(); }
     std::shared_ptr<SharedTextureHandle> SharedHandle() const { return m_sharedHandle; }
     DXGI_FORMAT Format() const { return m_tenBit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12; }
@@ -63,13 +65,19 @@ class ColorConverter {
     ComPtr<ID3D11PixelShader> m_fovPsY;
     ComPtr<ID3D11PixelShader> m_fovPsUV;
     ComPtr<ID3D11Buffer> m_fovParams;
+    // Low-pass pre-blur conversion for low-bitrate background VR, created on first use.
+    ComPtr<ID3D11PixelShader> m_blurPsY;
+    ComPtr<ID3D11PixelShader> m_blurPsUV;
+    ComPtr<ID3D11Buffer> m_blurParams;
     struct InputCacheEntry {
         ID3D11Texture2D* tex = nullptr;
         ComPtr<ID3D11ShaderResourceView> srv;
+        UINT width = 0, height = 0;
     };
     InputCacheEntry m_inputCache[4];
     size_t m_inputCacheNext = 0;
     ID3D11ShaderResourceView* m_activeSrv = nullptr;
+    UINT m_inputWidth = 0, m_inputHeight = 0;
     UINT m_width = 0, m_height = 0;
     bool m_tenBit = false;
 };

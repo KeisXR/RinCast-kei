@@ -975,6 +975,26 @@ bool PageEnvironment(Ui& ui, const Rect& body) {
             }
         }
     }
+    changed |= CheckRow(ui, c, "vr-background", Tr("env.vrBackground"), s.desktopVrBackground,
+                        Tr("env.vrBackgroundHint"));
+    if (s.desktopVrBackground) {
+        float mbps = float(s.desktopVrBitrateMbps);
+        if (BarRow(ui, c, "vr-bg-bitrate", Tr("env.vrBackgroundBitrate"), mbps,
+                   float(rc::kVrBackdropMinBitrateMbps), float(rc::kVrBackdropMaxBitrateMbps), 2.f,
+                   std::to_string(s.desktopVrBitrateMbps) + " Mbps", true,
+                   float(rc::kVrBackdropDefaultBitrateMbps))) {
+            s.desktopVrBitrateMbps = rc::ClampVrBackdropBitrateMbps(int(std::lround(mbps)));
+            changed = true;
+        }
+        float blur = s.desktopVrBlur;
+        const std::string blurLabel = s.desktopVrBlur < 0.01f ? Tr("kbd.off") : Percent(s.desktopVrBlur);
+        if (BarRow(ui, c, "vr-bg-blur", Tr("env.vrBackgroundBlur"), blur,
+                   rc::kVrBackdropMinBlurScale, rc::kVrBackdropMaxBlurScale, 0.1f, blurLabel, true,
+                   rc::kVrBackdropDefaultBlurScale)) {
+            s.desktopVrBlur = rc::ClampVrBackdropBlurScale(std::round(blur * 10.f) / 10.f);
+            changed = true;
+        }
+    }
     float b = s.skyBrightness;
     if (BarRow(ui, c, "brightness", Tr("env.brightness"), b, 0.3f, 1.6f, 0.05f, Percent(s.skyBrightness), true, 1.f)) {
         s.skyBrightness = b;
