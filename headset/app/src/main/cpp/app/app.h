@@ -272,7 +272,8 @@ class App {
     bool VrBackdropActive() const;
     void SyncVrBackground();
     float TargetVrBackdropBlurPx() const;
-    void UpdateVrBackdrop(float dt);
+    void StepVrBackdrop(float dt);
+    void UpdateVrBackdrop();
     void ReadMotion(const std::vector<uint8_t>& metadata);
     void GenerateFrame(const FrameState& frame);
     void ProcessNetwork();
