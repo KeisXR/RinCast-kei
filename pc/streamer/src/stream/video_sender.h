@@ -54,6 +54,7 @@ class VideoSender {
     uint32_t TargetBitrateKbps() const { return m_targetKbps.load(); }
     uint32_t MaxBitrateKbps() const { return m_maxKbps.load(); }
     void SetMaxBitrate(uint32_t kbps);
+    void RestoreTargetBitrate(uint32_t kbps);
     // Spread each frame over time instead of sending it in one burst. Internet/VPN paths
     // and desktop streams pace at 1.5x the bitrate; VR on a LAN path (Wi-Fi) only
     // micro-paces at a high rate, so a frame leaves in ~1-2.5 ms instead of most of a

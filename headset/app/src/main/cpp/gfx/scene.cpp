@@ -1,5 +1,6 @@
 #include "scene.h"
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -342,6 +343,68 @@ out vec4 oColor;
 void main() { oColor = texture(uTex, vUv); }
 )";
 
+// Quarter-resolution Dual-Kawase downsample of a side-by-side stereo VR frame.
+// Clamps every tap inside its eye half (u < 0.5 vs u >= 0.5) so eye edges never bleed.
+static const char* kBlurDownFs = R"(
+uniform sampler2D uTex;
+uniform vec2 uTexel;
+in vec2 vUv;
+out vec4 oColor;
+vec3 Tap(vec2 uv, vec2 off, float minX, float maxX) {
+    vec2 p = vec2(clamp(uv.x + off.x, minX, maxX), clamp(uv.y + off.y, 0.0, 1.0));
+    return texture(uTex, p).rgb;
+}
+void main() {
+    float eye = vUv.x < 0.5 ? 0.0 : 0.5;
+    float minX = eye + uTexel.x * 0.5;
+    float maxX = eye + 0.5 - uTexel.x * 0.5;
+    vec3 c = Tap(vUv, vec2(0.0), minX, maxX) * 0.5;
+    c += Tap(vUv, vec2(-uTexel.x, -uTexel.y), minX, maxX) * 0.125;
+    c += Tap(vUv, vec2( uTexel.x, -uTexel.y), minX, maxX) * 0.125;
+    c += Tap(vUv, vec2(-uTexel.x,  uTexel.y), minX, maxX) * 0.125;
+    c += Tap(vUv, vec2( uTexel.x,  uTexel.y), minX, maxX) * 0.125;
+    oColor = vec4(c, 1.0);
+}
+)";
+
+// Separable 9-tap (5 bilinear fetch) Gaussian pass, clamped within each eye half.
+static const char* kBlurPassFs = R"(
+uniform sampler2D uTex;
+uniform vec2 uStep;   // (dx, 0) for horizontal, (0, dy) for vertical
+uniform float uPadX;  // half texel in x
+in vec2 vUv;
+out vec4 oColor;
+vec3 Tap(vec2 uv, vec2 off, float minX, float maxX) {
+    vec2 p = vec2(clamp(uv.x + off.x, minX, maxX), clamp(uv.y + off.y, 0.0, 1.0));
+    return texture(uTex, p).rgb;
+}
+void main() {
+    float eye = vUv.x < 0.5 ? 0.0 : 0.5;
+    float minX = eye + uPadX;
+    float maxX = eye + 0.5 - uPadX;
+    vec3 c = Tap(vUv, vec2(0.0), minX, maxX) * 0.22702703;
+    c += (Tap(vUv, uStep * 1.38461538, minX, maxX) + Tap(vUv, -uStep * 1.38461538, minX, maxX)) * 0.31621622;
+    c += (Tap(vUv, uStep * 3.23076923, minX, maxX) + Tap(vUv, -uStep * 3.23076923, minX, maxX)) * 0.07027027;
+    oColor = vec4(c, 1.0);
+}
+)";
+
+// Blends the sharp kept frame with the blurred pyramid according to blur amount, then dims for desktop legibility.
+static const char* kBlurCompositeFs = R"(
+uniform sampler2D uSharp;
+uniform sampler2D uBlur;
+uniform float uBlurMix;
+uniform float uBrightness;
+in vec2 vUv;
+out vec4 oColor;
+void main() {
+    vec3 sharp = texture(uSharp, vUv).rgb;
+    vec3 g = uBlurMix > 0.001 ? mix(sharp, texture(uBlur, vUv).rgb, uBlurMix) : sharp;
+    g = clamp(g * uBrightness, 0.0, 1.0);
+    oColor = vec4(ToLayer(g), 1.0);
+}
+)";
+
 static std::string WithExt(const char* fs, const char* post) {
     return std::string("#extension GL_OES_EGL_image_external_essl3 : require\n") + kPanelFsCommon + kExtVideoFs + post + fs;
 }
@@ -374,6 +437,10 @@ bool SceneRenderer::Init() {
     ok &= m_blitExt.Build(kBlitVs, blitExt.c_str(), "blitExt");
     const std::string blitDesktop = ext + toLayer + kExtVideoFs + kDesktopPostFs + kBlitExtDesktopFs;
     m_desktopPostReady = m_blitExtDesktop.Build(kBlitVs, blitDesktop.c_str(), "blitExtDesktop") && m_desktopPostReady;
+    m_backdropReady = m_upscalerReady &&
+                      m_blurDown.Build(kBlitVs, kBlurDownFs, "blurDown") &&
+                      m_blurPass.Build(kBlitVs, kBlurPassFs, "blurPass") &&
+                      m_blurComposite.Build(kBlitVs, (toLayer + kBlurCompositeFs).c_str(), "blurComposite");
     ok &= m_blit2D.Build(kBlitVs, kBlit2DFs, "blit2d");
 
     // Grid: (segments + 1) x 2 vertices as a triangle strip.
@@ -601,6 +668,99 @@ void SceneRenderer::DrawKept(GLuint dstFbo, int dstW, int dstH) {
     glUniform1i(m_kept.Uniform("uTex"), 0);
     glBindVertexArray(EmptyVao());
     glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+void SceneRenderer::DrawKeptBackdrop(GLuint dstFbo, int dstW, int dstH, float blurPx, float brightness) {
+    if (!m_gsrTexture || m_gsrWidth <= 0 || m_gsrHeight <= 0) return;
+    if (!m_backdropReady) {
+        DrawKept(dstFbo, dstW, dstH);
+        return;
+    }
+    const float clampedBlur = std::clamp(blurPx, 0.f, 24.f);
+    const float clampedBright = std::clamp(brightness, 0.05f, 1.5f);
+    const float t = std::clamp(clampedBlur / 2.5f, 0.f, 1.f);
+    const float blurMix = t * t * (3.f - 2.f * t);
+
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glBindVertexArray(EmptyVao());
+
+    if (blurMix > 0.001f) {
+        const int bw = std::max(64, (m_gsrWidth / 4) & ~1);
+        const int bh = std::max(64, m_gsrHeight / 4);
+        if (bw != m_blurWidth || bh != m_blurHeight) {
+            for (int i = 0; i < 2; i++) {
+                if (m_blurFbo[i]) glDeleteFramebuffers(1, &m_blurFbo[i]);
+                if (m_blurTex[i]) glDeleteTextures(1, &m_blurTex[i]);
+                glGenTextures(1, &m_blurTex[i]);
+                glBindTexture(GL_TEXTURE_2D, m_blurTex[i]);
+                glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, bw, bh);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glGenFramebuffers(1, &m_blurFbo[i]);
+                glBindFramebuffer(GL_FRAMEBUFFER, m_blurFbo[i]);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_blurTex[i], 0);
+            }
+            m_blurWidth = bw;
+            m_blurHeight = bh;
+        }
+
+        // Pass 1: 1/4-res Dual-Kawase downsample into blurFbo[0].
+        glBindFramebuffer(GL_FRAMEBUFFER, m_blurFbo[0]);
+        glViewport(0, 0, m_blurWidth, m_blurHeight);
+        DiscardTarget();
+        m_blurDown.Use();
+        glUniform4f(m_blurDown.Uniform("uRect"), 0, 0, 1, 1);
+        glUniform2f(m_blurDown.Uniform("uTexel"), 1.f / float(m_gsrWidth), 1.f / float(m_gsrHeight));
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, m_gsrTexture);
+        glUniform1i(m_blurDown.Uniform("uTex"), 0);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        // Pass 2..N: separable Gaussian H+V on the 1/4-res pyramid (2 iterations for heavy blur).
+        const int passes = clampedBlur > 8.f ? 2 : 1;
+        const float stepScale = std::clamp(clampedBlur / (4.f * float(passes)), 0.35f, 3.0f);
+        const float padX = 0.5f / float(m_blurWidth);
+        m_blurPass.Use();
+        glUniform4f(m_blurPass.Uniform("uRect"), 0, 0, 1, 1);
+        glUniform1f(m_blurPass.Uniform("uPadX"), padX);
+        glUniform1i(m_blurPass.Uniform("uTex"), 0);
+        for (int p = 0; p < passes; p++) {
+            const float s = stepScale * (p == 0 ? 1.f : 1.35f);
+            // Horizontal: blurTex[0] -> blurFbo[1]
+            glBindFramebuffer(GL_FRAMEBUFFER, m_blurFbo[1]);
+            DiscardTarget();
+            glUniform2f(m_blurPass.Uniform("uStep"), s / float(m_blurWidth), 0.f);
+            glBindTexture(GL_TEXTURE_2D, m_blurTex[0]);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            // Vertical: blurTex[1] -> blurFbo[0]
+            glBindFramebuffer(GL_FRAMEBUFFER, m_blurFbo[0]);
+            DiscardTarget();
+            glUniform2f(m_blurPass.Uniform("uStep"), 0.f, s / float(m_blurHeight));
+            glBindTexture(GL_TEXTURE_2D, m_blurTex[1]);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+    }
+
+    // Composite into the VR projection swapchain with dimming and sRGB handling.
+    glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
+    glViewport(0, 0, dstW, dstH);
+    DiscardTarget();
+    RawSrgbWrites raw(m_rawSrgbWrites);
+    m_blurComposite.Use();
+    glUniform4f(m_blurComposite.Uniform("uRect"), 0, 0, 1, 1);
+    glUniform1f(m_blurComposite.Uniform("uBlurMix"), blurMix);
+    glUniform1f(m_blurComposite.Uniform("uBrightness"), clampedBright);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m_gsrTexture);
+    glUniform1i(m_blurComposite.Uniform("uSharp"), 0);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, m_blurTex[0] ? m_blurTex[0] : m_gsrTexture);
+    glUniform1i(m_blurComposite.Uniform("uBlur"), 1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glActiveTexture(GL_TEXTURE0);
 }
 
 void SceneRenderer::DrawKeptMoved(GLuint dstFbo, int dstW, int dstH, float scaleX, float scaleY, float fieldU, float fieldV) {

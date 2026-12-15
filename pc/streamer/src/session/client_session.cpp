@@ -558,8 +558,19 @@ void ClientSession::HandleMessage(const json& m) {
     }
     if (type == rc::msg::kStartVr) return StartVr();
     if (type == rc::msg::kStopVr) {
-        // The headset left the VR view. The game keeps running, so don't end the stream.
-        if (m_vr) m_vr->SetPaused(true);
+        // The headset left the VR view. The game keeps running, so either pause the stream
+        // or keep sending it at a low bitrate/fps for the desktop VR background.
+        VrBackgroundConfig bg;
+        bg.enabled = m.value("background", false);
+        bg.bitrateKbps =
+            uint32_t(rc::ClampVrBackdropBitrateMbps(m.value("bitrateMbps", rc::kVrBackdropDefaultBitrateMbps))) * 1000u;
+        bg.fps = rc::ClampVrBackdropFps(m.value("fps", rc::kVrBackdropDefaultFps));
+        bg.blurScale = rc::ClampVrBackdropBlurScale(m.value("blur", rc::kVrBackdropDefaultBlurScale));
+        std::lock_guard lock(m_mutex);
+        if (m_vr) {
+            if (bg.enabled) m_vr->SetBackground(bg);
+            else m_vr->SetPaused(true);
+        }
         return;
     }
     if (type == rc::msg::kRecenter) {
@@ -862,6 +873,7 @@ void ClientSession::SendServerInfo() {
         {"vrBitrateMbps", s.vrBitrateMbps},
         {"vrPhaseSlip", true},  // "slipNs" in vr.phase is understood
         {"vrPoseDual", true},   // safety + JIT poses with kTrackPoseBackup supported
+        {"vrBackdrop", true},   // "background" in vr.stop is understood
         {"encoder",
          {{"backend", caps.backend}, {"h264", caps.h264}, {"hevc", caps.hevc}, {"av1", caps.av1},
           {"hevc10", caps.hevc10}, {"av110", caps.av110}}},
@@ -1273,13 +1285,27 @@ void ClientSession::FollowSteamVrResolution() {
     RestartVr();
 }
 
-// A new VR stream with the current settings. One the headset had paused (it is on the
-// desktop) stays paused: restarting is no reason to start sending VR video again.
+// A new VR stream with the current settings. One the headset had paused or placed into
+// desktop background mode keeps that mode after the restart.
 void ClientSession::RestartVr() {
-    const bool paused = m_vr && m_vr->Paused();
+    bool inBackground = false;
+    bool paused = false;
+    VrBackgroundConfig bg{};
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_vr) {
+            inBackground = m_vr->InBackground();
+            paused = m_vr->Paused();
+            if (inBackground) bg = m_vr->BackgroundConfig();
+        }
+    }
     StopVr();
     StartVr();
-    if (paused && m_vr) m_vr->SetPaused(true);
+    std::lock_guard lock(m_mutex);
+    if (m_vr) {
+        if (inBackground) m_vr->SetBackground(bg);
+        else if (paused) m_vr->SetPaused(true);
+    }
 }
 
 void ClientSession::StopVr() {

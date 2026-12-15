@@ -37,6 +37,11 @@ void VideoSender::SetMaxBitrate(uint32_t kbps) {
     }
 }
 
+void VideoSender::RestoreTargetBitrate(uint32_t kbps) {
+    const uint32_t maxKbps = m_maxKbps.load(std::memory_order_relaxed);
+    if (kbps > 0) m_targetKbps.store(std::min(kbps, maxKbps), std::memory_order_relaxed);
+}
+
 void VideoSender::Send(const EncodedFrame& frame, const void* metadata, uint16_t metadataSize, uint8_t extraFlags,
                        double encodeMs, bool lossAnswer) {
     uint8_t flags = extraFlags;

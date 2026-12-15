@@ -13,7 +13,8 @@ VrStream::VrStream(rc::Connection* connection, VrBridgeHost* bridge, const VrStr
       m_bridge(bridge),
       m_config(config),
       m_sender(connection, rc::kVrStreamId, config.codec, config.bitrateKbps, config.fecPercent, config.adaptive),
-      m_onState(std::move(onState)) {
+      m_onState(std::move(onState)),
+      m_activeMaxKbps(config.bitrateKbps) {
     if (config.startBitrateKbps) m_sender.StartAt(config.startBitrateKbps);
 }
 
