@@ -69,7 +69,7 @@ void main() {
     // UI textures are y-up (rendered via FBO): flip v.
     vec4 c = texture(uTex, vec2(vUv.x, 1.0 - vUv.y));
     // Clears what's behind by the canvas's coverage (blended with ZERO, ONE_MINUS_SRC_ALPHA).
-    if (uHole == 2) { if (c.a < 0.02) discard; oColor = vec4(0.0, 0.0, 0.0, c.a); return; }
+    if (uHole == 2) { float a = c.a * uOpacity; if (a < 0.02) discard; oColor = vec4(0.0, 0.0, 0.0, a); return; }
     oColor = vec4(c.rgb * uBrightness, c.a) * uOpacity * m;
     // Clear parts (around the canvas's rounded card) mustn't hide what's behind them.
     if (oColor.a < 0.02) discard;
@@ -487,7 +487,7 @@ void SceneRenderer::Panel(const PanelDraw& p) {
     // doesn't hide what's drawn after it.
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
-    glDepthMask(p.opacity >= 0.98f || p.holePunch ? GL_TRUE : GL_FALSE);
+    glDepthMask(p.opacity >= 0.98f || (p.holePunch && !p.holeFromAlpha) ? GL_TRUE : GL_FALSE);
     glBindVertexArray(m_gridVao);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, (m_gridSegments + 1) * 2);
     glBindVertexArray(0);

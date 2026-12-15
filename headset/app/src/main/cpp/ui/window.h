@@ -42,6 +42,9 @@ struct Window {
     std::string grabRedirectId;  // optional window id to grab instead when gripped (e.g. dock-popup -> dock)
     bool layerBacked = false;    // content shown by a compositor layer (hole punched)
     bool canvasLayer = false;    // UI drawn by the app into a compositor layer of its own, not the eye images
+    bool chromeLayerBacked = false;   // chrome pill shown by a compositor quad layer (hole punched)
+    bool chromeLayerCurrent = false;  // its chrome compositor layer already shows chromeRt, fully faded in
+    bool chromeRedrawn = false;       // chromeRt was redrawn this frame
     bool removed = false;        // Remove() was called; freed at the next Update()
     // A window that does its own pointing (the keyboard): it gets both hands every frame, so one
     // can hold Shift while the other types, and says what each part of its canvas is. None lets
@@ -139,6 +142,7 @@ class WindowManager {
     std::vector<ChromeButton> ChromeButtons(const Window& w) const;
     ChromePillLayout ComputeChromeLayout(const Window& w) const;
     HitZone ChromeZoneAt(const Window& w, float u) const;
+    bool HasVisibleChrome(const Window& w) const;
 
     // Magnetic screen-to-screen cluster management & animations.
     bool IsLinked(const Window& w) const;
@@ -248,7 +252,6 @@ class WindowManager {
     // With controllers the grip moves any window from anywhere on it, so the center handle bar is hidden
     // on all non-twoHands windows; tracked hands have no grip and keep the handle bar.
     bool ReducedChrome(const Window& w) const { return m_controllers && !w.twoHands; }
-    bool HasVisibleChrome(const Window& w) const;
 
     UiRenderer* m_r = nullptr;
     SceneRenderer* m_scene = nullptr;
