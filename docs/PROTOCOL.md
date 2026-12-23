@@ -121,6 +121,7 @@ keyframe.
 - `vr.start`, `vr.stop`, `vr.launchSteamVR` and `vr.recenter`
 - `games.list`, `games.launch` and `games.image`
 - `input.mouseButton`, `input.mouseWheel`, `input.key`, `input.text` and `input.gamepad`
+  - The virtual keyboard sends letters, digits and common punctuation as `input.key` events. The focused application controls IME composition. For layout-dependent ASCII punctuation, `input.text` can include `"asKey": true`. Windows resolves the symbol using the foreground keyboard layout when possible. Unsupported mappings and older streamers fall back to the literal `text`. Composed text and emoji use literal input.
 - `vr.phase`: twice a second in VR, `shiftNs`, how far the PC should move its frame timing (+ = later) so frames are decoded just before the headset's late latch, with a margin sized from how much their arrival varies. The streamer moves the driver's vsync grid (`vsyncEpochNs` in the shared memory) by half of it and learns the drift between the two clocks from the rest.
 - `stats.client`: once a second, fps, latency, decode time and `latencyStages`, the latency split into the stages a frame passes through, in ms (`uplink`, `game`, `encoderWait`, `encode` for VR, `capture` for desktop, then `downlink`, `decode`, `nextFrame` (decoded until the headset's late latch picks it up) and `compositor` (from there until it's lit)). PC timestamps from the frame metadata are moved onto the headset's clock with the offset measured by the pings; `uplink` is half the round trip.
 

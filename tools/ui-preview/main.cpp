@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
         WindowManager wm;
         wm.Init(&renderer, nullptr);
         App app;
-        app.kb.Init(assets, {[](uint16_t, bool) {}, [](const std::string&) {}, [] {}, [] {}, [] {}});
+        app.kb.Init(assets, {[](uint16_t, bool) {}, [](const std::string&, bool) {}, [] {}, [] {}, [] {}});
         if (s.window == std::string("keyboard")) {
             s.setup(app);
             const kb::State st = app.kb.PreviewState();

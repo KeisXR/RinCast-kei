@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <cmath>
+#include <cwctype>
 #include <mutex>
 #include <set>
 
@@ -25,6 +26,15 @@ bool IsExtended(unsigned short vk) {
             return true;
     }
     return false;
+}
+
+INPUT KeyInput(WORD vk, bool down, HKL layout) {
+    INPUT in{};
+    in.type = INPUT_KEYBOARD;
+    in.ki.wVk = vk;
+    in.ki.wScan = WORD(MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, layout) & 0xFF);
+    in.ki.dwFlags = (down ? 0 : KEYEVENTF_KEYUP) | (IsExtended(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
+    return in;
 }
 
 // Through RinCast Helper when it runs (it also reaches administrator windows), else directly.
@@ -113,11 +123,7 @@ void Key(unsigned short vk, bool down) {
             return;
         }
     }
-    INPUT in{};
-    in.type = INPUT_KEYBOARD;
-    in.ki.wVk = vk;
-    in.ki.wScan = WORD(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) & 0xFF);
-    in.ki.dwFlags = (down ? 0 : KEYEVENTF_KEYUP) | (IsExtended(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
+    INPUT in = KeyInput(vk, down, GetKeyboardLayout(0));
     {
         std::lock_guard lock(g_mutex);
         if (down)
@@ -126,6 +132,26 @@ void Key(unsigned short vk, bool down) {
             g_keysDown.erase(vk);
     }
     Send(&in, 1);
+}
+
+bool TapSymbol(wchar_t symbol) {
+    if (symbol < L'!' || symbol > L'~' || !std::iswpunct(symbol)) return false;
+    const HWND window = GetForegroundWindow();
+    if (!window) return false;
+    const HKL layout = GetKeyboardLayout(GetWindowThreadProcessId(window, nullptr));
+    const SHORT mapping = VkKeyScanExW(symbol, layout);
+    // Never synthesize Ctrl/Alt shortcuts for a character. Fall back to literal text.
+    if (mapping == -1 || HIBYTE(mapping) > 1) return false;
+    const WORD vk = LOBYTE(mapping);
+    const bool shift = HIBYTE(mapping) == 1;
+    INPUT inputs[4]{};
+    UINT count = 0;
+    if (shift) inputs[count++] = KeyInput(VK_SHIFT, true, layout);
+    inputs[count++] = KeyInput(vk, true, layout);
+    inputs[count++] = KeyInput(vk, false, layout);
+    if (shift) inputs[count++] = KeyInput(VK_SHIFT, false, layout);
+    Send(inputs, count);
+    return true;
 }
 
 void Text(const std::wstring& text) {

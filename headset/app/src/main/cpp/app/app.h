@@ -199,7 +199,7 @@ class App {
     // Presses the keys in order and lets them go in reverse: modifiers first, e.g. {VK_CONTROL, 'C'}.
     void SendKeyChord(std::initializer_list<uint16_t> vks) { SendKeyChord(vks.begin(), vks.size()); }
     void SendKeyChord(const uint16_t* vks, size_t count);
-    void SendText(const std::string& text);
+    void SendText(const std::string& text, bool asKey);
     void PostNotice(const std::string& text, const std::string& level = "info", const std::string& action = {});
     void DismissNotice();
     void RunAction(const std::string& action);

@@ -7,8 +7,7 @@
 // What it types goes to the PC as key presses and text.
 //
 // Not ported: voice typing, Chinese (its input methods need their dictionaries), Japanese kanji
-// conversion (kana are typed as they are; with Config::pcIme the romaji keys go to the PC as key
-// presses instead, for its own IME to convert), Steam's emoticons and the Steam Controller.
+// conversion (the PC's IME handles romaji), Steam's emoticons and the Steam Controller.
 #pragma once
 
 #include <functional>
@@ -39,7 +38,7 @@ class Keyboard {
    public:
     struct Output {
         std::function<void(uint16_t vk, bool down)> key;
-        std::function<void(const std::string&)> text;
+        std::function<void(const std::string&, bool asKey)> text;
         std::function<void()> hide;
         std::function<void()> recenter;
         std::function<void()> saved;  // Config changed
@@ -67,10 +66,9 @@ class Keyboard {
     void ResetPlace();
     // Routes top-bar undo/cut/copy/paste/select-all to Cmd (VK_WIN) on macOS instead of Ctrl.
     void SetMacMode(bool mac) { m_macMode = mac; }
-    // Focused host changed: re-assert IME state before the next romaji keystroke.
-    void OnFocusChanged() { m_pcImeOn = false; }
 
    private:
+    friend struct KeyboardInputTest;
     struct Item {
         Key k;
         float x0, y0, x1, y1;
@@ -142,12 +140,9 @@ class Keyboard {
     void Combo(std::initializer_list<uint16_t> keys);
     void TypeText(const std::string& s);
     void ReplaceTyped(size_t n, const std::string& text);
-    bool TapChar(const std::string& c);
-    void PcImeOff();
+    void TypeChar(const std::string& c, bool mods = false);
 
-    // ---- Japanese romaji, Korean and Vietnamese
-    std::pair<size_t, std::string> RomajiFeed(const std::string& c);
-    std::pair<size_t, std::string> RomajiFlush();
+    // ---- Korean and Vietnamese
     bool ComposePress(const Key& k);
     std::string Compose() const;
 
@@ -214,10 +209,6 @@ class Keyboard {
     bool m_macMode = false;
     float m_now = 0;
 
-    // romaji, Korean, Vietnamese
-    std::string m_romajiBuf;
-    bool m_pcImeOn = false;   // we switched the PC's IME on (Config::pcIme)
-    float m_pcImeT = -10;     // when a key last went to it
     std::vector<std::string> m_units;  // Korean jamo / Vietnamese letters of the word being composed
     std::string m_composed;            // what's on screen for them
 
