@@ -18,12 +18,11 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
 
 ### Added
 
-- Japanese romaji typing can go through the PC's IME: **Convert with the PC's IME** under
-  Desktop > Keyboard (shown when the keyboard's language is 日本語 ローマ字). The keys are
-  sent as key presses rather than as finished kana, so the PC's Japanese input composes
-  them and converts to kanji with Space and Enter as on a real keyboard. The keyboard
-  switches the PC's IME on while typing and off again for another language. Off by default.
-  Not tested on a headset yet.
+- English and Japanese romaji keyboards follow the focused PC application's IME.
+  For example, typing `ka` gives か in hiragana mode with romaji input and `ka` with
+  the IME off. Use Space to convert and Enter to confirm. RinCast no longer changes
+  the IME state or requires a separate setting. Kana, flick input and emoji still
+  send literal characters.
 - RinCast Helper, an optional service that lets the headset control windows that run as
   administrator, such as Task Manager and installers. Off by default; turn it on in RinCast
   Streamer under Headsets. It runs as LocalSystem, so while it's on any program running as you

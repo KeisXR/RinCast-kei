@@ -231,8 +231,6 @@ bool Data::Load(const Assets& assets) {
         m_dakuten = ReadMap(d["dakuten"]);
         m_small = ReadMap(d["small"]);
         m_flickMod = ReadMap(d["flick_mod"]);
-        m_romaji = ReadMap(d["romaji"]);
-        m_jaPunct = ReadMap(d["ja_punct"]);
         m_koShift = ReadMap(d["ko_shift"]);
         m_romajiHint = ReadMap(d["romaji_hint"]);
         m_types = ReadMap(d["types"]);

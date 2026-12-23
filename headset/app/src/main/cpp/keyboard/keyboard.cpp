@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "kb_input.h"
 #include "nlohmann/json.hpp"
 #include "platform/assets.h"
 #include "rc/platform.h"
@@ -19,7 +20,6 @@ enum : uint16_t {
     VK_UP = 0x26, VK_RIGHT = 0x27, VK_DOWN = 0x28, VK_PRTSC = 0x2C, VK_INS = 0x2D, VK_DEL = 0x2E, VK_WIN = 0x5B,
     VK_F1 = 0x70, VK_SCRLK = 0x91, VK_MUTE = 0xAD, VK_VOLDOWN = 0xAE, VK_VOLUP = 0xAF, VK_NEXT = 0xB0, VK_PREV = 0xB1,
     VK_PLAY = 0xB3,
-    VK_IME_ON = 0x16, VK_IME_OFF = 0x1A, VK_COMMA = 0xBC, VK_MINUS = 0xBD, VK_PERIOD = 0xBE,
 };
 
 uint16_t Named(const std::string& a) {
@@ -83,7 +83,6 @@ void Keyboard::ConfChanged() {
     m_st.panel = m_conf.panel;
     m_st.etone = m_conf.tone;
     m_layoutKey.clear();
-    if (!m_conf.pcIme || !d.Language(m_st.lang).romaji) PcImeOff();
     m_clicks.SetOpen(m_visible && m_conf.sound != "off");
 }
 
@@ -884,13 +883,13 @@ void Keyboard::Timers(float now) {
                 std::string alt = HeldVariant(k, r->text);
                 if (alt.empty()) alt = r->text;
                 if (r->first) {
-                    TypeText(alt);
+                    TypeChar(alt);
                     Sound(false);
                     m_lastPress = now;
                     if (m_st.shift && !ShiftHeld()) m_st.shift = false;
                 } else if (alt != r->text) {
                     Tap(VK_BACK, false, false);
-                    TypeText(alt);
+                    TypeChar(alt);
                     Sound(false);
                 } else {
                     repeated = false;
@@ -899,7 +898,7 @@ void Keyboard::Timers(float now) {
                 r = nullptr;
             } else if (!r->text.empty()) {
                 Sound(false);
-                TypeText(r->text);
+                TypeChar(r->text);
                 if (r->first) {  // a swipe-typing letter: its first one now, repeats after a moment
                     r->first = false;
                     r->next = now + 0.3f;
@@ -993,7 +992,7 @@ std::string Keyboard::HeldVariant(const Key& k, const std::string& typed) const 
 
 std::string Keyboard::RepeatText(const Key& k) const {
     const Lang& lang = Data::Get().Language(m_st.lang);
-    if (m_st.ctrl || m_st.altm || lang.romaji || !lang.ime.empty()) return "";  // (a held key presses again instead)
+    if (m_st.ctrl || m_st.altm || m_st.meta || lang.romaji || !lang.ime.empty()) return "";  // (a held key presses again instead)
     return CharFor(k);
 }
 
@@ -1064,40 +1063,28 @@ void Keyboard::Combo(std::initializer_list<uint16_t> keys) {
 }
 
 void Keyboard::TypeText(const std::string& s) {
-    if (!s.empty()) m_out.text(s);
+    if (!s.empty()) m_out.text(s, false);
+}
+
+// Let the focused application handle keystrokes, including IME composition.
+// CharFor already applied Shift/Caps. Shortcuts use the actual modifier state.
+void Keyboard::TypeChar(const std::string& c, bool mods) {
+    if (c.empty()) return;
+    const auto key = CharacterKey(c);
+    if (!key.vk) {
+        m_out.text(c, key.layoutDependent);
+    } else if (mods) {
+        Tap(key.vk, true, true);
+    } else if (key.shift) {
+        Combo({VK_SHIFT, key.vk});
+    } else {
+        Combo({key.vk});
+    }
 }
 
 void Keyboard::ReplaceTyped(size_t n, const std::string& text) {
     for (size_t i = 0; i < n; i++) Tap(VK_BACK, false, false);
     TypeText(text);
-}
-
-// A character as the key that types it, for the PC's IME (Config::pcIme). Text sent as text
-// reaches the app as finished characters, past the IME, so it never gets to convert it; a key
-// press goes through it. Only the keys that sit in the same place on a Japanese and a US PC
-// keyboard: letters, digits and . , - (the IME makes them 。 、 ー). False for anything else.
-//
-// The IME is switched on first (Windows' IME-on key, which does nothing where it's on already),
-// again after a pause in typing: Windows keeps it on or off per window, and the pointer may
-// have clicked into another one since.
-bool Keyboard::TapChar(const std::string& c) {
-    if (c.size() != 1) return false;
-    const unsigned char ch = static_cast<unsigned char>(c[0]);
-    const uint16_t vk = isalnum(ch) ? uint16_t(toupper(ch)) : ch == '.' ? VK_PERIOD : ch == ',' ? VK_COMMA : ch == '-' ? VK_MINUS : 0;
-    if (!vk) return false;
-    if (!m_pcImeOn || m_now - m_pcImeT > 1.0f) Combo({VK_IME_ON});
-    m_pcImeOn = true;
-    m_pcImeT = m_now;
-    if (isupper(ch)) Combo({VK_SHIFT, vk});
-    else Combo({vk});
-    return true;
-}
-
-// Another language, or the setting turned off: the PC's IME goes back off, if we turned it on.
-void Keyboard::PcImeOff() {
-    if (!m_pcImeOn) return;
-    m_pcImeOn = false;
-    Combo({VK_IME_OFF});
 }
 
 void Keyboard::Press(const Key& k, bool quiet) {
@@ -1139,23 +1126,7 @@ void Keyboard::Press(const Key& k, bool quiet) {
     if (k.ch || k.sym || k.ins) {
         const std::string c = CharFor(k);
         if (k.ch && m_st.alt >= 0) m_st.alt = -1;  // an accent was picked: back to plain letters
-        if (lang.romaji && !mods && m_conf.pcIme) {  // the PC's IME makes the kana and the kanji
-            if (!TapChar(c)) TypeText(d.JaPunct(c));
-        } else if (lang.romaji && !mods) {
-            if (k.ch && c.size() == 1 && c[0] >= 'a' && c[0] <= 'z') {
-                TypeText(c);
-                auto [n, kana] = RomajiFeed(c);
-                if (n) ReplaceTyped(n, kana);
-            } else {
-                auto [n, kana] = RomajiFlush();
-                if (n) ReplaceTyped(n, kana);
-                TypeText(d.JaPunct(c));
-            }
-        } else if (mods && c.size() == 1 && isalnum(static_cast<unsigned char>(c[0]))) {
-            Tap(uint16_t(toupper(static_cast<unsigned char>(c[0]))), true, true);  // Ctrl + letter: a shortcut
-        } else {
-            TypeText(c);
-        }
+        TypeChar(c, mods);
         m_lastChar = Length(c) == 1 ? c : "";
         // a word or sentence just ended right here: a swiped word next gets a space first
         m_afterLetter = Length(c) == 1 && (d.IsAlpha(c) || d.IsDigit(c) || std::string(".,!?;:)").find(c) != std::string::npos);
@@ -1168,16 +1139,6 @@ void Keyboard::Press(const Key& k, bool quiet) {
         }
     } else {
         const std::string& a = k.act;
-        if (lang.romaji) {
-            if (a == "back") {
-                if (!m_romajiBuf.empty()) m_romajiBuf.pop_back();
-            } else if (a == "space" || a == "enter" || a == "tab") {
-                auto [n, kana] = RomajiFlush();
-                if (n) ReplaceTyped(n, kana);
-            } else {
-                m_romajiBuf.clear();
-            }
-        }
         if (const uint16_t vk = Named(a)) {
             m_afterLetter = false;
             Tap(vk, true, a != "space");
@@ -1226,10 +1187,8 @@ void Keyboard::Press(const Key& k, bool quiet) {
             m_st.lang = a.substr(5);
             m_st.page = "abc";
             m_st.alt = -1;
-            m_romajiBuf.clear();
             m_units.clear();
             m_composed.clear();
-            if (!d.Language(m_st.lang).romaji) PcImeOff();
             Save();
         } else if (StartsWith(a, "lgroup:")) {
             m_st.lgroup = a.substr(7);
@@ -1300,71 +1259,6 @@ void Keyboard::Press(const Key& k, bool quiet) {
         if (!m_st.locks.count("alt-mod")) m_st.altm = false;
         if (!m_st.locks.count("super")) m_st.meta = false;
     }
-}
-
-// ---------------------------------------------------------------------------------------
-// Japanese typed in English letters (languages.Romaji)
-// ---------------------------------------------------------------------------------------
-
-std::pair<size_t, std::string> Keyboard::RomajiFeed(const std::string& c) {
-    const auto& kana = Data::Get().Romaji();
-    static std::set<std::string> prefixes;
-    if (prefixes.empty()) {
-        for (const auto& [k, v] : kana)
-            for (size_t i = 1; i <= k.size(); i++) prefixes.insert(k.substr(0, i));
-        prefixes.insert("tc");
-    }
-    m_romajiBuf += char(tolower(static_cast<unsigned char>(c[0])));
-    const size_t onScreen = m_romajiBuf.size();
-    std::string out;
-    while (!m_romajiBuf.empty()) {
-        const std::string b = m_romajiBuf;
-        bool longer = false;
-        for (const auto& [k, v] : kana) longer = longer || (k != b && k.rfind(b, 0) == 0);
-        const auto vowel = [](char x) { return std::string("aiueo").find(x) != std::string::npos; };
-        if (kana.count(b) && !longer) {
-            out += kana.at(b);
-            m_romajiBuf.clear();
-        } else if ((b.size() >= 2 && b[0] == b[1] && std::string("aiueon").find(b[0]) == std::string::npos && isalpha(b[0])) ||
-                   b.rfind("tch", 0) == 0) {
-            out += "っ";  // double consonant: small tsu
-            m_romajiBuf = b.substr(1);
-        } else if (b.rfind("nn", 0) == 0) {  // nn: ん (a lone nn waits)
-            if (b.size() == 2) break;
-            if (b[2] == '\'') {
-                out += "ん";
-                m_romajiBuf = b.substr(3);
-                continue;
-            }
-            const bool v = vowel(b[2]) || b[2] == 'y';
-            out += "ん";
-            m_romajiBuf = v ? b.substr(1) : b.substr(2);
-        } else if (b[0] == 'n' && b.size() >= 2 && !vowel(b[1]) && b[1] != 'y' && b[1] != '\'') {  // n + consonant: ん
-            out += "ん";
-            m_romajiBuf = b.substr(1);
-        } else if (prefixes.count(b)) {
-            if (kana.count(b) && b.size() == 1) {  // a lone vowel never starts anything longer
-                out += kana.at(b);
-                m_romajiBuf.clear();
-            }
-            break;  // wait for more letters
-        } else {  // no kana starts like this: the first letter stays as typed
-            out += b[0];
-            m_romajiBuf = b.substr(1);
-        }
-    }
-    if (out.empty()) return {0, ""};
-    return {onScreen, out + m_romajiBuf};
-}
-
-std::pair<size_t, std::string> Keyboard::RomajiFlush() {
-    if (m_romajiBuf == "n" || m_romajiBuf == "nn") {
-        const size_t n = m_romajiBuf.size();
-        m_romajiBuf.clear();
-        return {n, "ん"};
-    }
-    m_romajiBuf.clear();
-    return {0, ""};
 }
 
 // ---------------------------------------------------------------------------------------

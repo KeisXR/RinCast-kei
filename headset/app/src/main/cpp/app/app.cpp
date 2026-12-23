@@ -197,7 +197,7 @@ void App::Init() {
     m_keyboard.Conf() = m_settings.keyboard;
     kb::Keyboard::Output kbOut;
     kbOut.key = [this](uint16_t vk, bool down) { SendKey(vk, down); };
-    kbOut.text = [this](const std::string& t) { SendText(t); };
+    kbOut.text = [this](const std::string& t, bool asKey) { SendText(t, asKey); };
     kbOut.hide = [this] { ToggleWindow("keyboard", false); };
     kbOut.recenter = [this] {  // back to its spot in front of you, level again
         if (Window* w = m_windows.Find("keyboard")) {
@@ -1110,10 +1110,10 @@ void App::SetMicMuted(bool muted) {
     m_mic.SetMuted(muted);
 }
 
-void App::SendText(const std::string& text) {
+void App::SendText(const std::string& text, bool asKey) {
     StreamClient* c = HostClient(m_focusedHost);
     if (!c || c->GetState() != StreamClient::State::Connected) c = &m_client;
-    c->SendControl({{"type", rc::msg::kText}, {"text", text}});
+    c->SendControl({{"type", rc::msg::kText}, {"text", text}, {"asKey", asKey}});
 }
 
 void App::PostNotice(const std::string& text, const std::string& level, const std::string& action) {
@@ -1328,7 +1328,6 @@ void App::SetFocusedHost(int hostIndex) {
     if (m_focusedHost == hostIndex) return;
     m_focusedHost = hostIndex;
     m_keyboard.SetMacMode(FocusedHostOs() == HostOs::MacOS);
-    m_keyboard.OnFocusChanged();
 }
 
 void App::CycleFocusedHost() {

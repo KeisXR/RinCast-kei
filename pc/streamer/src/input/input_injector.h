@@ -17,6 +17,10 @@ void MouseButton(int button, bool down);
 void MouseWheel(float dx, float dy);
 // Windows virtual key code. Extended keys (arrows, etc.) are detected automatically.
 void Key(unsigned short vk, bool down);
+#ifdef _WIN32
+// Try a single printable symbol using the foreground window's keyboard layout.
+bool TapSymbol(wchar_t symbol);
+#endif
 void Text(const std::wstring& text);
 // Releases every button/key we may have left pressed (on disconnect).
 void ReleaseAll();

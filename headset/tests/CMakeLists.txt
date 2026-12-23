@@ -78,6 +78,18 @@ add_test(NAME vr-backdrop COMMAND vr-backdrop-tests)
 # by xr_context.h, but no graphics libraries or headset are used by this test.
 set(RINCAST_GLES_HEADERS "" CACHE PATH "Directory containing EGL/, GLES2/, GLES3/ and KHR/ headers")
 if(RINCAST_GLES_HEADERS)
+  add_executable(keyboard-input-tests keyboard_input_tests.cpp
+    ../app/src/main/cpp/keyboard/keyboard.cpp ../app/src/main/cpp/keyboard/kb_layout.cpp
+    ../app/src/main/cpp/keyboard/kb_swipe.cpp)
+  target_compile_features(keyboard-input-tests PRIVATE cxx_std_20)
+  target_include_directories(keyboard-input-tests PRIVATE
+    ${RINCAST_GLES_HEADERS} ../app/src/main/cpp ../../shared/include ../../third_party)
+  target_compile_definitions(keyboard-input-tests PRIVATE NOMINMAX)
+  if(MSVC)
+    target_compile_options(keyboard-input-tests PRIVATE /utf-8)
+  endif()
+  add_test(NAME keyboard-input COMMAND keyboard-input-tests)
+  set_tests_properties(keyboard-input PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../app/src/main/assets")
   add_executable(passthrough-runtime-tests passthrough_runtime_tests.cpp ../app/src/main/cpp/xr/passthrough_mask.cpp)
   target_compile_features(passthrough-runtime-tests PRIVATE cxx_std_20)
   target_include_directories(passthrough-runtime-tests PRIVATE

@@ -243,7 +243,11 @@ void ClientSession::OnControl(const std::string& text) {
         return;
     }
     if (type == rc::msg::kText) {
-        input::Text(Widen(m.value("text", "")));
+        const auto text = Widen(m.value("text", ""));
+#ifdef _WIN32
+        if (text.size() == 1 && m.value("asKey", false) && input::TapSymbol(text[0])) return;
+#endif
+        input::Text(text);
         return;
     }
     std::lock_guard lock(m_queueMutex);

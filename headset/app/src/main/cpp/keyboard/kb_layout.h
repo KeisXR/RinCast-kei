@@ -111,11 +111,6 @@ class Data {
     std::string Dakuten(const std::string& c) const { return Find(m_dakuten, c); }
     std::string Small(const std::string& c) const { return Find(m_small, c); }
     std::string FlickMod(const std::string& c) const { return Find(m_flickMod, c); }
-    const std::map<std::string, std::string>& Romaji() const { return m_romaji; }
-    std::string JaPunct(const std::string& c) const {
-        const std::string s = Find(m_jaPunct, c);
-        return s.empty() ? c : s;
-    }
     std::string RomajiHint(const std::string& c) const { return Find(m_romajiHint, c); }
     std::string FnName(const std::string& act) const { return Find(m_fn, act); }
     bool HasFn(const std::string& act) const { return m_fn.count(act) > 0; }
@@ -172,7 +167,7 @@ class Data {
     std::map<std::string, std::vector<Pair>> m_topFill;
     std::vector<std::string> m_kanaRows;
     std::vector<std::vector<std::optional<std::string>>> m_flick;
-    std::map<std::string, std::string> m_dakuten, m_small, m_flickMod, m_romaji, m_jaPunct, m_koShift, m_romajiHint,
+    std::map<std::string, std::string> m_dakuten, m_small, m_flickMod, m_koShift, m_romajiHint,
         m_types, m_fn, m_upper, m_lower, m_base;
     std::set<std::string> m_marks, m_alpha, m_digit;
     Hangul m_hangul;
