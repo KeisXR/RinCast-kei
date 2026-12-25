@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../gfx/scene.h"
+#include "desktop_buttons.h"
 #include "desktop_input.h"
 #include "multi_host.h"
 #include "../gfx/hand_renderer.h"
@@ -611,6 +612,8 @@ class App {
 
     // Input state
     struct HandState {
+        DesktopButtons buttons;
+        bool usingHand = false;
         bool trigger = false, secondary = false, stickClick = false;
         bool menu = false;
         bool detachSecondary = false;  // edge detector for B/Y one-hand cluster detach while gripping
