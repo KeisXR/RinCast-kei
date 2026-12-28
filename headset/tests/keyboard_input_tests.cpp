@@ -1,6 +1,7 @@
 #include <fstream>
 #include <stdexcept>
 
+#include "app/desktop_buttons.h"
 #include "keyboard/keyboard.h"
 #include "platform/assets.h"
 #include "rc/platform.h"
@@ -40,6 +41,90 @@ void ClickPlayer::Play(const std::string&, bool) {}
 void ClickPlayer::PlayHover() {}
 
 struct KeyboardInputTest {
+    static void Clicks() {
+        Keyboard kb;
+        kb.Conf().sound = "off";
+        kb.SetVisible(true);
+        DesktopButtons buttons;
+        // Positive = down, negative = up. Mouse buttons start at 1000.
+        std::vector<int> events;
+        auto send = [&](const nlohmann::json& event) {
+            const int id = event.at("type") == rc::msg::kKey ? event.at("vk").get<int>()
+                                                             : 1000 + event.at("button").get<int>();
+            events.push_back(event.at("down").get<bool>() ? id : -id);
+        };
+        auto expect = [&](std::vector<int> sequence) {
+            if (events != sequence) throw std::runtime_error("unexpected desktop click sequence");
+            events.clear();
+        };
+        auto press = [&](const char* act) {
+            Key key;
+            key.act = act;
+            kb.m_items.push_back({key});
+            kb.m_now += 0.1f;
+            kb.Pressed(0, int(kb.m_items.size()) - 1, kb.m_now);
+        };
+        auto lift = [&] { kb.Release(0, kb.m_now); };
+        auto tap = [&](const char* act) { press(act); lift(); };
+        auto click = [&] {
+            buttons.Press(0, kb.TakeClickModifiers(), send);
+            buttons.Release(0, send);
+        };
+
+        click();
+        tap("shift");
+        click();
+        click();
+        expect({1000, -1000, 16, 1000, -1000, -16, 1000, -1000});
+
+        tap("ctrl");
+        tap("shift");
+        buttons.Press(0, kb.TakeClickModifiers(), send);
+        expect({17, 16, 1000});  // still down while dragging
+        kb.SetVisible(false);
+        buttons.ReleaseAll(send);  // tracking lost
+        buttons.ReleaseAll(send);
+        expect({-1000, -16, -17});
+        kb.SetVisible(true);
+        click();
+        expect({1000, -1000});
+
+        tap("ctrl");
+        tap("ctrl");  // locked across clicks
+        click();
+        click();
+        tap("ctrl");
+        click();
+        expect({17, 1000, -1000, -17, 17, 1000, -1000, -17, 1000, -1000});
+
+        for (const char* act : {"ctrl", "shift"}) {
+            press(act);  // the other controller takes some time to aim
+            kb.m_now += 1;
+            kb.Timers(kb.m_now);
+            click();
+            click();
+            lift();
+            click();
+            const int vk = act[0] == 'c' ? 17 : 16;
+            expect({vk, 1000, -1000, -vk, vk, 1000, -1000, -vk, 1000, -1000});
+            if (kb.m_st.caps) throw std::runtime_error("held Shift click enabled Caps Lock");
+        }
+        tap("caps");
+        click();
+        expect({1000, -1000});
+        tap("caps");
+        tap("alt-mod");
+        kb.SetVisible(false);
+        click();
+        expect({1000, -1000});
+        kb.SetVisible(true);
+        buttons.Press(1, kb.TakeClickModifiers(), send);
+        buttons.Press(2, kb.TakeClickModifiers(), send);
+        buttons.Release(1, send);
+        buttons.Release(2, send);
+        expect({18, 1001, 1002, -1001, -1002, -18});
+    }
+
     static void Run(const std::string& language, bool legacySetting) {
         Keyboard kb;
         std::vector<int> keys;
@@ -96,6 +181,7 @@ struct KeyboardInputTest {
 
 int main() {
     if (!rv::kb::Data::Get().Load(rv::Assets{})) return 1;
+    rv::kb::KeyboardInputTest::Clicks();
     for (auto language : {"ja-JP-r", "en-US"})
         for (bool legacySetting : {false, true}) rv::kb::KeyboardInputTest::Run(language, legacySetting);
 }

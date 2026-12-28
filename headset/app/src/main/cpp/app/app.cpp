@@ -101,6 +101,7 @@ void App::Run() {
         }
         if (!m_xr.Running()) {
             m_xrRunning.store(false, std::memory_order_release);
+            if (m_dragHand >= 0) ReleaseDesktopButtons();
             ReleaseMicInBackground();
             m_music.Update(false);  // headset off or asleep: fade out
             m_perfApplied = -1;     // a session that starts again starts at its own levels
@@ -139,6 +140,7 @@ void App::Run() {
         }
         if (!m_xr.Running()) {
             m_xrRunning.store(false, std::memory_order_release);
+            if (m_dragHand >= 0) ReleaseDesktopButtons();
             ReleaseMicInBackground();
             m_music.Update(false);
             m_perfApplied = -1;
@@ -489,6 +491,7 @@ void App::Disconnect() { m_disconnectRequested = true; }
 
 void App::DisconnectNow() {
     m_disconnectRequested = false;
+    ReleaseDesktopButtons();
     CaptureMonitorLayouts(true);
     RememberMonitors();  // (before the hosts' info goes, below: it's part of the key)
     DisconnectAllCompanions(false);
@@ -3465,6 +3468,10 @@ void App::UpdateInput(const FrameState& frame, float dt) {
 
     const HandInput& in = m_input.Hand(mouseHand);
     auto& st = m_handState[mouseHand];
+    if (st.usingHand != in.isHand) {
+        if (m_dragHand == mouseHand) ReleaseDesktopButtons();
+        st.usingHand = in.isHand;
+    }
     // Pulling a controller's trigger moves the ray a little, which the PC would take for
     // a drag: the cursor stays where the press landed until the ray has clearly moved
     // away, so a click is a click. The drag then starts from the pressed spot.
@@ -3524,20 +3531,17 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         bfClient->SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", false}});
         if (m_settings.haptics) m_input.Vibrate(h, 0.25f, 0.02f);
     }
-    auto sendBtn = [&](int hostIdx, int index, bool down) {
-        StreamClient* hc = HostClient(hostIdx);
-        if (hc && hc->GetState() == StreamClient::State::Connected)
-            hc->SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", down}});
-    };
+    // targetHost stays pinned during the drag, even if keyboard focus changes.
+    const auto send = [&](const json& event) { targetClient->SendControl(event); };
     auto button = [&](bool now, bool& prev, int index) {
         if (now != prev) {
             if (now) {
                 SetFocusedHost(targetHost);
                 m_buttonHost[mouseHand] = targetHost;
-                targetClient->SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", true}});
+                st.buttons.Press(index, m_keyboard.TakeClickModifiers(), send);
                 if (m_settings.haptics) m_input.Vibrate(mouseHand, 0.25f, 0.02f);
             } else {
-                sendBtn(m_buttonHost[mouseHand], index, false);
+                st.buttons.Release(index, send);
             }
             prev = now;
         }
@@ -3554,8 +3558,8 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         }
         const auto click = [&](int index) {
             SetFocusedHost(targetHost);
-            targetClient->SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", true}});
-            targetClient->SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", false}});
+            st.buttons.Press(index, m_keyboard.TakeClickModifiers(), send);
+            st.buttons.Release(index, send);
             if (m_settings.haptics) m_input.Vibrate(mouseHand, 0.25f, 0.02f);
         };
         if (down) {
@@ -3609,17 +3613,12 @@ void App::UpdateInput(const FrameState& frame, float dt) {
 void App::ReleaseDesktopButtons() {
     for (int h = 0; h < 2; h++) {
         auto& st = m_handState[h];
-        const struct {
-            bool& held;
-            int index;
-        } buttons[] = {{st.trigger, 0}, {st.secondary, 1}, {st.stickClick, 2}};
         StreamClient* hc = HostClient(m_buttonHost[h]);
-        if (!hc || hc->GetState() != StreamClient::State::Connected) hc = &m_client;
-        for (const auto& b : buttons) {
-            if (b.held && hc->GetState() == StreamClient::State::Connected)
-                hc->SendControl({{"type", rc::msg::kMouseButton}, {"button", b.index}, {"down", false}});
-            b.held = false;
-        }
+        // Never send a disconnected companion's key-ups to the primary PC.
+        st.buttons.ReleaseAll([&](const json& event) {
+            if (hc && hc->GetState() == StreamClient::State::Connected) hc->SendControl(event);
+        });
+        st.trigger = st.secondary = st.stickClick = false;
         st.pressHeld = false;
         st.secondaryHeld = 0;
         m_buttonHost[h] = kPrimaryHost;

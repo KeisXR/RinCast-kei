@@ -6,6 +6,8 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
 
 ### Fixed
 
+- Desktop clicks and drags now respect virtual keyboard modifiers. Tap Shift to
+  select a range or Ctrl to add individual items with the controller trigger.
 - Clicking on a desktop screen with the controller trigger no longer often drags instead:
   the cursor stays where the press landed until the laser clearly moves or the trigger is
   held, so selecting and dragging still start promptly.

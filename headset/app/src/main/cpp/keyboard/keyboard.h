@@ -56,6 +56,8 @@ class Keyboard {
     // What a canvas point is: a key (Content), a handle, or nothing (the ray goes through).
     HitZone ZoneAt(Vec2 px) const;
     void SetVisible(bool visible);
+    // Consume one-shot modifiers for a desktop click. The caller owns the matching key-ups.
+    std::vector<uint16_t> TakeClickModifiers();
     // Where it opens: BetterFrame's spot, in front, below the eyes, leaning back like a laptop.
     Pose PlaceInFront(const Pose& head) const;
     static const std::vector<std::string>& ThemeNames();
@@ -91,6 +93,7 @@ class Keyboard {
     };
     struct Slot {
         int hover = -1, held = -1;
+        bool clickModifier = false, holdCaps = false;
         float pressedUntil = 0;
         std::unique_ptr<Swipe> swipe;
         int ehold = -1;
@@ -136,6 +139,7 @@ class Keyboard {
     void Haptic(int hand, float amplitude, float durationS) const;
 
     // ---- sending (type_text, the virtual keyboard's taps)
+    std::vector<uint16_t> ModifierKeys(bool withMods, bool withShift) const;
     void Tap(uint16_t vk, bool withMods, bool withShift);
     void Combo(std::initializer_list<uint16_t> keys);
     void TypeText(const std::string& s);

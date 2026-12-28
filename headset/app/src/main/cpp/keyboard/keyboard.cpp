@@ -714,7 +714,10 @@ void Keyboard::Size(Window& w) {
                             std::to_string(m_st.swipe) + std::to_string(m_st.curved) + std::to_string(m_st.panel);
     if (key != m_layoutKey) {
         // a new layout: no key is held across it
-        for (Slot& s : m_slots) {
+        for (int sl = 0; sl < 2; ++sl) {
+            Slot& s = m_slots[sl];
+            if (s.clickModifier) Release(sl, m_now);
+            s.holdCaps = false;
             s.hover = s.held = s.ehold = s.flick = -1;
             s.swipe.reset();
         }
@@ -780,7 +783,7 @@ void Keyboard::Input(const PointerState* hands, float now) {
 
 void Keyboard::Pressed(int sl, int h, float now) {
     Slot& s = m_slots[sl];
-    if (s.swipe || s.ehold >= 0 || s.flick >= 0) Release(sl, now);  // the last press never let go: finish it first
+    if (s.swipe || s.ehold >= 0 || s.flick >= 0 || s.clickModifier) Release(sl, now);  // finish the previous press
     if (m_repeat && m_repeat->slot != sl) {
         // a new key pressed: the old one stops repeating, like a real keyboard
         const int o = m_repeat->slot;
@@ -791,6 +794,7 @@ void Keyboard::Pressed(int sl, int h, float now) {
     const Key k = m_items[h].k;
     if (k.ghost && m_wordList.empty()) return;
     s.hover = s.held = h;
+    s.clickModifier = s.holdCaps = false;
     s.pressedUntil = now + 0.09f;
     const bool big = k.act == "space" || k.act == "enter" || k.act == "back" || k.act == "tab" ||
                      (!k.bar && !k.pick && k.w >= 1.5f);
@@ -850,6 +854,16 @@ void Keyboard::Release(int sl, float now) {
         m_shiftTyped = false;
         m_st.shift = false;
     }
+    if (s.clickModifier && s.held >= 0 && s.held < int(m_items.size())) {
+        const auto& act = m_items[s.held].k.act;
+        if (!m_st.locks.count(act)) {
+            if (act == "shift") m_st.shift = false;
+            if (act == "ctrl") m_st.ctrl = false;
+            if (act == "alt-mod") m_st.altm = false;
+            if (act == "super") m_st.meta = false;
+        }
+    }
+    s.clickModifier = s.holdCaps = false;
     s.held = -1;
     if (s.flick >= 0) FinishFlick(sl);
     if (s.swipe) FinishSwipe(sl, now);
@@ -939,6 +953,7 @@ void Keyboard::Timers(float now) {
         m_shiftLock.reset();
         if (m_slots[sl.slot].held == sl.item && m_slots[sl.slot].hover == sl.item && m_st.shift && !m_st.caps && !m_shiftTyped) {
             m_st.caps = true;  // Shift held: Caps Lock
+            m_slots[sl.slot].holdCaps = true;
             m_st.shift = false;
         }
     }
@@ -1043,7 +1058,7 @@ void Keyboard::Haptic(int hand, float amplitude, float durationS) const {
     if (m_out.haptic && (hand == 0 || hand == 1)) m_out.haptic(hand, amplitude, durationS);
 }
 
-void Keyboard::Tap(uint16_t vk, bool withMods, bool withShift) {
+std::vector<uint16_t> Keyboard::ModifierKeys(bool withMods, bool withShift) const {
     std::vector<uint16_t> mods;
     if (withMods) {
         if (m_st.ctrl) mods.push_back(VK_CTRL);
@@ -1051,6 +1066,40 @@ void Keyboard::Tap(uint16_t vk, bool withMods, bool withShift) {
         if (m_st.meta) mods.push_back(VK_WIN);
     }
     if (withShift && m_st.shift) mods.push_back(VK_SHIFT);
+    return mods;
+}
+
+std::vector<uint16_t> Keyboard::TakeClickModifiers() {
+    if (!m_visible) return {};
+    // Aiming the other controller can take longer than the hold-to-Caps timeout.
+    // Only undo that automatic transition while the original Shift is still held.
+    for (Slot& s : m_slots) {
+        if (s.holdCaps && m_st.caps) {
+            s.holdCaps = m_st.caps = false;
+            m_st.shift = true;
+        }
+    }
+    auto mods = ModifierKeys(true, true);
+    auto consume = [&](const char* act, bool& on) {
+        if (!on || m_st.locks.count(act)) return;
+        for (Slot& s : m_slots) {
+            if (s.held >= 0 && s.held < int(m_items.size()) && m_items[s.held].k.act == act) {
+                s.clickModifier = true;
+                return;  // another hand can make several clicks before this one lets go
+            }
+        }
+        on = false;
+    };
+    if (m_st.shift) m_shiftLock.reset();
+    consume("shift", m_st.shift);
+    consume("ctrl", m_st.ctrl);
+    consume("alt-mod", m_st.altm);
+    consume("super", m_st.meta);
+    return mods;
+}
+
+void Keyboard::Tap(uint16_t vk, bool withMods, bool withShift) {
+    const auto mods = ModifierKeys(withMods, withShift);
     for (uint16_t m : mods) m_out.key(m, true);
     m_out.key(vk, true);
     m_out.key(vk, false);
