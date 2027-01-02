@@ -20,6 +20,8 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
 
 ### Added
 
+- In desktop mode the keyboard opens below the monitor you're facing, within reach.
+  You can move it freely and it stays put until you reopen it or recenter.
 - English and Japanese romaji keyboards follow the focused PC application's IME.
   For example, typing `ka` gives か in hiragana mode with romaji input and `ka` with
   the IME off. Use Space to convert and Enter to confirm. RinCast no longer changes

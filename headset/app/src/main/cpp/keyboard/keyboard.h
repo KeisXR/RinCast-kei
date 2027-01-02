@@ -58,8 +58,9 @@ class Keyboard {
     void SetVisible(bool visible);
     // Consume one-shot modifiers for a desktop click. The caller owns the matching key-ups.
     std::vector<uint16_t> TakeClickModifiers();
-    // Where it opens: BetterFrame's spot, in front, below the eyes, leaning back like a laptop.
+    // Reset position, also used when no monitor is in view.
     Pose PlaceInFront(const Pose& head) const;
+    Pose PlaceBelow(const Pose& head, const Window& monitor, const Window* dock, float heightM) const;
     static const std::vector<std::string>& ThemeNames();
     State& PreviewState() { return m_st; }  // (tools/ui-preview)
     // Opens its language ("lang") or key layout ("fmt") picker, as BetterFrame's settings do.
