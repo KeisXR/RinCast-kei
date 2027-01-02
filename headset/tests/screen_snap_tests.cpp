@@ -29,7 +29,180 @@ static float RollAngleDeg(const Quat& q) {
     return std::atan2(Dot(q.Rotate({1, 0, 0}), levelUp), Dot(q.Rotate({0, 1, 0}), levelUp)) * 180.0f / kPi;
 }
 
+// A vertical stack with the actual inward tilt and seam used by magnetic snapping.
+struct Stack {
+    WindowManager wm;
+    Window* screens[3]{};
+    WindowManager::HandRay hands[2]{};
+    WindowHit hits[2]{};
+    float time = 0;
+
+    explicit Stack(int count, float radius = 0) {
+        SnapWindowDesc d;
+        d.pose.position = {0, -0.4f, -1.5f};
+        d.curveRadius = radius;
+        for (int i = 0; i < count; ++i) {
+            if (i) {
+                const auto below = d;
+                Vec3 a, b;
+                ComputeSnappedPlacement(below, below, SnapEdge::BottomToTop, {}, d.pose, d.widthM, a, b);
+            }
+            Window* w = screens[i] = wm.Create(std::to_string(i), WindowKind::Video);
+            w->visible = true;
+            w->appear = 1;
+            w->snapGroup = 1;
+            w->pose = d.pose;
+            w->curveRadius = radius;
+        }
+    }
+
+    void Tick() {
+        constexpr float dt = 1.f / 90;
+        time += dt;
+        wm.Update(hands, {}, dt, time, hits);
+    }
+
+    void Grab(Window* w) {
+        auto& hand = hands[0];
+        hand = {};
+        hand.valid = hand.gripDown = hand.gripPressed = true;
+        hand.origin = w->pose.Transform({0, 0, 0.5f});
+        hand.dir = w->pose.Forward();
+        hand.aim.position = hand.origin;
+        Tick();
+        Check(hits[0].window == w && wm.GripGrabbed(0), "grip picks the intended screen");
+        hand.gripPressed = false;
+    }
+};
+
+static void TestAlternatingGrabs(int count) {
+    Stack s(count);
+    const Window* bottom = s.screens[0];
+    const Pose relative = bottom->pose.Inverse() * s.screens[1]->pose;
+    for (int i = 0; i < 60; ++i) {
+        s.Grab(s.screens[i % count]);
+        for (int frame = 0; frame < 30; ++frame) {
+            const float angle = 0.2f * std::sin(frame * 0.2f);
+            s.hands[0].aim.orientation = Quat::Yaw(angle) * Quat::AxisAngle({1, 0, 0}, angle * 0.6f);
+            s.Tick();
+        }
+        s.hands[0].gripDown = false;
+        s.Tick();
+        for (int j = 1; j < count; ++j) {
+            const Pose actual = s.screens[j - 1]->pose.Inverse() * s.screens[j]->pose;
+            Check(Near(actual.position, relative.position) && Near(actual.Up(), relative.Up()) &&
+                      Near(actual.Forward(), relative.Forward()), "alternating grips preserve every seam");
+        }
+    }
+}
+
+static void TestInterruptedSnap() {
+    Stack s(2);
+    Window* bottom = s.screens[0];
+    Window* top = s.screens[1];
+    const Pose relative = bottom->pose.Inverse() * top->pose;
+    top->snapGroup = bottom->snapGroup = 0;
+    top->pose.position.x += 0.1f;
+    s.Grab(top);
+    s.Tick();
+    s.hands[0].gripDown = false;
+    s.Tick();
+    Check(s.wm.IsLinked(*bottom), "release starts a vertical snap");
+    s.Grab(bottom);
+    s.hands[0].aim.position.y += 0.45f;
+    for (int frame = 0; frame < 30; ++frame) s.Tick();
+    const Pose actual = bottom->pose.Inverse() * top->pose;
+    Check(Near(actual.position, relative.position) && Near(actual.Up(), relative.Up()),
+          "grabbing the target during snap keeps the moving screen attached");
+}
+
+static void TestCancelledPull() {
+    Stack s(2);
+    Window* bottom = s.screens[0];
+    Window* top = s.screens[1];
+    const Pose relative = bottom->pose.Inverse() * top->pose;
+    s.Grab(bottom);
+    auto& other = s.hands[1];
+    other.valid = other.gripDown = other.gripPressed = true;
+    other.origin = top->pose.Transform({0, 0, 0.5f});
+    other.dir = top->pose.Forward();
+    s.Tick();
+    Check(s.wm.GripGrabbed(1), "second hand takes the top screen");
+    other.gripPressed = false;
+    other.aim.position.y += 0.04f;
+    s.Tick();
+    other.gripDown = false;
+    s.Tick();
+    s.hands[0].aim.position.x += 0.3f;
+    for (int frame = 0; frame < 20; ++frame) s.Tick();
+    Check(s.wm.IsLinked(*top) && Near((bottom->pose.Inverse() * top->pose).position, relative.position),
+          "cancelled pull returns to the moving cluster");
+}
+
+static void TestStackChrome(float radius) {
+    Stack s(3, radius);
+    Window& bottom = *s.screens[0];
+    Window& middle = *s.screens[1];
+    Window& top = *s.screens[2];
+    // Exercise the controller hover and button hit areas with the entire stack tilted.
+    for (Window* w : s.screens) w->pose = Pose{Quat::Yaw(0.4f), {}} * w->pose;
+    auto& hand = s.hands[0];
+    hand.valid = true;
+    hand.origin = top.pose.Transform({0, 0, 1});
+    hand.dir = top.pose.Forward();
+    s.Tick();
+    const float y = top.HeightM() * 0.5f + top.ChromeGapM() + top.ChromeHeightM() * 0.5f;
+    Check(Near(top.ChromePose().position, top.pose.Transform({0, y, 0})), "top controls above the stack");
+    Check(Near(bottom.ChromePose().position, bottom.pose.Transform({0, -y, 0})), "bottom controls below the stack");
+    Check(Dot(middle.ChromePose().position - middle.pose.position, middle.pose.Right()) > 0.45f,
+          "middle controls beside the stack");
+    for (Window* w : s.screens) {
+        const Pose bar = w->ChromePose();
+        const auto layout = s.wm.ComputeChromeLayout(*w);
+        for (const auto& item : layout.items) {
+            const WindowHit hit = s.wm.Raycast(bar.Transform({item.cx, 0, 0.5f}), bar.Forward());
+            Check(hit.window == w && hit.zone == item.zone, "stack buttons hit their own screen");
+        }
+        for (int side : {-1, 1}) {
+            const float x = side * (w->ChromeSpanM() - layout.resizeWidthM) * 0.5f;
+            const auto hit = s.wm.Raycast(bar.Transform({x, 0, 0.5f}), bar.Forward());
+            Check(hit.window == w && hit.zone == (side < 0 ? HitZone::ResizeLeft : HitZone::ResizeRight),
+                  "resize handles follow the relocated bar");
+        }
+    }
+    // Aim where the top screen used to draw its unlink button.
+    const WindowHit content = s.wm.Raycast(top.pose.Transform({0.045f, -y, 0.5f}), top.pose.Forward());
+    Check(content.window == &middle && content.zone == HitZone::Content, "lower screen receives the pointer");
+    // Point and click across the old toolbar area while the upper controls fade.
+    const Pose original[] = {bottom.pose, middle.pose, top.pose};
+    for (int i = 0; i < 30; ++i) {
+        hand.origin = top.pose.Transform({0.045f, i % 2 ? -y : 0, 0.5f});
+        hand.triggerPressed = hand.triggerDown = i % 2;
+        hand.triggerReleased = !hand.triggerDown;
+        s.Tick();
+        Check(s.hits[0].window == (i % 2 ? &middle : &top) && s.hits[0].zone == HitZone::Content,
+              "switching between screens never captures a desktop click on chrome");
+    }
+    for (int i = 0; i < 3; ++i) {
+        const auto& w = *s.screens[i];
+        Check(s.wm.IsLinked(w) && Near(w.pose.position, original[i].position) && Near(w.pose.Up(), original[i].Up()),
+              "desktop clicks leave the stack in place");
+    }
+    bottom.visible = false;
+    s.Tick();
+    Check(Near(middle.ChromePose().position, middle.pose.Transform({0, -y, 0})), "hidden neighbor frees bottom edge");
+    s.wm.UnlinkWindow(top);
+    s.Tick();
+    Check(Near(top.ChromePose().position, top.pose.Transform({0, -y, 0})), "unlink restores default chrome");
+}
+
 int main() {
+    TestStackChrome(0);
+    TestStackChrome(1.5f);
+    TestAlternatingGrabs(2);
+    TestAlternatingGrabs(3);
+    TestInterruptedSnap();
+    TestCancelledPull();
     // =========================================================================
     // 1. 6DoF Roll Snap (Option B) + Hysteresis + Overhead Stability
     // =========================================================================

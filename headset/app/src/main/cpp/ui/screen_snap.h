@@ -166,6 +166,27 @@ inline EdgeSnapMetric MeasureEdgePair(const Vec3& pA, const Vec3& dirA, float ha
     return m;
 }
 
+// Compare the same opposing edges for magnetic previews and for finding a free
+// edge for controls after the screens have been joined.
+inline EdgeSnapMetric MeasureSnapEdges(const SnapWindowDesc& a, const SnapWindowDesc& b, SnapEdge edge) {
+    const bool horizontal = edge == SnapEdge::LeftToRight || edge == SnapEdge::RightToLeft;
+    const int side = edge == SnapEdge::LeftToRight || edge == SnapEdge::BottomToTop ? -1 : 1;
+    const Vec3 axisA = horizontal ? a.pose.Up() : a.pose.Right();
+    const Vec3 axisB = horizontal ? b.pose.Up() : b.pose.Right();
+    if (Dot(axisA, axisB) <= kMinAxisAlignDot) return {};
+    Pose edgeA, edgeB;
+    if (horizontal) {
+        HorizontalEdgeFrame(a, a.widthM, side, edgeA.position, edgeA.orientation);
+        HorizontalEdgeFrame(b, b.widthM, -side, edgeB.position, edgeB.orientation);
+    } else {
+        VerticalEdgeFrame(a, side, edgeA.position, edgeA.orientation);
+        VerticalEdgeFrame(b, -side, edgeB.position, edgeB.orientation);
+    }
+    if (Dot(edgeA.Forward(), edgeB.Forward()) <= kMinEdgeFacingDot) return {};
+    return MeasureEdgePair(edgeA.position, axisA, (horizontal ? a.HeightM() : a.widthM) * 0.5f,
+                           edgeB.position, axisB, (horizontal ? b.HeightM() : b.widthM) * 0.5f, edgeB.Forward());
+}
+
 }  // namespace detail
 
 // The curve radius `a` gets when it snaps onto `b` at `newWidthM`, so the joined screens read as
@@ -273,56 +294,15 @@ inline SnapCandidate FindBestSnapCandidate(const SnapWindowDesc& moving, const s
                                            SnapEdge preferredEdge = SnapEdge::None) {
     SnapCandidate best;
     float bestScore = 1e9f;
-    const Vec3 upA = moving.pose.Up();
-    const Vec3 rightA = moving.pose.Right();
-    const float halfHA = moving.HeightM() * 0.5f;
-    const float halfWA = moving.widthM * 0.5f;
 
     for (size_t i = 0; i < candidates.size(); i++) {
         const SnapWindowDesc& b = candidates[i];
         if (!b.visible) continue;
         if (moving.snapGroup > 0 && b.snapGroup == moving.snapGroup) continue;
 
-        const Vec3 upB = b.pose.Up();
-        const Vec3 rightB = b.pose.Right();
-        const float halfHB = b.HeightM() * 0.5f;
-        const float halfWB = b.widthM * 0.5f;
-
-        struct Pair {
-            SnapEdge edge;
-            bool horizontal;
-            int aSide;
-            int bSide;
-        };
-        constexpr Pair kPairs[4] = {
-            {SnapEdge::LeftToRight, true, -1, +1},
-            {SnapEdge::RightToLeft, true, +1, -1},
-            {SnapEdge::BottomToTop, false, -1, +1},
-            {SnapEdge::TopToBottom, false, +1, -1},
-        };
-
-        for (const Pair& p : kPairs) {
-            Vec3 eA, eB;
-            Quat qA, qB;
-            if (p.horizontal) {
-                if (Dot(upA, upB) <= kMinAxisAlignDot) continue;
-                detail::HorizontalEdgeFrame(moving, moving.widthM, p.aSide, eA, qA);
-                detail::HorizontalEdgeFrame(b, b.widthM, p.bSide, eB, qB);
-            } else {
-                if (Dot(rightA, rightB) <= kMinAxisAlignDot) continue;
-                detail::VerticalEdgeFrame(moving, p.aSide, eA, qA);
-                detail::VerticalEdgeFrame(b, p.bSide, eB, qB);
-            }
-
-            const Vec3 edgeFwdA = qA.Rotate({0, 0, -1});
-            const Vec3 edgeFwdB = qB.Rotate({0, 0, -1});
-            if (Dot(edgeFwdA, edgeFwdB) <= kMinEdgeFacingDot) continue;
-
-            const detail::EdgeSnapMetric metric =
-                p.horizontal ? detail::MeasureEdgePair(eA, upA, halfHA, eB, upB, halfHB, edgeFwdB)
-                             : detail::MeasureEdgePair(eA, rightA, halfWA, eB, rightB, halfWB, edgeFwdB);
-
-            const bool isPreferred = int(i) == preferredTargetIndex && p.edge == preferredEdge;
+        for (SnapEdge edge : {SnapEdge::LeftToRight, SnapEdge::RightToLeft, SnapEdge::BottomToTop, SnapEdge::TopToBottom}) {
+            const auto metric = detail::MeasureSnapEdges(moving, b, edge);
+            const bool isPreferred = int(i) == preferredTargetIndex && edge == preferredEdge;
             const float hyst = isPreferred ? kSnapHysteresisScale : 1.0f;
             if (metric.overlapFrac < kMinOverlapFrac / hyst || metric.lateralM > kSnapDetectLateralM * hyst ||
                 metric.depthM > kSnapDetectDepthM * hyst)
@@ -333,9 +313,9 @@ inline SnapCandidate FindBestSnapCandidate(const SnapWindowDesc& moving, const s
                 bestScore = score;
                 best.active = true;
                 best.targetIndex = int(i);
-                best.edge = p.edge;
+                best.edge = edge;
                 best.edgeDistanceM = metric.lateralM;
-                ComputeSnappedPlacement(moving, b, p.edge, headPos, best.snappedPose, best.snappedWidthM, best.seamA,
+                ComputeSnappedPlacement(moving, b, edge, headPos, best.snappedPose, best.snappedWidthM, best.seamA,
                                         best.seamB, &best.snappedCurveRadius);
             }
         }

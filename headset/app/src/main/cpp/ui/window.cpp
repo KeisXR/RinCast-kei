@@ -43,10 +43,16 @@ void ComputeEdgePairSeam(const Window& a, const Window& b, Vec3& outA, Vec3& out
 }  // namespace
 
 Pose Window::ChromePose() const {
-    // The chrome pill sits under the content; for curved windows it follows the
-    // chord at the bottom centre.
-    const float y = -(HeightM() / 2 + ChromeGapM() + ChromeHeightM() / 2);
-    return {pose.orientation, pose.Transform({0, y, 0})};
+    const float gap = ChromeGapM() + ChromeHeightM() * 0.5f;
+    if (SideChrome()) {
+        const int side = chromeEdge == ChromeEdge::Right ? 1 : -1;
+        Pose edge;
+        detail::HorizontalEdgeFrame(ToSnapDesc(*this), widthM, side, edge.position, edge.orientation);
+        return {edge.orientation * Quat::AxisAngle({0, 0, 1}, side * kPi * 0.5f),
+                edge.Transform({side * gap, 0, 0})};
+    }
+    const float y = HeightM() * 0.5f + gap;
+    return {pose.orientation, pose.Transform({0, chromeEdge == ChromeEdge::Top ? y : -y, 0})};
 }
 
 bool WindowManager::Init(UiRenderer* ui, SceneRenderer* scene) {
@@ -83,7 +89,9 @@ void WindowManager::MoveGroup(const Window& mover, const Pose& before) {
 
 void WindowManager::MoveCluster(Window& mover, const Pose& before, float widthBefore, const Window* skip) {
     if (mover.snapGroup <= 0) return;
-    const Pose delta = mover.pose * before.Inverse();
+    // A follower can become the next grab's reference frame. Without unit rotations
+    // its conjugate isn't its inverse and switching grips amplifies the error.
+    const Quat rotation = Normalize(mover.pose.orientation * before.orientation.Conjugate());
     const float scale = widthBefore > 1e-4f ? (mover.widthM / widthBefore) : 1.0f;
     const bool scaled = std::fabs(scale - 1.0f) > 1e-5f;
     // One rigid curved body: every radius scales with the size, so the screens keep meeting
@@ -92,12 +100,13 @@ void WindowManager::MoveCluster(Window& mover, const Pose& before, float widthBe
     for (auto& wp : m_windows) {
         Window* m = wp.get();
         if (m == &mover || m == skip || m->removed || m->snapGroup != mover.snapGroup) continue;
-        m->pose = delta * m->pose;
+        const Vec3 offset = rotation.Rotate(m->pose.position - before.position);
+        m->pose.position = mover.pose.position + offset * scale;
+        m->pose.orientation = Normalize(rotation * m->pose.orientation);
         if (scaled) {
             const float oldW = m->widthM;
             m->widthM = std::clamp(m->widthM * scale, m->minWidthM, m->maxWidthM);
             if (m->curveRadius > 0.0f && oldW > 1e-4f) m->curveRadius *= m->widthM / oldW;
-            m->pose.position = mover.pose.position + (m->pose.position - mover.pose.position) * scale;
         }
     }
 }
@@ -176,21 +185,38 @@ void WindowManager::AnimateWindowTo(Window& w, const Pose& targetPose, float tar
     m_anims.push_back(a);
 }
 
+// Take over the final layout as a unit, before recording the new grab offset.
+// Otherwise a follower still snapping or recentering overwrites the drag each frame.
+void WindowManager::FinishClusterAnimations(const Window& w) {
+    if (w.snapGroup <= 0) return;
+    std::erase_if(m_anims, [&](const WindowAnim& a) {
+        if (a.window->snapGroup != w.snapGroup) return false;
+        a.window->pose = a.targetPose;
+        a.window->widthM = a.targetWidth;
+        a.window->curveRadius = a.targetRadius;
+        return true;
+    });
+}
+
 float WindowManager::SettledCurveRadius(const Window& w) const {
     for (const auto& a : m_anims)
         if (a.window == &w) return a.targetRadius;
     return w.curveRadius;
 }
 
+SnapWindowDesc WindowManager::SettledSnapDesc(const Window& w) const {
+    auto d = ToSnapDesc(w);
+    d.pose = SettledPose(w);
+    d.widthM = SettledWidthM(w);
+    d.curveRadius = SettledCurveRadius(w);
+    return d;
+}
+
 Pose WindowManager::ViewFrame(const std::vector<Window*>& members) const {
     std::vector<SnapWindowDesc> descs;
     for (const Window* m : members) {
         if (!m || m->removed) continue;
-        SnapWindowDesc d = ToSnapDesc(*m);
-        d.pose = SettledPose(*m);
-        d.widthM = SettledWidthM(*m);
-        d.curveRadius = SettledCurveRadius(*m);
-        descs.push_back(d);
+        descs.push_back(SettledSnapDesc(*m));
     }
     return ClusterViewFrame(descs);
 }
@@ -286,7 +312,7 @@ void WindowManager::UpdateSnapPreview(Window& w, Pose& targetPose, float& desire
             continue;
         if (m_snapPreview.active && m_snapPreview.target == wp.get()) preferredIdx = int(candPtrs.size());
         candPtrs.push_back(wp.get());
-        candDescs.push_back(ToSnapDesc(*wp));
+        candDescs.push_back(SettledSnapDesc(*wp));
     }
     const SnapCandidate cand = FindBestSnapCandidate(
         movingTarget, candDescs, headPos, preferredIdx, preferredIdx >= 0 ? m_snapPreview.edge : SnapEdge::None);
@@ -405,6 +431,29 @@ Pose WindowManager::PlaceInFront(const Pose& head, float distance, float yawOffs
     return {FaceTowards(pos, head.position, &head.orientation), pos};
 }
 
+// The saved layout only records group membership. Derive occupied edges in the
+// screens' own frames so the controls stay put when the stack rotates or scales.
+void WindowManager::UpdateChromeEdges() {
+    for (auto& wp : m_windows) {
+        Window& w = *wp;
+        w.chromeEdge = ChromeEdge::Bottom;
+        if (!w.visible || w.snapGroup <= 0 || !w.showChrome) continue;
+        const auto a = SettledSnapDesc(w);
+        const auto occupied = [&](SnapEdge edge) {
+            for (const auto& other : m_windows) {
+                if (other == wp || !other->visible || other->removed || other->snapGroup != w.snapGroup) continue;
+                const auto m = detail::MeasureSnapEdges(a, SettledSnapDesc(*other), edge);
+                if (m.overlapFrac > 0 && m.lateralM < w.ChromeGapM() + w.ChromeHeightM() &&
+                    m.depthM < kSnapDetectDepthM) return true;
+            }
+            return false;
+        };
+        if (!occupied(SnapEdge::BottomToTop)) continue;
+        if (!occupied(SnapEdge::TopToBottom)) w.chromeEdge = ChromeEdge::Top;
+        else w.chromeEdge = occupied(SnapEdge::RightToLeft) ? ChromeEdge::Left : ChromeEdge::Right;
+    }
+}
+
 std::vector<ChromeButton> WindowManager::ChromeButtons(const Window& w) const {
     std::vector<ChromeButton> out;
     if (w.recenterable) out.push_back({HitZone::Recenter, "center_focus_strong", false, false});
@@ -418,8 +467,9 @@ ChromePillLayout WindowManager::ComputeChromeLayout(const Window& w) const {
     const auto buttons = ChromeButtons(w);
     const bool wantHandle = !ReducedChrome(w) && w.movable;
     const float s = w.ChromeScale();
-    const float halfW = w.widthM * 0.5f;
-    const float resizeW = w.resizable ? std::min(0.065f * s, w.widthM * 0.14f) : 0.0f;
+    const float halfW = w.ChromeSpanM() * 0.5f;
+    const float resizeW = w.resizable ? std::min(0.065f * s, w.ChromeSpanM() * 0.14f) : 0.0f;
+    layout.resizeWidthM = resizeW;
     layout.resizeLeftX1 = -halfW + resizeW;
     layout.resizeRightX0 = halfW - resizeW;
     layout.hasHandle = wantHandle;
@@ -431,7 +481,7 @@ ChromePillLayout WindowManager::ComputeChromeLayout(const Window& w) const {
     const float kPadX = 0.012f * s;
     const float kPanelMargin = 0.016f * s;
 
-    const float availW = std::max(0.12f, w.widthM - (w.resizable ? 2.0f * resizeW + 0.012f : 0.012f));
+    const float availW = std::max(0.12f, w.ChromeSpanM() - 2.0f * resizeW - 0.012f);
     float handleW = wantHandle ? (buttons.empty() ? std::min(0.16f * s, availW * 0.65f)
                                                   : std::min(0.092f * s, availW * 0.30f))
                                : 0.0f;
@@ -480,7 +530,7 @@ ChromePillLayout WindowManager::ComputeChromeLayout(const Window& w) const {
 
 HitZone WindowManager::ChromeZoneAt(const Window& w, float u) const {
     if (u < 0.0f || u > 1.0f) return HitZone::None;
-    const float localX = (u - 0.5f) * w.widthM;
+    const float localX = (u - 0.5f) * w.ChromeSpanM();
     const ChromePillLayout layout = ComputeChromeLayout(w);
     for (const auto& item : layout.items) {
         if (localX >= item.x0 && localX <= item.x1) return item.zone;
@@ -498,18 +548,15 @@ bool WindowManager::HasVisibleChrome(const Window& w) const {
 }
 
 Pose WindowManager::ResizeCornerPose(const Window& w, bool left, float cornerWidthM) const {
-    const float y = -(w.HeightM() * 0.5f + w.ChromeGapM() + w.ChromeHeightM() * 0.5f);
+    const Pose bar = w.ChromePose();
     const float side = left ? -1.0f : +1.0f;
-    if (w.curveRadius > 0.0f) {
-        const float hw = w.widthM * 0.5f;
-        const float theta = std::min(hw / w.curveRadius, kPi * 0.45f);
-        const Vec3 edgeLocal{side * w.curveRadius * std::sin(theta), y, w.curveRadius * (1.0f - std::cos(theta))};
-        const Quat edgeOri = w.pose.orientation * Quat::Yaw(-side * theta);
-        const Vec3 centerWorld = w.pose.Transform(edgeLocal) + edgeOri.Rotate({-side * cornerWidthM * 0.5f, 0.0f, 0.0f});
-        return {edgeOri, centerWorld};
+    if (!w.SideChrome() && w.curveRadius > 0.0f) {
+        Pose edge;
+        detail::HorizontalEdgeFrame(ToSnapDesc(w), w.widthM, left ? -1 : 1, edge.position, edge.orientation);
+        return {edge.orientation, edge.Transform({-side * cornerWidthM * 0.5f, 0, 0}) + (bar.position - w.pose.position)};
     }
-    const float x = side * (w.widthM * 0.5f - cornerWidthM * 0.5f);
-    return {w.pose.orientation, w.pose.Transform({x, y, 0.0f})};
+    const float x = side * (w.ChromeSpanM() - cornerWidthM) * 0.5f;
+    return {bar.orientation, bar.Transform({x, 0, 0})};
 }
 
 // Ray against a window's content (flat or cylindrical).
@@ -585,14 +632,14 @@ WindowHit WindowManager::Raycast(const Vec3& origin, const Vec3& dir) const {
                         best.window = &w;
                         best.zone = zone;
                         best.distance = t;
-                        best.uv = {local.x / w.widthM + 0.5f, 0.5f};
+                        best.uv = {local.x / w.ChromeSpanM() + 0.5f, 0.5f};
                         best.point = origin + dir * t;
                         best.normal = cp.orientation.Rotate({0, 0, 1});
                     }
                 }
             }
             if (w.resizable) {
-                const float resizeW = layout.resizeLeftX1 - (-w.widthM * 0.5f);
+                const float resizeW = layout.resizeWidthM;
                 for (bool left : {true, false}) {
                     const Pose rp = ResizeCornerPose(w, left, resizeW);
                     Vec2 local;
@@ -614,6 +661,7 @@ WindowHit WindowManager::Raycast(const Vec3& origin, const Vec3& dir) const {
 
 void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, float time, WindowHit hits[2]) {
     PurgeRemoved();
+    UpdateChromeEdges();
     m_controllers = false;
     for (int h = 0; h < 2; h++) {
         m_controllers = m_controllers || (hands[h].valid && !hands[h].isHand);
@@ -642,11 +690,11 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
                                       (m_drag.zone == HitZone::ResizeLeft || m_drag.zone == HitZone::ResizeRight);
                 show = resizing;
                 const ChromePillLayout layout = ComputeChromeLayout(w);
-                const float resizeW = w.resizable ? (layout.resizeLeftX1 - (-w.widthM * 0.5f)) : 0.0f;
+                const float resizeW = layout.resizeWidthM;
                 for (int h = 0; h < 2 && !show; h++) {
                     if (!hands[h].valid) continue;
                     show = hits[h].window == &w ||
-                           RayRect(hands[h].origin, hands[h].dir, w.ChromePose(), w.widthM * 0.5f,
+                           RayRect(hands[h].origin, hands[h].dir, w.ChromePose(), w.ChromeSpanM() * 0.5f,
                                    w.ChromeHeightM() * 0.65f, nullptr) > 0;
                     if (!show && w.resizable && w.curveRadius > 0.0f) {
                         show = RayRect(hands[h].origin, hands[h].dir, ResizeCornerPose(w, true, resizeW),
@@ -727,6 +775,7 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
                     AnimateWindowTo(*m, mp, mw, 0.16f, mr);
                 }
                 AnimateWindowTo(w, snappedPose, snappedW, 0.16f, m_snapPreview.snappedCurveRadius);
+                UpdateChromeEdges();
 
                 m_snapFlashA = m_snapPreview.seamA;
                 m_snapFlashB = m_snapPreview.seamB;
@@ -897,7 +946,8 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
             Window* pw = m_pullApart.pullWindow;
             if (!hands[h1].valid || !hands[h1].gripDown || pw->removed || !pw->visible || m_drag.window != m_pullApart.anchor) {
                 if (pw && !pw->removed && pw->visible && m_drag.window) {
-                    AnimateWindowTo(*pw, m_drag.window->pose * m_pullApart.clusterRelPose, pw->widthM, 0.14f);
+                    // The anchor is still moving. Rejoin it now, not at a stale world-space target.
+                    pw->pose = m_drag.window->pose * m_pullApart.clusterRelPose;
                 }
                 m_pullApart = {};
             } else {
@@ -950,6 +1000,7 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
                 Window* target = ResolveGrabTarget(hit.window);
                 if (target && target->visible && target->movable) {
                     Window& w = *target;
+                    FinishClusterAnimations(w);
                     m_drag = {};
                     m_drag.window = &w;
                     m_drag.hand = h;
@@ -998,6 +1049,7 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
             if (hit.zone == HitZone::Handle || hit.zone == HitZone::ResizeLeft || hit.zone == HitZone::ResizeRight ||
                 hit.zone == HitZone::Tilt) {
                 Window& w = *hit.window;
+                FinishClusterAnimations(w);
                 m_drag = {};
                 m_drag.window = &w;
                 m_drag.hand = h;
