@@ -68,8 +68,9 @@ void main() {
     if (uHole == 1) { if (m < 0.5) discard; oColor = vec4(0.0); return; }
     // UI textures are y-up (rendered via FBO): flip v.
     vec4 c = texture(uTex, vec2(vUv.x, 1.0 - vUv.y));
-    // Clears what's behind by the canvas's coverage (blended with ZERO, ONE_MINUS_SRC_ALPHA).
-    if (uHole == 2) { float a = c.a * uOpacity; if (a < 0.02) discard; oColor = vec4(0.0, 0.0, 0.0, a); return; }
+    // Blit2DAlpha already fades the UI or chrome underlay. Punch the hole
+    // using only the canvas coverage so the projection doesn't fade it again.
+    if (uHole == 2) { if (c.a < 0.02) discard; oColor = vec4(0.0, 0.0, 0.0, c.a); return; }
     oColor = vec4(c.rgb * uBrightness, c.a) * uOpacity * m;
     // Clear parts (around the canvas's rounded card) mustn't hide what's behind them.
     if (oColor.a < 0.02) discard;
