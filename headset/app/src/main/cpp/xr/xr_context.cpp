@@ -240,6 +240,10 @@ bool XrContext::CreateInstance(android_app* app, const std::vector<const char*>&
     XrSystemGetInfo sgi{XR_TYPE_SYSTEM_GET_INFO};
     sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     XR_CHECK(xrGetSystem(m_instance, &sgi, &m_system));
+    XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
+    if (XR_SUCCEEDED(xrGetSystemProperties(m_instance, m_system, &sp)) && sp.graphicsProperties.maxLayerCount > 0)
+        m_maxLayerCount = sp.graphicsProperties.maxLayerCount;
+    RC_LOGI("OpenXR system maxLayerCount=%u", m_maxLayerCount);
 
     if (HasExtension(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME)) {
         m_fromTimespec = GetProc<PFN_xrConvertTimespecTimeToTimeKHR>(m_instance, "xrConvertTimespecTimeToTimeKHR");
@@ -496,8 +500,10 @@ bool XrContext::PollEvents() {
             case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING: {
                 const auto* e = reinterpret_cast<XrEventDataReferenceSpaceChangePending*>(&ev);
                 const XrVector3f& p = e->poseInPreviousSpace.position;
-                RC_LOGI("Reference space %d moved by %.2f m (recentered)%s", int(e->referenceSpaceType),
-                        std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z), e->referenceSpaceType == m_appSpaceType ? ", SteamVR's too" : "");
+                RC_LOGI("Reference space %d moved by %.2f m (recentered, poseValid=%d, appSpace=%d, changeTime=%lld)%s",
+                        int(e->referenceSpaceType), std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z), int(e->poseValid),
+                        int(m_appSpaceType), (long long)e->changeTime,
+                        e->referenceSpaceType == m_appSpaceType ? ", SteamVR's too" : "");
                 m_recenterGeneration++;
                 if (e->changeTime > 0 && e->changeTime > m_recenterChangeTime) m_recenterChangeTime = e->changeTime;
                 m_lastRecenterEventNs = rc::NowNs();
@@ -688,17 +694,52 @@ bool XrContext::BeginFrame(FrameState& frame) {
     XrViewState vs{XR_TYPE_VIEW_STATE};
     XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
     uint32_t count = 0;
-    xrLocateViews(m_session, &vli, &vs, 2, &count, views);
-    for (int eye = 0; eye < 2; eye++) {
-        EyeView& e = frame.eyes[eye];
-        e.pose = ToPose(views[eye].pose);
-        e.fov = views[eye].fov;
-        e.projection = Mat4::Projection(std::tan(e.fov.angleLeft), std::tan(e.fov.angleRight), std::tan(e.fov.angleUp),
-                                        std::tan(e.fov.angleDown), 0.05f, 500.f);
-        e.view = Mat4::FromPose(e.pose.Inverse());
+    const XrResult lvr = xrLocateViews(m_session, &vli, &vs, 2, &count, views);
+    constexpr XrViewStateFlags kNeedViewFlags = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
+    auto viewFinite = [](const XrView& v) {
+        const auto& p = v.pose.position;
+        const auto& q = v.pose.orientation;
+        const float q2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+        return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) && std::isfinite(q.x) &&
+               std::isfinite(q.y) && std::isfinite(q.z) && std::isfinite(q.w) && q2 > 1e-6f &&
+               std::isfinite(v.fov.angleLeft) && std::isfinite(v.fov.angleRight) && std::isfinite(v.fov.angleUp) &&
+               std::isfinite(v.fov.angleDown);
+    };
+    const bool viewsValid = XR_SUCCEEDED(lvr) && count == 2 && (vs.viewStateFlags & kNeedViewFlags) == kNeedViewFlags &&
+                            viewFinite(views[0]) && viewFinite(views[1]);
+    frame.viewsValid = viewsValid;
+    if (viewsValid) {
+        for (int eye = 0; eye < 2; eye++) {
+            EyeView& e = frame.eyes[eye];
+            e.pose = ToPose(views[eye].pose);
+            e.fov = views[eye].fov;
+            e.projection = Mat4::Projection(std::tan(e.fov.angleLeft), std::tan(e.fov.angleRight), std::tan(e.fov.angleUp),
+                                            std::tan(e.fov.angleDown), 0.05f, 500.f);
+            e.view = Mat4::FromPose(e.pose.Inverse());
+            m_lastEyes[eye] = e;
+        }
+        m_haveLastEyes = true;
+    } else {
+        const bool wantedRender = frame.shouldRender;
+        frame.shouldRender = false;
+        if (m_haveLastEyes) {
+            frame.eyes[0] = m_lastEyes[0];
+            frame.eyes[1] = m_lastEyes[1];
+        }
+        if (wantedRender) {
+            const int64_t nowNs = rc::NowNs();
+            if (nowNs - m_lastInvalidViewsLogNs >= 1'000'000'000LL) {
+                m_lastInvalidViewsLogNs = nowNs;
+                RC_LOGW("xrLocateViews invalid (res=%s, count=%u, flags=0x%llx); skipping render this frame",
+                        XrResultString(lvr), count, (unsigned long long)vs.viewStateFlags);
+            }
+        }
     }
     frame.headValid = LocateSpace(m_viewSpace, fs.predictedDisplayTime, frame.head);
-    if (!frame.headValid) frame.head = {frame.eyes[0].pose.orientation, (frame.eyes[0].pose.position + frame.eyes[1].pose.position) * 0.5f};
+    if (!frame.headValid && frame.viewsValid) {
+        frame.head = {frame.eyes[0].pose.orientation, (frame.eyes[0].pose.position + frame.eyes[1].pose.position) * 0.5f};
+        frame.headValid = true;
+    }
     if (m_localSpace != XR_NULL_HANDLE && m_appSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE) {
         XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
         std::lock_guard lock(m_spaceMutex);
@@ -737,8 +778,8 @@ bool XrContext::BindEye(int eye) {
 void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrCompositionLayerBaseHeader*>& underlays,
                          bool projectionHasAlpha, const std::vector<const XrCompositionLayerBaseHeader*>& overlays,
                          bool eyeLayer) {
-    for (int eye = 0; eye < 2; eye++)
-        if (frame.shouldRender && eyeLayer) ReleaseImage(m_eyes[eye]);
+    const bool submitEyeLayer = frame.shouldRender && frame.viewsValid && eyeLayer && m_eyes[0].hasAcquired && m_eyes[1].hasAcquired;
+    for (int eye = 0; eye < 2; eye++) ReleaseImage(m_eyes[eye]);
 
     XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                               {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
@@ -764,7 +805,7 @@ void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrComp
     }
     if (frame.shouldRender) {
         layers.insert(layers.end(), underlays.begin(), underlays.end());
-        if (eyeLayer) layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&proj));
+        if (submitEyeLayer) layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&proj));
         layers.insert(layers.end(), overlays.begin(), overlays.end());
         if (m_maskActive) {
             mask.layerHandle = m_maskLayer;
