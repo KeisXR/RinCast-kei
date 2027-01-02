@@ -472,6 +472,7 @@ class App {
     // Menus, curved keyboard, and monitor chrome pills as compositor layers, like the monitors:
     // drawn into the eye images they went through two resamplings and looked blurry/lagged next to them.
     void UpdateUiLayers(bool shouldRender, bool uiLayer);
+    void LogUiProbe(const FrameState& frame, int64_t wokeNs, XrResult result);
     std::map<std::string, XrSwapchainGl> m_uiLayers;
     std::map<std::string, XrSwapchainGl> m_chromeLayers;
     int64_t m_statsDrawnNs = 0;
@@ -681,6 +682,15 @@ class App {
     // -1: not applied to the running session yet.
     void ApplyPerformanceLevels();
     int m_perfApplied = -1;
+    double m_retryChromeAt = 0;
+    int m_uiProbe = 0;
+    struct {
+        int64_t start = 0;
+        int frames = 0, untracked = 0, rejected = 0, keyboard = 0, layered = 0;
+        float maxMove = 0, maxTurn = 0;
+        Pose previous;
+        bool havePrevious = false;
+    } m_uiSample;
 
     // Layers built each frame (deque storage: push_back never invalidates pointers held by m_underlays/m_overlays)
     std::deque<XrCompositionLayerQuad> m_quadLayers;

@@ -16,6 +16,7 @@
 
 #include "../gfx/gl.h"
 #include "../gfx/math.h"
+#include "swapchain_state.h"
 
 struct android_app;
 
@@ -41,6 +42,7 @@ struct XrSwapchainGl {
     GLuint depth = 0;
     uint32_t acquired = 0;
     bool hasAcquired = false;
+    SwapchainAcquireState acquireState;
 };
 
 struct EyeView {
@@ -55,6 +57,7 @@ struct FrameState {
     XrDuration period = 0;
     bool shouldRender = false;
     bool viewsValid = false;
+    XrViewStateFlags viewFlags = 0;
     EyeView eyes[2];
     Pose head;
     bool headValid = false;
@@ -79,15 +82,15 @@ class XrContext {
     bool BeginFrame(FrameState& frame);
     // Renders into the eye swapchain image; returns false if acquisition failed.
     bool BindEye(int eye);
-    void EndFrame(const FrameState& frame, const std::vector<const XrCompositionLayerBaseHeader*>& underlays,
-                  bool projectionHasAlpha, const std::vector<const XrCompositionLayerBaseHeader*>& overlays,
-                  bool eyeLayer = true);
+    XrResult EndFrame(const FrameState& frame, const std::vector<const XrCompositionLayerBaseHeader*>& underlays,
+                      bool projectionHasAlpha, const std::vector<const XrCompositionLayerBaseHeader*>& overlays,
+                      bool eyeLayer = true);
 
     bool CreateSwapchain(int width, int height, int64_t format, int arraySize, bool withDepth, XrSwapchainGl& out,
                          int mipCount = 1);
     void DestroySwapchain(XrSwapchainGl& sc);
-    GLuint AcquireImage(XrSwapchainGl& sc);   // returns FBO
-    void ReleaseImage(XrSwapchainGl& sc);
+    GLuint AcquireImage(XrSwapchainGl& sc, XrDuration timeout = 100'000'000LL);   // returns FBO
+    bool ReleaseImage(XrSwapchainGl& sc);
 
     bool LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3* linVel = nullptr, Vec3* angVel = nullptr);
 

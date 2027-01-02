@@ -8,6 +8,13 @@ namespace rv {
 
 namespace {
 
+// A follower receives a new delta every drag frame. Roundoff in the quaternion
+// product accumulates until OpenXR rejects the chrome quad and the entire frame.
+void ApplyWindowDelta(Window& w, const Pose& delta) {
+    w.pose = delta * w.pose;
+    w.pose.orientation = Normalize(w.pose.orientation);
+}
+
 SnapWindowDesc ToSnapDesc(const Window& w, float overrideWidthM = -1.0f) {
     SnapWindowDesc d;
     d.pose = w.pose;
@@ -77,7 +84,7 @@ void WindowManager::MoveGroup(const Window& mover, const Pose& before) {
     for (auto& w : m_windows) {
         if (w.get() == &mover || w->removed || !(w->movementAnchor || (w->pinnable && w->pinned))) continue;
         // Include hidden windows so showing one again doesn't break the group layout.
-        w->pose = delta * w->pose;
+        ApplyWindowDelta(*w, delta);
     }
 }
 
@@ -92,7 +99,7 @@ void WindowManager::MoveCluster(Window& mover, const Pose& before, float widthBe
     for (auto& wp : m_windows) {
         Window* m = wp.get();
         if (m == &mover || m == skip || m->removed || m->snapGroup != mover.snapGroup) continue;
-        m->pose = delta * m->pose;
+        ApplyWindowDelta(*m, delta);
         if (scaled) {
             const float oldW = m->widthM;
             m->widthM = std::clamp(m->widthM * scale, m->minWidthM, m->maxWidthM);

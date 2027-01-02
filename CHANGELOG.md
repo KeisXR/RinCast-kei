@@ -6,6 +6,8 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
 
 ### Fixed
 
+- Curved keyboards and monitor controls now use OpenXR layers when available
+  with sharp text enabled. Invalid eye poses are skipped during tracking recovery.
 - Desktop clicks and drags now respect virtual keyboard modifiers. Tap Shift to
   select a range or Ctrl to add individual items with the controller trigger.
 - Clicking on a desktop screen with the controller trigger no longer often drags instead:

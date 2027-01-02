@@ -1,4 +1,5 @@
 #include "xr_context.h"
+#include "projection_pose.h"
 
 #ifdef __ANDROID__
 #include <android_native_app_glue.h>
@@ -9,8 +10,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <iterator>
 #include <ctime>
+#include <iterator>
+#include <type_traits>
 #include <unistd.h>
 
 #include "app/refresh_rates.h"
@@ -73,6 +75,7 @@ const char* XrResultString(XrResult r) {
         case XR_ERROR_VALIDATION_FAILURE: return "XR_ERROR_VALIDATION_FAILURE";
         case XR_ERROR_GRAPHICS_DEVICE_INVALID: return "XR_ERROR_GRAPHICS_DEVICE_INVALID";
         case XR_ERROR_CALL_ORDER_INVALID: return "XR_ERROR_CALL_ORDER_INVALID";
+        case XR_ERROR_POSE_INVALID: return "XR_ERROR_POSE_INVALID";
         case XR_ERROR_INSUFFICIENT_RESOURCES_PASSTHROUGH_FB: return "XR_ERROR_INSUFFICIENT_RESOURCES_PASSTHROUGH_FB";
         case XR_ERROR_UNEXPECTED_STATE_PASSTHROUGH_FB: return "XR_ERROR_UNEXPECTED_STATE_PASSTHROUGH_FB";
         case XR_ERROR_NOT_PERMITTED_PASSTHROUGH_FB: return "XR_ERROR_NOT_PERMITTED_PASSTHROUGH_FB";
@@ -610,35 +613,79 @@ void XrContext::DestroySwapchain(XrSwapchainGl& sc) {
     sc = {};
 }
 
-GLuint XrContext::AcquireImage(XrSwapchainGl& sc) {
-    sc.hasAcquired = false;
-    if (!sc.handle || sc.fbos.empty()) return 0;
-    XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    uint32_t index = 0;
-    const XrResult ar = xrAcquireSwapchainImage(sc.handle, &ai, &index);
-    if (XR_FAILED(ar) || index >= sc.fbos.size()) {
-        RC_LOGW("xrAcquireSwapchainImage failed (%s)", XrResultString(ar));
-        return 0;
-    }
-    XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-    wi.timeout = 100'000'000LL;
-    const XrResult wr = xrWaitSwapchainImage(sc.handle, &wi);
-    if (XR_FAILED(wr) || wr == XR_TIMEOUT_EXPIRED) {
-        RC_LOGW("xrWaitSwapchainImage failed/timed out (%s)", XrResultString(wr));
-        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-        xrReleaseSwapchainImage(sc.handle, &ri);
-        return 0;
-    }
-    sc.acquired = index;
-    sc.hasAcquired = true;
-    return sc.fbos[index];
+template <typename T>
+static unsigned long long SwapchainHandleId(T handle) {
+    if constexpr (std::is_pointer_v<T>)
+        return static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(handle));
+    else
+        return static_cast<unsigned long long>(handle);
 }
 
-void XrContext::ReleaseImage(XrSwapchainGl& sc) {
-    if (!sc.hasAcquired) return;
-    sc.hasAcquired = false;
-    XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    xrReleaseSwapchainImage(sc.handle, &ri);
+GLuint XrContext::AcquireImage(XrSwapchainGl& sc, XrDuration timeout) {
+    if (!sc.handle || sc.fbos.empty()) {
+        sc.acquireState.Reset();
+        sc.hasAcquired = false;
+        return 0;
+    }
+    const auto outcome = AcquireSwapchainStep(
+        sc.acquireState, sc.fbos.size(),
+        [&](uint32_t& index) -> int32_t {
+            XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+            return int32_t(xrAcquireSwapchainImage(sc.handle, &ai, &index));
+        },
+        [&]() -> int32_t {
+            XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            wi.timeout = timeout;
+            return int32_t(xrWaitSwapchainImage(sc.handle, &wi));
+        });
+    sc.acquired = sc.acquireState.acquiredIndex;
+    sc.hasAcquired = sc.acquireState.Ready();
+    switch (outcome.status) {
+        case SwapchainAcquireStatus::Ready:
+            if (outcome.retriedPendingWait) {
+                RC_LOGI("xrWaitSwapchainImage recovered on pending image %u (%dx%d)", outcome.index, sc.width, sc.height);
+            }
+            return sc.fbos[outcome.index];
+        case SwapchainAcquireStatus::AlreadyReady:
+            RC_LOGW("AcquireImage called on swapchain 0x%llx (%dx%d) while image %u is already ready",
+                    SwapchainHandleId(sc.handle), sc.width, sc.height, outcome.index);
+            return 0;
+        case SwapchainAcquireStatus::AcquireFailed:
+            RC_LOGW("xrAcquireSwapchainImage failed (%s) on swapchain 0x%llx (%dx%d)",
+                    XrResultString(XrResult(outcome.xrResult)), SwapchainHandleId(sc.handle), sc.width, sc.height);
+            return 0;
+        case SwapchainAcquireStatus::WaitTimedOut:
+            if (outcome.retriedPendingWait) return 0;
+            RC_LOGW("xrWaitSwapchainImage timed out (%s) on swapchain 0x%llx (%dx%d, image %u); keeping index for retry",
+                    XrResultString(XrResult(outcome.xrResult)), SwapchainHandleId(sc.handle), sc.width, sc.height,
+                    outcome.index);
+            return 0;
+        case SwapchainAcquireStatus::WaitFailed:
+            RC_LOGW("xrWaitSwapchainImage failed (%s) on swapchain 0x%llx (%dx%d, image %u)",
+                    XrResultString(XrResult(outcome.xrResult)), SwapchainHandleId(sc.handle), sc.width, sc.height,
+                    outcome.index);
+            return 0;
+    }
+    return 0;
+}
+
+bool XrContext::ReleaseImage(XrSwapchainGl& sc) {
+    if (!sc.handle) {
+        sc.acquireState.Reset();
+        sc.hasAcquired = false;
+        return false;
+    }
+    const auto outcome = ReleaseSwapchainStep(sc.acquireState, [&]() -> int32_t {
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        return int32_t(xrReleaseSwapchainImage(sc.handle, &ri));
+    });
+    sc.acquired = sc.acquireState.acquiredIndex;
+    sc.hasAcquired = sc.acquireState.Ready();
+    if (outcome.status == SwapchainReleaseStatus::ReleaseFailed) {
+        RC_LOGW("xrReleaseSwapchainImage failed (%s) on swapchain 0x%llx (%dx%d)",
+                XrResultString(XrResult(outcome.xrResult)), SwapchainHandleId(sc.handle), sc.width, sc.height);
+    }
+    return outcome.status == SwapchainReleaseStatus::Released;
 }
 
 bool XrContext::LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3* linVel, Vec3* angVel) {
@@ -696,22 +743,19 @@ bool XrContext::BeginFrame(FrameState& frame) {
     uint32_t count = 0;
     const XrResult lvr = xrLocateViews(m_session, &vli, &vs, 2, &count, views);
     constexpr XrViewStateFlags kNeedViewFlags = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
-    auto viewFinite = [](const XrView& v) {
-        const auto& p = v.pose.position;
-        const auto& q = v.pose.orientation;
-        const float q2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-        return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) && std::isfinite(q.x) &&
-               std::isfinite(q.y) && std::isfinite(q.z) && std::isfinite(q.w) && q2 > 1e-6f &&
-               std::isfinite(v.fov.angleLeft) && std::isfinite(v.fov.angleRight) && std::isfinite(v.fov.angleUp) &&
+    frame.viewFlags = vs.viewStateFlags;
+    auto prepareEye = [](const XrView& v, EyeView& eye) {
+        eye.pose = ToPose(v.pose);
+        return PrepareProjectionPose(eye.pose) && std::isfinite(v.fov.angleLeft) &&
+               std::isfinite(v.fov.angleRight) && std::isfinite(v.fov.angleUp) &&
                std::isfinite(v.fov.angleDown);
     };
     const bool viewsValid = XR_SUCCEEDED(lvr) && count == 2 && (vs.viewStateFlags & kNeedViewFlags) == kNeedViewFlags &&
-                            viewFinite(views[0]) && viewFinite(views[1]);
+                            prepareEye(views[0], frame.eyes[0]) && prepareEye(views[1], frame.eyes[1]);
     frame.viewsValid = viewsValid;
     if (viewsValid) {
         for (int eye = 0; eye < 2; eye++) {
             EyeView& e = frame.eyes[eye];
-            e.pose = ToPose(views[eye].pose);
             e.fov = views[eye].fov;
             e.projection = Mat4::Projection(std::tan(e.fov.angleLeft), std::tan(e.fov.angleRight), std::tan(e.fov.angleUp),
                                             std::tan(e.fov.angleDown), 0.05f, 500.f);
@@ -775,9 +819,9 @@ bool XrContext::BindEye(int eye) {
     return true;
 }
 
-void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrCompositionLayerBaseHeader*>& underlays,
-                         bool projectionHasAlpha, const std::vector<const XrCompositionLayerBaseHeader*>& overlays,
-                         bool eyeLayer) {
+XrResult XrContext::EndFrame(const FrameState& frame, const std::vector<const XrCompositionLayerBaseHeader*>& underlays,
+                             bool projectionHasAlpha, const std::vector<const XrCompositionLayerBaseHeader*>& overlays,
+                             bool eyeLayer) {
     const bool submitEyeLayer = frame.shouldRender && frame.viewsValid && eyeLayer && m_eyes[0].hasAcquired && m_eyes[1].hasAcquired;
     for (int eye = 0; eye < 2; eye++) ReleaseImage(m_eyes[eye]);
 
@@ -821,6 +865,7 @@ void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrComp
     fei.layers = layers.data();
     const XrResult r = xrEndFrame(m_session, &fei);
     if (XR_FAILED(r)) RC_LOGW("xrEndFrame: %s", XrResultString(r));
+    return r;
 }
 
 float XrContext::RefreshRate() const {

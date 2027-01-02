@@ -1875,6 +1875,15 @@ void App::PollDebugProperties() {
         RC_LOGI("debug.rincast.ui = %s", m_debugUi.c_str());
     }
     value[0] = 0;
+    // Compare on the same session, without changing saved settings or monitor layers.
+    DebugProperty("debug.rincast.ui_probe", value);
+    const int probe = value[0] == '2' ? 2 : value[0] == '1' ? 1 : 0;
+    if (probe != m_uiProbe) {
+        m_uiProbe = probe;
+        m_uiSample = {};
+        RC_LOGI("debug.rincast.ui_probe = %d (1 normal, 2 project keyboard and monitor controls)", probe);
+    }
+    value[0] = 0;
     DebugProperty("debug.rincast.prelatch_ms", value);
     if (const float ms = std::clamp(float(std::atof(value)), 0.f, 5.f); ms != m_debugPreLatchMs) {
         m_debugPreLatchMs = ms;
@@ -3054,7 +3063,18 @@ void App::Frame() {
         GenerateFrame(frame);
     BuildLayers(frame, uiLayer);
     const bool alpha = m_xr.PassthroughActive() || !m_underlays.empty();
-    m_xr.EndFrame(frame, m_underlays, alpha, m_overlays, uiLayer);
+    const XrResult result = m_xr.EndFrame(frame, m_underlays, alpha, m_overlays, uiLayer);
+    if (m_uiProbe) LogUiProbe(frame, wokeNs, result);
+    // The error can come from either projection as well as from a quad.
+    // A transient bad view must not permanently demote the controls.
+    if (result == XR_ERROR_POSE_INVALID && m_mode == Mode::Desktop && m_time >= m_retryChromeAt) {
+        for (const auto* w : m_windows.DrawOrder()) {
+            if (!w->chromeLayerBacked) continue;
+            m_retryChromeAt = m_time + 2.0;
+            RC_LOGW("Desktop: retrying monitor chrome layers in 2s after invalid pose");
+            break;
+        }
+    }
     LogVrTiming(frame, wokeNs);
     // Before the next xrWaitFrame, outside the frame the headset times.
     if (m_deferHousekeeping) {
@@ -4173,7 +4193,7 @@ void App::BlitMonitor(uint16_t slot, VideoDecoder& dec) {
     if (!fbo) return;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     m_scene.BlitExternal(dec.Texture(), sc.width, sc.height, dec.Crop(), post);
-    m_xr.ReleaseImage(sc);
+    if (!m_xr.ReleaseImage(sc)) return;
     m_monitorFresh[slot] = true;
     m_monitorPost[slot] = post;
 }
@@ -4754,6 +4774,42 @@ void App::UpdateStatsLayer(Window* stats, bool active, float dt) {
     m_statsLayerActive = true;
 }
 
+void App::LogUiProbe(const FrameState& frame, int64_t wokeNs, XrResult result) {
+    auto& s = m_uiSample;
+    if (!frame.shouldRender) {
+        s = {};
+        return;
+    }
+    if (!s.start) s.start = wokeNs;
+    ++s.frames;
+    constexpr auto tracked = XR_VIEW_STATE_POSITION_TRACKED_BIT | XR_VIEW_STATE_ORIENTATION_TRACKED_BIT;
+    if ((frame.viewFlags & tracked) != tracked) ++s.untracked;
+    if (XR_FAILED(result)) ++s.rejected;
+    const Window* kb = m_windows.Find("keyboard");
+    if (kb && kb->visible && kb->appear > 0.01f) {
+        ++s.keyboard;
+        if (kb->layerBacked) ++s.layered;
+        if (s.havePrevious) {
+            s.maxMove = std::max(s.maxMove, Length(kb->pose.position - s.previous.position));
+            const Quat d = kb->pose.orientation * s.previous.orientation.Conjugate();
+            s.maxTurn = std::max(s.maxTurn, 2.f * std::atan2(Length({d.x, d.y, d.z}), std::fabs(d.w)));
+        }
+        s.previous = kb->pose;
+        s.havePrevious = true;
+    } else {
+        s.havePrevious = false;
+    }
+    if (wokeNs - s.start < 1'000'000'000LL) return;
+    int chrome = 0;
+    for (const auto* w : m_windows.DrawOrder()) chrome += int(w->chromeLayerBacked);
+    RC_LOGI("UI probe=%d mode=%d frames=%d untracked=%d rejected=%d keyboardLayer=%d/%d curved=%d "
+            "maxStep=%.3fmm/%.3fdeg chrome=%d quads=%zu cylinders=%zu backdrop=%d",
+            m_uiProbe, int(m_mode), s.frames, s.untracked, s.rejected, s.layered, s.keyboard,
+            int(kb && kb->curveRadius > 0), s.maxMove * 1000.f, s.maxTurn * 180.f / kPi,
+            chrome, m_quadLayers.size(), m_cylinderLayers.size(), int(VrBackdropActive()));
+    s = {};
+}
+
 void App::UpdateUiLayers(bool shouldRender, bool uiLayer) {
     // Decide which UI windows (including curved keyboard) and monitor chrome pills are submitted
     // as compositor layers BEFORE RenderEyes so hole-punching and BuildLayers stay strictly in sync
@@ -4790,7 +4846,8 @@ void App::UpdateUiLayers(bool shouldRender, bool uiLayer) {
         Window& w = **it;
         if (w.kind != WindowKind::Ui) continue;
         const bool curvedOk = w.curveRadius == 0.0f || m_xr.CylinderLayers();
-        const bool layer = shouldRender && uiLayer && m_settings.sharpLayers && !w.canvasLayer && !w.removed &&
+        const bool layer = !(m_uiProbe == 2 && w.id == "keyboard") &&
+                           shouldRender && uiLayer && m_settings.sharpLayers && !w.canvasLayer && !w.removed &&
                            w.visible && w.appear > 0.01f && curvedOk && w.rt.fbo && used < kMaxUiLayers &&
                            remaining > 0;
         if (!layer) {
@@ -4830,7 +4887,10 @@ void App::UpdateUiLayers(bool shouldRender, bool uiLayer) {
             glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
         }
-        m_xr.ReleaseImage(sc);
+        if (!m_xr.ReleaseImage(sc)) {
+            w.layerCurrent = false;
+            continue;
+        }
         w.layerBacked = true;
         w.layerCurrent = w.appear >= 0.995f;
         used++;
@@ -4841,8 +4901,9 @@ void App::UpdateUiLayers(bool shouldRender, bool uiLayer) {
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         Window& w = **it;
         if (w.kind != WindowKind::Video) continue;
-        const bool wantChrome = shouldRender && uiLayer && m_mode == Mode::Desktop && m_settings.sharpLayers &&
-                                !w.removed && w.visible && w.appear > 0.01f && m_windows.HasVisibleChrome(w) &&
+        const bool wantChrome = m_uiProbe != 2 && m_time >= m_retryChromeAt &&
+                                shouldRender && uiLayer && m_mode == Mode::Desktop &&
+                                m_settings.sharpLayers && !w.removed && w.visible && w.appear > 0.01f && m_windows.HasVisibleChrome(w) &&
                                 w.chromeShow > 0.01f && w.chromeRt.fbo && remaining > 0;
         if (!wantChrome) {
             w.chromeLayerCurrent = false;
@@ -4881,7 +4942,10 @@ void App::UpdateUiLayers(bool shouldRender, bool uiLayer) {
             glBlitFramebuffer(0, 0, cw, ch, 0, 0, cw, ch, GL_COLOR_BUFFER_BIT, GL_NEAREST);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
         }
-        m_xr.ReleaseImage(sc);
+        if (!m_xr.ReleaseImage(sc)) {
+            w.chromeLayerCurrent = false;
+            continue;
+        }
         w.chromeLayerBacked = true;
         w.chromeLayerCurrent = opacity >= 0.995f;
         remaining--;
@@ -4906,8 +4970,8 @@ void App::UpdateUiLayers(bool shouldRender, bool uiLayer) {
     }
     for (auto it = m_chromeLayers.begin(); it != m_chromeLayers.end();) {
         const Window* w = m_windows.Find(it->first);
-        if (!w || w->removed || (!w->visible && w->appear < 0.01f) || m_mode != Mode::Desktop ||
-            !m_settings.sharpLayers || !m_windows.HasVisibleChrome(*w) || w->chromeShow < 0.01f) {
+        if (!w || w->removed || (!w->visible && w->appear < 0.01f) ||
+            m_mode != Mode::Desktop || !m_settings.sharpLayers || !m_windows.HasVisibleChrome(*w) || w->chromeShow < 0.01f) {
             m_xr.DestroySwapchain(it->second);
             it = m_chromeLayers.erase(it);
         } else {
@@ -4933,8 +4997,8 @@ void App::BuildLayers(const FrameState& frame, bool uiLayer) {
     // when desktopVrBackground is enabled while a VR session is running.
     const bool showVrLayer = m_mode == Mode::Vr || VrBackdropActive();
     if (showVrLayer && m_vrHasFrame && m_vrSwapchain.handle && canAddLayer()) {
-        const Pose head{{m_vrMeta.renderPose.orientation[0], m_vrMeta.renderPose.orientation[1],
-                         m_vrMeta.renderPose.orientation[2], m_vrMeta.renderPose.orientation[3]},
+        const Pose head{Normalize(Quat{m_vrMeta.renderPose.orientation[0], m_vrMeta.renderPose.orientation[1],
+                                       m_vrMeta.renderPose.orientation[2], m_vrMeta.renderPose.orientation[3]}),
                         {m_vrMeta.renderPose.position[0], m_vrMeta.renderPose.position[1], m_vrMeta.renderPose.position[2]}};
         const float ipd = m_vrMeta.ipd > 0.04f ? m_vrMeta.ipd : 0.063f;
         for (int eye = 0; eye < 2; eye++) {
@@ -4962,6 +5026,9 @@ void App::BuildLayers(const FrameState& frame, bool uiLayer) {
         m_underlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_vrLayer));
     }
 
+    // Window poses also come from saved layouts, animations and space changes.
+    // Keep the submitted rotation unit length without changing the tracked views.
+    auto windowPose = [](const Pose& p) { return ToXr({Normalize(p.orientation), p.position}); };
     if (m_statsLayerActive && canAddLayer()) {
         if (Window* w = m_windows.Find("stats")) {
             const void* next = nullptr;
@@ -4979,7 +5046,7 @@ void App::BuildLayers(const FrameState& frame, bool uiLayer) {
             q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
             q.subImage.swapchain = m_statsLayer.handle;
             q.subImage.imageRect.extent = {m_statsLayer.width, m_statsLayer.height};
-            q.pose = ToXr(w->pose);
+            q.pose = windowPose(w->pose);
             q.size = {w->widthM, w->HeightM()};
             m_quadLayers.push_back(q);
             m_overlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_quadLayers.back()));
@@ -5009,7 +5076,7 @@ void App::BuildLayers(const FrameState& frame, bool uiLayer) {
                 c.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
                 c.subImage.swapchain = it->second.handle;
                 c.subImage.imageRect.extent = {it->second.width, it->second.height};
-                c.pose = ToXr({w->pose.orientation, w->pose.Transform({0, 0, w->curveRadius})});
+                c.pose = windowPose({w->pose.orientation, w->pose.Transform({0, 0, w->curveRadius})});
                 c.radius = w->curveRadius;
                 const float arcW = std::min(w->widthM * scale, w->curveRadius * kPi * 1.9f);
                 const float hM = w->HeightM() * scale;
@@ -5026,7 +5093,7 @@ void App::BuildLayers(const FrameState& frame, bool uiLayer) {
                 q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
                 q.subImage.swapchain = it->second.handle;
                 q.subImage.imageRect.extent = {it->second.width, it->second.height};
-                q.pose = ToXr(w->pose);
+                q.pose = windowPose(w->pose);
                 q.size = {w->widthM * scale, w->HeightM() * scale};
                 m_quadLayers.push_back(q);
                 m_underlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_quadLayers.back()));
@@ -5060,7 +5127,7 @@ void App::BuildLayers(const FrameState& frame, bool uiLayer) {
                             c.subImage.swapchain = sc.handle;
                             c.subImage.imageRect.extent = {sc.width, sc.height};
                             // Cylinder centre sits `radius` in front of the window surface.
-                            c.pose = ToXr({w->pose.orientation, w->pose.Transform({0, 0, w->curveRadius})});
+                            c.pose = windowPose({w->pose.orientation, w->pose.Transform({0, 0, w->curveRadius})});
                             c.radius = w->curveRadius;
                             c.centralAngle = w->widthM / w->curveRadius;
                             c.aspectRatio = w->widthM / w->HeightM();
@@ -5073,7 +5140,7 @@ void App::BuildLayers(const FrameState& frame, bool uiLayer) {
                             q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
                             q.subImage.swapchain = sc.handle;
                             q.subImage.imageRect.extent = {sc.width, sc.height};
-                            q.pose = ToXr(w->pose);
+                            q.pose = windowPose(w->pose);
                             q.size = {w->widthM, w->HeightM()};
                             m_quadLayers.push_back(q);
                             m_underlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_quadLayers.back()));
@@ -5099,7 +5166,7 @@ void App::BuildLayers(const FrameState& frame, bool uiLayer) {
                     q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
                     q.subImage.swapchain = cit->second.handle;
                     q.subImage.imageRect.extent = {cit->second.width, cit->second.height};
-                    q.pose = ToXr(w->ChromePose());
+                    q.pose = windowPose(w->ChromePose());
                     q.size = {layout.pillPanelWidthM * scale, w->ChromeHeightM() * scale};
                     m_quadLayers.push_back(q);
                     m_underlays.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_quadLayers.back()));
