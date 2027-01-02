@@ -526,6 +526,7 @@ void Keyboard::DrawKeys(UiRenderer& R) {
             sub = d.Show(sub);
         }
         if (!k.np.empty() && !m_st.numlock) label = k.nplabel.empty() ? k.label : k.nplabel;
+        if (k.act == "super" && m_macMode) label = "Cmd";
         if (k.act == "shift" && capsOnShift && !lang.kana) label = "Caps";
         const float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
         const Color text = Pal("text");
@@ -749,7 +750,7 @@ void Keyboard::Size(Window& w) {
         // a new layout: no key is held across it
         for (int sl = 0; sl < 2; ++sl) {
             Slot& s = m_slots[sl];
-            if (s.clickModifier) Release(sl, m_now);
+            if (s.usedModifier) Release(sl, m_now);
             s.holdCaps = false;
             s.hover = s.held = s.ehold = s.flick = -1;
             s.swipe.reset();
@@ -816,7 +817,7 @@ void Keyboard::Input(const PointerState* hands, float now) {
 
 void Keyboard::Pressed(int sl, int h, float now) {
     Slot& s = m_slots[sl];
-    if (s.swipe || s.ehold >= 0 || s.flick >= 0 || s.clickModifier) Release(sl, now);  // finish the previous press
+    if (s.swipe || s.ehold >= 0 || s.flick >= 0 || s.usedModifier) Release(sl, now);  // finish the previous press
     if (m_repeat && m_repeat->slot != sl) {
         // a new key pressed: the old one stops repeating, like a real keyboard
         const int o = m_repeat->slot;
@@ -827,7 +828,7 @@ void Keyboard::Pressed(int sl, int h, float now) {
     const Key k = m_items[h].k;
     if (k.ghost && m_wordList.empty()) return;
     s.hover = s.held = h;
-    s.clickModifier = s.holdCaps = false;
+    s.usedModifier = s.holdCaps = false;
     s.pressedUntil = now + 0.09f;
     const bool big = k.act == "space" || k.act == "enter" || k.act == "back" || k.act == "tab" ||
                      (!k.bar && !k.pick && k.w >= 1.5f);
@@ -866,8 +867,10 @@ void Keyboard::Pressed(int sl, int h, float now) {
     } else {
         const std::string text = RepeatText(k);
         const uint16_t fnKey = m_st.fn ? FnKey(k.act) : 0;
+        const bool winShortcut = m_st.meta;
         Press(k);
         if (k.act == "shift" && m_st.shift) m_shiftLock.reset(new ShiftLock{sl, h, now + 0.6f});  // hold Shift: Caps Lock
+        if (winShortcut) return;  // don't repeat a bare letter after sending a shortcut
         if (Repeatable(k) || fnKey == VK_HOME || fnKey == VK_END || fnKey == VK_PGUP || fnKey == VK_PGDN || fnKey == VK_VOLUP ||
             fnKey == VK_VOLDOWN)
             m_repeat.reset(new Repeat{sl, h, text, fnKey ? std::to_string(fnKey) : "", now + 0.5f});
@@ -887,7 +890,7 @@ void Keyboard::Release(int sl, float now) {
         m_shiftTyped = false;
         m_st.shift = false;
     }
-    if (s.clickModifier && s.held >= 0 && s.held < int(m_items.size())) {
+    if (s.usedModifier && s.held >= 0 && s.held < int(m_items.size())) {
         const auto& act = m_items[s.held].k.act;
         if (!m_st.locks.count(act)) {
             if (act == "shift") m_st.shift = false;
@@ -896,7 +899,7 @@ void Keyboard::Release(int sl, float now) {
             if (act == "super") m_st.meta = false;
         }
     }
-    s.clickModifier = s.holdCaps = false;
+    s.usedModifier = s.holdCaps = false;
     s.held = -1;
     if (s.flick >= 0) FinishFlick(sl);
     if (s.swipe) FinishSwipe(sl, now);
@@ -984,7 +987,8 @@ void Keyboard::Timers(float now) {
     if (m_shiftLock && now >= m_shiftLock->at) {
         const ShiftLock sl = *m_shiftLock;
         m_shiftLock.reset();
-        if (m_slots[sl.slot].held == sl.item && m_slots[sl.slot].hover == sl.item && m_st.shift && !m_st.caps && !m_shiftTyped) {
+        if (m_slots[sl.slot].held == sl.item && m_slots[sl.slot].hover == sl.item && m_st.shift && !m_st.caps &&
+            !m_shiftTyped && !m_st.meta) {
             m_st.caps = true;  // Shift held: Caps Lock
             m_slots[sl.slot].holdCaps = true;
             m_st.shift = false;
@@ -1059,11 +1063,22 @@ bool Keyboard::LockTap(const std::string& name, bool on, float now) {
     return !on;
 }
 
+void Keyboard::ConsumeModifier(const char* act, bool& on) {
+    if (!on || m_st.locks.count(act)) return;
+    for (Slot& s : m_slots) {
+        if (s.held >= 0 && s.held < int(m_items.size()) && m_items[s.held].k.act == act) {
+            s.usedModifier = true;
+            return;  // the other hand can use this modifier until the first lets go
+        }
+    }
+    on = false;
+}
+
 void Keyboard::ModsUsed() {
     if (!m_st.locks.count("fn")) m_st.fn = false;
     if (!m_st.locks.count("ctrl")) m_st.ctrl = false;
     if (!m_st.locks.count("alt-mod")) m_st.altm = false;
-    if (!m_st.locks.count("super")) m_st.meta = false;
+    ConsumeModifier("super", m_st.meta);
     if (!m_st.caps) m_st.shift = false;
 }
 
@@ -1113,21 +1128,11 @@ std::vector<uint16_t> Keyboard::TakeClickModifiers() {
         }
     }
     auto mods = ModifierKeys(true, true);
-    auto consume = [&](const char* act, bool& on) {
-        if (!on || m_st.locks.count(act)) return;
-        for (Slot& s : m_slots) {
-            if (s.held >= 0 && s.held < int(m_items.size()) && m_items[s.held].k.act == act) {
-                s.clickModifier = true;
-                return;  // another hand can make several clicks before this one lets go
-            }
-        }
-        on = false;
-    };
     if (m_st.shift) m_shiftLock.reset();
-    consume("shift", m_st.shift);
-    consume("ctrl", m_st.ctrl);
-    consume("alt-mod", m_st.altm);
-    consume("super", m_st.meta);
+    ConsumeModifier("shift", m_st.shift);
+    ConsumeModifier("ctrl", m_st.ctrl);
+    ConsumeModifier("alt-mod", m_st.altm);
+    ConsumeModifier("super", m_st.meta);
     return mods;
 }
 
@@ -1256,7 +1261,9 @@ void Keyboard::Press(const Key& k, bool quiet) {
             }
         } else if (a == "fn") {
             m_st.fn = LockTap("fn", m_st.fn, m_now);
-        } else if (a == "start") {  // the Windows key
+        } else if (a == "super") {
+            m_st.meta = LockTap(a, m_st.meta, m_now);
+        } else if (a == "start") {  // open Start with a standalone Windows key
             Tap(VK_WIN, false, false);
         } else if (a == "numlock") {
             m_st.numlock = !m_st.numlock;
@@ -1331,15 +1338,12 @@ void Keyboard::Press(const Key& k, bool quiet) {
         if (ShiftHeld()) m_shiftTyped = true;  // Shift held down with the other hand: on until it's let go
         else m_st.shift = false;
     }
-    if (m_st.fn && k.act != "fn" && k.act != "ctrl" && k.act != "alt-mod" && k.act != "shift" && k.act != "caps" &&
-        !m_st.locks.count("fn"))
-        m_st.fn = false;  // Fn is for one key
-    if ((m_st.ctrl || m_st.altm || m_st.meta) && k.act != "ctrl" && k.act != "alt-mod" && k.act != "super" && k.act != "shift" &&
-        k.act != "caps" && k.act != "fn") {
-        // Ctrl / Alt / Super apply to the next key, then switch off (unless locked on with a double tap)
+    // Stack modifiers in any order. Only a non-modifier consumes the one-shot keys.
+    if (k.act != "fn" && k.act != "ctrl" && k.act != "alt-mod" && k.act != "super" && k.act != "shift" && k.act != "caps") {
+        if (!m_st.locks.count("fn")) m_st.fn = false;
         if (!m_st.locks.count("ctrl")) m_st.ctrl = false;
         if (!m_st.locks.count("alt-mod")) m_st.altm = false;
-        if (!m_st.locks.count("super")) m_st.meta = false;
+        ConsumeModifier("super", m_st.meta);
     }
 }
 

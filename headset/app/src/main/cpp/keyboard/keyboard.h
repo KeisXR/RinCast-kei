@@ -94,7 +94,7 @@ class Keyboard {
     };
     struct Slot {
         int hover = -1, held = -1;
-        bool clickModifier = false, holdCaps = false;
+        bool usedModifier = false, holdCaps = false;
         float pressedUntil = 0;
         std::unique_ptr<Swipe> swipe;
         int ehold = -1;
@@ -132,6 +132,7 @@ class Keyboard {
     std::string HeldVariant(const Key& k, const std::string& typed) const;
     std::string RepeatText(const Key& k) const;
     bool LockTap(const std::string& name, bool on, float now);
+    void ConsumeModifier(const char* act, bool& on);
     void ModsUsed();
     bool ShiftHeld() const;
     void Flash(const std::string& msg, float secs = 2.5f);
