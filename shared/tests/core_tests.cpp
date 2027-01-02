@@ -1381,6 +1381,20 @@ static void TestVideoReassemblyReorderAndLoss() {
         CHECK(s5.framesLost == 1);
         CHECK(s5.fragmentsLost == 1);
     }
+    // An urgent request already recovered the gap before periodic feedback.
+    sendFrag(10, 0, true);
+    sendFrag(10, 1, true);
+    CHECK(!r.Expire(NowNs(), 20'000'000LL));
+    // A keyframe can itself jump a gap. Still count the missing data.
+    sendFrag(11, 0);
+    sendFrag(12, 0, true);
+    sendFrag(12, 1, true);
+    CHECK(!r.Expire(NowNs(), 20'000'000LL));
+    const auto recovered = r.TakeStats();
+    CHECK(recovered.framesLost == 1 && recovered.fragmentsLost == 1);
+    sendFrag(14, 0);
+    sendFrag(14, 1);
+    CHECK(r.Expire(NowNs(), 20'000'000LL));
 }
 
 int main() {

@@ -78,6 +78,11 @@ if(MSVC)
 endif()
 add_test(NAME swapchain-state COMMAND swapchain-state-tests)
 
+add_executable(vr-frame-recovery-tests vr_frame_recovery_tests.cpp)
+target_compile_features(vr-frame-recovery-tests PRIVATE cxx_std_20)
+target_include_directories(vr-frame-recovery-tests PRIVATE ../app/src/main/cpp ../../shared/include)
+add_test(NAME vr-frame-recovery COMMAND vr-frame-recovery-tests)
+
 # Desktop VR background: bitrate-density adaptive blur math and settings persistence.
 add_executable(vr-backdrop-tests vr_backdrop_tests.cpp ../app/src/main/cpp/app/settings.cpp)
 target_compile_features(vr-backdrop-tests PRIVATE cxx_std_20)

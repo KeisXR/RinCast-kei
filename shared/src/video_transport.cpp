@@ -418,6 +418,9 @@ void VideoReassembler::FlushReady(std::unique_lock<std::mutex>& lock, int64_t no
             m_countedFrame = frameIndex;
             m_hasCounted = true;
         }
+        // The decoder can ask immediately on a gap. If the answer arrived
+        // before periodic feedback, don't ask again for the same loss.
+        if (resetChain) m_lostSinceExpire = false;
         m_lastComplete = frameIndex;
         m_hasComplete = true;
         m_stats.framesComplete++;

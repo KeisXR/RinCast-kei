@@ -78,6 +78,7 @@ class XrContext {
     bool Running() const { return m_running; }
     bool Focused() const { return m_state == XR_SESSION_STATE_FOCUSED; }
     bool Visible() const { return m_state == XR_SESSION_STATE_VISIBLE || m_state == XR_SESSION_STATE_FOCUSED; }
+    uint32_t ResumeGeneration() const { return m_resumeGeneration; }
 
     bool BeginFrame(FrameState& frame);
     // Renders into the eye swapchain image; returns false if acquisition failed.
@@ -170,6 +171,8 @@ class XrContext {
     XrSpace m_viewSpace = XR_NULL_HANDLE;
     XrSpace m_localSpace = XR_NULL_HANDLE;
     XrSessionState m_state = XR_SESSION_STATE_UNKNOWN;
+    uint32_t m_resumeGeneration = 0;
+    bool m_userPresent = true;
     bool m_running = false;
     bool m_mounted = true;
     int m_spaceGeneration = 0;

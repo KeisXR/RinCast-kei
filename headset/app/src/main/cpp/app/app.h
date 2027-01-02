@@ -37,6 +37,7 @@
 #include "rc/motion_field.h"
 #include "latency.h"
 #include "settings.h"
+#include "vr_frame_recovery.h"
 
 struct android_app;
 
@@ -271,6 +272,11 @@ class App {
     void UpdateTracking(const FrameState& frame);
     void UpdateBody(const FrameState& frame);
     void CreateVrSwapchain();
+    void InvalidateVrPicture();
+    void RestartVrDecoder();
+    void CheckVrProgress(bool render);
+    GLuint AcquireVrImage();
+    bool ReleaseVrImage();
     bool VrBackdropActive() const;
     void SyncVrBackground();
     float TargetVrBackdropBlurPx() const;
@@ -457,6 +463,11 @@ class App {
     float m_dockPopupAnchor = 0;             // px on the dock's canvas
     bool m_micMuted = false;                 // the dock's mute: the microphone stays open, nothing is sent
     int m_vrEyeWidth = 0, m_vrEyeHeight = 0;
+    int m_vrCodedWidth = 0, m_vrCodedHeight = 0;
+    float m_vrFps = 90.f;
+    VrFrameRecovery m_vrRecovery;
+    std::atomic<int64_t> m_vrLastInputNs{0};
+    bool m_vrImageFailed = false;
     rc::VideoCodec m_vrCodec = rc::VideoCodec::HEVC;
     // Foveated encoding: the stream's frames are squeezed (see rc::VrFoveationMetadata);
     // m_vrEyeWidth x m_vrEyeHeight is the size they're stretched back to.
