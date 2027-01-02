@@ -434,11 +434,10 @@ std::vector<Row> Data::TopRows(const std::optional<std::vector<Pair>>& num, bool
 Row Data::BottomFull(const std::string& bottomrow) const {
     const Row arrows = {Icon(1.1f, "left", "left"), Icon(1.1f, "up", "up"), Icon(1.1f, "down", "down"),
                         Icon(1.1f, "right", "right")};
-    if (bottomrow == "laptop")  // like a laptop: Ctrl in the corner, then Fn, Start, Alt
-        return Row{Mod("Ctrl", 1.4f, "ctrl"), Mod("Fn", 1.1f, "fn"), Mod("Start", 1.2f, "start"), Mod("Alt", 1.0f, "alt-mod"),
-                   Space(4.9f)} + arrows;
-    return Row{Mod(".?123", 1.4f, "p123"), Mod("Fn", 1.0f, "fn"), Mod("Ctrl", 1.1f, "ctrl"), Mod("Start", 1.2f, "start"),
-               Mod("Alt", 1.0f, "alt-mod"), Space(4.9f)} + arrows;
+    const Row lower = {Mod("Win", 1.2f, "super"), Mod("Alt", 1.0f, "alt-mod"), Space(3.7f), Mod("Start", 1.2f, "start")};
+    if (bottomrow == "laptop")
+        return Row{Mod("Ctrl", 1.4f, "ctrl"), Mod("Fn", 1.1f, "fn")} + lower + arrows;
+    return Row{Mod(".?123", 1.4f, "p123"), Mod("Fn", 1.0f, "fn"), Mod("Ctrl", 1.1f, "ctrl")} + lower + arrows;
 }
 
 bool Data::IsIso(const Lang& lang) const { return !m_ansi.count(lang.code) && !lang.kana; }
@@ -590,8 +589,8 @@ std::vector<Row> Data::AdvancedRows(const Lang& lang, const std::string& fmt, co
         for (int n = g * 4 + 1; n <= g * 4 + 4; n++) fkeys.push_back(Mod("F" + std::to_string(n), 1, "f" + std::to_string(n), true));
         if (g < 2) fkeys.push_back(Spacer(0.5f));
     }
-    const Row bottom = {Mod("Ctrl", 1.5f, "ctrl"), Mod("Start", 1.25f, "start"), Mod("Alt", 1.25f, "alt-mod"), Space(6.5f),
-                        Mod("Alt", 1.25f, "alt-mod"), Mod("Fn", 1.0f, "fn"), Mod("Ctrl", 1.5f, "ctrl")};
+    const Row bottom = {Mod("Ctrl", 1.5f, "ctrl"), Mod("Win", 1.25f, "super"), Mod("Alt", 1.25f, "alt-mod"), Space(5.25f),
+                        Mod("Start", 1.25f, "start"), Mod("Alt", 1.25f, "alt-mod"), Mod("Fn", 1.0f, "fn"), Mod("Ctrl", 1.5f, "ctrl")};
     std::vector<Row> main = {fkeys};
     for (size_t i = 1; i < 5 && i < rows.size(); i++) main.push_back(rows[i]);
     main.push_back(bottom);
