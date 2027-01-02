@@ -219,7 +219,7 @@ struct KeyboardInputTest {
         auto press = [&](int hand, const char* name) {
             for (int i = 0; i < int(kb.m_items.size()); ++i) {
                 const auto& key = kb.m_items[i].k;
-                if (key.label == name || key.ch == name) {
+                if (key.label == name || key.ch == name || key.act == name) {
                     kb.m_now += 0.1f;
                     kb.Pressed(hand, i, kb.m_now);
                     return;
@@ -265,6 +265,15 @@ struct KeyboardInputTest {
         expect({win, 9, -9, -win});
         tap("Start");
         expect({win, -win});
+
+        constexpr int home = 0x24, left = 0x25;
+        for (bool fnFirst : {true, false}) {
+            tap(fnFirst ? "Fn" : "Win");
+            tap(fnFirst ? "Win" : "Fn");
+            tap("left");
+            tap("left");  // both modifiers were consumed by the first arrow
+            expect({win, home, -home, -win, left, -left});
+        }
     }
 
     static void Run(const std::string& language, bool legacySetting) {

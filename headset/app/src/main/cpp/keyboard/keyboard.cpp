@@ -1338,12 +1338,9 @@ void Keyboard::Press(const Key& k, bool quiet) {
         if (ShiftHeld()) m_shiftTyped = true;  // Shift held down with the other hand: on until it's let go
         else m_st.shift = false;
     }
-    if (m_st.fn && k.act != "fn" && k.act != "ctrl" && k.act != "alt-mod" && k.act != "shift" && k.act != "caps" &&
-        !m_st.locks.count("fn"))
-        m_st.fn = false;  // Fn is for one key
-    if ((m_st.ctrl || m_st.altm || m_st.meta) && k.act != "ctrl" && k.act != "alt-mod" && k.act != "super" && k.act != "shift" &&
-        k.act != "caps" && k.act != "fn") {
-        // Ctrl / Alt / Super apply to the next key, then switch off (unless locked on with a double tap)
+    // Stack modifiers in any order. Only a non-modifier consumes the one-shot keys.
+    if (k.act != "fn" && k.act != "ctrl" && k.act != "alt-mod" && k.act != "super" && k.act != "shift" && k.act != "caps") {
+        if (!m_st.locks.count("fn")) m_st.fn = false;
         if (!m_st.locks.count("ctrl")) m_st.ctrl = false;
         if (!m_st.locks.count("alt-mod")) m_st.altm = false;
         ConsumeModifier("super", m_st.meta);
