@@ -197,6 +197,44 @@ static void TestStackChrome(float radius) {
 }
 
 int main() {
+    // A linked screen accumulates a rotation delta on every grip update. A
+    // non-unit orientation on its chrome quad can invalidate the whole frame.
+    {
+        WindowManager wm;
+        Window* a = wm.Create("a", WindowKind::Video);
+        Window* b = wm.Create("b", WindowKind::Video);
+        a->visible = b->visible = true;
+        a->appear = b->appear = 1;
+        a->snapGroup = b->snapGroup = 1;
+        a->pose.position = {0, 0, -1.5f};
+        b->pose = {Quat::Yaw(-0.3f), {1.5f, 0, -1.3f}};
+        const Pose relative = a->pose.Inverse() * b->pose;
+        WindowManager::HandRay hands[2]{};
+        WindowHit hits[2]{};
+        auto& hand = hands[0];
+        hand.valid = hand.gripDown = hand.gripPressed = true;
+        hand.dir = {0, 0, -1};
+        constexpr float dt = 1.f / 120.f;
+        wm.Update(hands, {}, dt, 0, hits);
+        Check(wm.GripGrabbed(0), "long drag grabbed the first monitor");
+        hand.gripPressed = false;
+        float worst = 0;
+        for (int i = 1; i <= 1200; ++i) {
+            const float t = i * dt;
+            hand.aim.orientation =
+                Quat::Yaw(0.5f * std::sin(t)) * Quat::AxisAngle({1, 0, 0}, 0.8f * std::sin(2 * t));
+            wm.Update(hands, {}, dt, t, hits);
+            const Quat q = b->ChromePose().orientation;
+            const float n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            Check(std::isfinite(n2), "linked rotation stays finite");
+            worst = std::max(worst, std::fabs(n2 - 1.f));
+        }
+        std::printf("Peak linked rotation squared-norm error: %.9g\n", worst);
+        Check(worst < 1e-6f, "linked monitor rotation stays normalized during a long drag");
+        const Pose after = a->pose.Inverse() * b->pose;
+        Check(Near(after.position, relative.position) && Near(after.Forward(), relative.Forward()),
+              "long drag preserves the linked layout");
+    }
     TestStackChrome(0);
     TestStackChrome(1.5f);
     TestAlternatingGrabs(2);

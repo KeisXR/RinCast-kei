@@ -118,11 +118,13 @@ void WindowManager::RenderChrome(Window& w, HitZone hover) {
     glBindTexture(GL_TEXTURE_2D, w.chromeRt.color.id);
     glGenerateMipmap(GL_TEXTURE_2D);
     w.chromeHash = h;
+    w.chromeRedrawn = true;
 }
 
 void WindowManager::RenderCanvases(float dt, float time) {
     for (auto& wp : m_windows) {
         Window& w = *wp;
+        w.chromeRedrawn = false;
         if (w.appear < 0.01f && !w.visible) continue;
         if (w.canvasLayer) continue;
         if (HasVisibleChrome(w) && w.chromeShow > 0.01f) RenderChrome(w, m_chromeHover[w.id]);
@@ -217,6 +219,7 @@ void WindowManager::Draw(SceneRenderer& scene, const DesktopPostProcess& videoPo
                 c.height = w->ChromeHeightM() * s;
                 c.texture = w->chromeRt.color.id;
                 c.opacity = w->appear * w->chromeShow;
+                c.holePunch = c.holeFromAlpha = w->chromeLayerBacked;
                 scene.Panel(c);
             }
             if (w->resizable && m_resizeLeftRt.fbo && m_resizeRightRt.fbo) {

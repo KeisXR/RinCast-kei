@@ -6,6 +6,8 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
 
 ### Fixed
 
+- Curved keyboards and monitor controls now use OpenXR layers when available
+  with sharp text enabled. Invalid eye poses are skipped during tracking recovery.
 - Magnetically linked screens keep their relative positions when you switch grips or
   grab them mid-snap. Controls on stacked screens move clear of the screen below.
 - On the Standard and Full virtual keyboards, tap Win, Shift and S in sequence

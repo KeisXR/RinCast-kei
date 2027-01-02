@@ -16,6 +16,7 @@
 
 #include "../gfx/gl.h"
 #include "../gfx/math.h"
+#include "swapchain_state.h"
 
 struct android_app;
 
@@ -41,6 +42,7 @@ struct XrSwapchainGl {
     GLuint depth = 0;
     uint32_t acquired = 0;
     bool hasAcquired = false;
+    SwapchainAcquireState acquireState;
 };
 
 struct EyeView {
@@ -54,6 +56,8 @@ struct FrameState {
     XrTime predictedDisplayTime = 0;
     XrDuration period = 0;
     bool shouldRender = false;
+    bool viewsValid = false;
+    XrViewStateFlags viewFlags = 0;
     EyeView eyes[2];
     Pose head;
     bool headValid = false;
@@ -78,15 +82,15 @@ class XrContext {
     bool BeginFrame(FrameState& frame);
     // Renders into the eye swapchain image; returns false if acquisition failed.
     bool BindEye(int eye);
-    void EndFrame(const FrameState& frame, const std::vector<const XrCompositionLayerBaseHeader*>& underlays,
-                  bool projectionHasAlpha, const std::vector<const XrCompositionLayerBaseHeader*>& overlays,
-                  bool eyeLayer = true);
+    XrResult EndFrame(const FrameState& frame, const std::vector<const XrCompositionLayerBaseHeader*>& underlays,
+                      bool projectionHasAlpha, const std::vector<const XrCompositionLayerBaseHeader*>& overlays,
+                      bool eyeLayer = true);
 
     bool CreateSwapchain(int width, int height, int64_t format, int arraySize, bool withDepth, XrSwapchainGl& out,
                          int mipCount = 1);
     void DestroySwapchain(XrSwapchainGl& sc);
-    GLuint AcquireImage(XrSwapchainGl& sc);   // returns FBO
-    void ReleaseImage(XrSwapchainGl& sc);
+    GLuint AcquireImage(XrSwapchainGl& sc, XrDuration timeout = 100'000'000LL);   // returns FBO
+    bool ReleaseImage(XrSwapchainGl& sc);
 
     bool LocateSpace(XrSpace space, XrTime time, Pose& pose, Vec3* linVel = nullptr, Vec3* angVel = nullptr);
 
@@ -117,6 +121,8 @@ class XrContext {
     // before the session runs. Call from the thread that runs the session (the GL thread).
     void RegisterWorkerThread(int32_t tid);
     bool PassthroughActive() const { return m_passthroughActive; }
+    bool PassthroughLayerActive() const { return m_passthroughActive && m_passthroughLayer != XR_NULL_HANDLE; }
+    uint32_t MaxLayerCount() const { return m_maxLayerCount; }
 
     XrInstance Instance() const { return m_instance; }
     XrSession Session() const { return m_session; }
@@ -175,7 +181,11 @@ class XrContext {
     std::vector<std::string> m_extensions;
     std::string m_runtimeName;
     uint32_t m_recommendedWidth = 0, m_recommendedHeight = 0;
+    uint32_t m_maxLayerCount = XR_MIN_COMPOSITION_LAYERS_SUPPORTED;
     XrSwapchainGl m_eyes[2];
+    EyeView m_lastEyes[2]{};
+    bool m_haveLastEyes = false;
+    int64_t m_lastInvalidViewsLogNs = 0;
     void ApplyPendingWorkers();
 
     std::vector<float> m_refreshRates;

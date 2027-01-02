@@ -321,7 +321,7 @@ class App {
     // A monitor's latest picture into its layer image, through the desktop adjustments.
     void BlitMonitor(uint16_t slot, VideoDecoder& dec);
     void RenderEyes(const FrameState& frame, float dt);
-    void BuildLayers(const FrameState& frame);
+    void BuildLayers(const FrameState& frame, bool uiLayer);
     void SendHello();
     void CreateWindows();
     void DisconnectNow();
@@ -469,10 +469,12 @@ class App {
     void UpdateStatsLayer(Window* stats, bool active, float dt);
     XrSwapchainGl m_statsLayer;
     bool m_statsLayerActive = false;
-    // Menus and other UI windows as compositor layers, like the monitors: drawn into the eye
-    // images they went through two resamplings and looked blurry next to them.
-    void UpdateUiLayers();
+    // Menus, curved keyboard, and monitor chrome pills as compositor layers, like the monitors:
+    // drawn into the eye images they went through two resamplings and looked blurry/lagged next to them.
+    void UpdateUiLayers(bool shouldRender, bool uiLayer);
+    void LogUiProbe(const FrameState& frame, int64_t wokeNs, XrResult result);
     std::map<std::string, XrSwapchainGl> m_uiLayers;
+    std::map<std::string, XrSwapchainGl> m_chromeLayers;
     int64_t m_statsDrawnNs = 0;
     bool m_vrUpscaleSetting = false;  // the setting m_vrSwapchain was made for
     bool m_vrUpscaled = false;        // m_vrSwapchain is sized for the upscaler
@@ -680,11 +682,20 @@ class App {
     // -1: not applied to the running session yet.
     void ApplyPerformanceLevels();
     int m_perfApplied = -1;
+    double m_retryChromeAt = 0;
+    int m_uiProbe = 0;
+    struct {
+        int64_t start = 0;
+        int frames = 0, untracked = 0, rejected = 0, keyboard = 0, layered = 0;
+        float maxMove = 0, maxTurn = 0;
+        Pose previous;
+        bool havePrevious = false;
+    } m_uiSample;
 
-    // Layers built each frame (storage must outlive EndFrame)
-    std::vector<XrCompositionLayerQuad> m_quadLayers;
-    std::vector<XrCompositionLayerCylinderKHR> m_cylinderLayers;
-    std::vector<XrCompositionLayerSettingsFB> m_layerSettings;
+    // Layers built each frame (deque storage: push_back never invalidates pointers held by m_underlays/m_overlays)
+    std::deque<XrCompositionLayerQuad> m_quadLayers;
+    std::deque<XrCompositionLayerCylinderKHR> m_cylinderLayers;
+    std::deque<XrCompositionLayerSettingsFB> m_layerSettings;
     XrCompositionLayerProjection m_vrLayer{};
     XrCompositionLayerProjectionView m_vrViews[2]{};
     std::vector<const XrCompositionLayerBaseHeader*> m_underlays;
