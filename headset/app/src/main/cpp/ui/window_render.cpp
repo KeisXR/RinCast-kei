@@ -224,7 +224,7 @@ void WindowManager::Draw(SceneRenderer& scene, const DesktopPostProcess& videoPo
             }
             if (w->resizable && m_resizeLeftRt.fbo && m_resizeRightRt.fbo) {
                 const HitZone hover = m_chromeHover.count(w->id) ? m_chromeHover.at(w->id) : HitZone::None;
-                const float cornerW = layout.resizeLeftX1 - (-w->widthM * 0.5f);
+                const float cornerW = layout.resizeWidthM;
                 for (bool left : {true, false}) {
                     const HitZone targetZone = left ? HitZone::ResizeLeft : HitZone::ResizeRight;
                     const float alpha = hover == targetZone ? 0.95f : (hover != HitZone::None ? 0.45f : 0.28f);

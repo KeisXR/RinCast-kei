@@ -15,6 +15,7 @@
 namespace rv {
 
 enum class WindowKind { Ui, Video };
+enum class ChromeEdge { Bottom, Top, Right, Left };
 enum class HitZone { None, Content, Handle, ResizeLeft, ResizeRight, Close, Tilt, Pin, Recenter, Unlink };
 
 struct Window {
@@ -31,7 +32,8 @@ struct Window {
     float curveRadius = 0;       // meters, 0 = flat
     bool movable = true;
     bool resizable = true;
-    bool showChrome = true;      // handle / chrome pill under the window
+    bool showChrome = true;
+    ChromeEdge chromeEdge = ChromeEdge::Bottom;  // free edge for the pill and resize handles
     bool pinnable = false;
     bool pinned = false;         // legacy dock-pinning; kept for backwards compatibility
     bool closable = false;       // a close (hide) button on the chrome pill (WindowManager::onClose)
@@ -77,12 +79,14 @@ struct Window {
 
     float HeightM() const { return widthM * aspect; }
     // PC monitors are big and sit further away than menus: their chrome (the pill and resize
-    // corners under them) is drawn larger so it is as easy to read and hit. A fixed physical size
+    // corners) is drawn larger so it is as easy to read and hit. A fixed physical size
     // all the same: it doesn't stretch as the screen is resized.
     static constexpr float kVideoChromeScale = 1.5f;
     float ChromeScale() const { return kind == WindowKind::Video ? kVideoChromeScale : 1.0f; }
     float ChromeGapM() const { return 0.022f * ChromeScale(); }
     float ChromeHeightM() const { return 0.060f * ChromeScale(); }
+    bool SideChrome() const { return chromeEdge == ChromeEdge::Right || chromeEdge == ChromeEdge::Left; }
+    float ChromeSpanM() const { return SideChrome() ? HeightM() : widthM; }
     Pose ChromePose() const;
 };
 
@@ -121,8 +125,9 @@ struct ChromeItem {
 struct ChromePillLayout {
     float pillX0 = 0, pillX1 = 0;     // physical meters
     float pillPanelWidthM = 0;        // pill width + anti-aliasing margin (meters)
-    float resizeLeftX1 = 0;           // -w.widthM/2 .. resizeLeftX1
-    float resizeRightX0 = 0;          // resizeRightX0 .. +w.widthM/2
+    float resizeLeftX1 = 0;           // -ChromeSpanM()/2 .. resizeLeftX1
+    float resizeRightX0 = 0;          // resizeRightX0 .. +ChromeSpanM()/2
+    float resizeWidthM = 0;
     bool hasHandle = false;
     std::vector<ChromeItem> items;
 };
@@ -240,6 +245,7 @@ class WindowManager {
     void PurgeRemoved();
     void TriggerHaptic(int hand, float strength = 0.15f, float duration = 0.015f);
     Window* ResolveGrabTarget(Window* w);
+    void UpdateChromeEdges();
     Pose ResizeCornerPose(const Window& w, bool left, float cornerWidthM) const;
     // Applies `mover`'s move to the rest of its legacy dock/pinned group.
     void MoveGroup(const Window& mover, const Pose& before);
@@ -247,6 +253,8 @@ class WindowManager {
     // A size change scales every member's curve radius too (the mover's included), so the cluster
     // keeps one shape instead of each screen bending on its own.
     void MoveCluster(Window& mover, const Pose& before, float widthBefore, const Window* skip = nullptr);
+    void FinishClusterAnimations(const Window& w);
+    SnapWindowDesc SettledSnapDesc(const Window& w) const;
     // Evaluates magnetic screen-to-screen snap preview with hysteresis and applies tactile detent pull.
     void UpdateSnapPreview(Window& w, Pose& targetPose, float& desiredWidth, const Vec3& headPos);
     // With controllers the grip moves any window from anywhere on it, so the center handle bar is hidden
