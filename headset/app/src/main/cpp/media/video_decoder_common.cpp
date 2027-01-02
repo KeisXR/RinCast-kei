@@ -46,6 +46,7 @@ void VideoDecoder::Submit(uint32_t frameIndex, bool keyframe, bool recovery, std
     // frame to resume from: a keyframe, or a recovery frame that only references
     // frames up to LastGoodFrame().
     if (keyframe) {
+        if (m_vrStream && !m_hadKeyframe) m_startupUntilNs = receivedNs + 150'000'000LL;
         m_hadKeyframe = true;
         m_seenKeyframe = true;
     } else if (recovery && m_hadKeyframe) {
@@ -62,7 +63,7 @@ void VideoDecoder::Submit(uint32_t frameIndex, bool keyframe, bool recovery, std
     }
     // Never build a backlog: if the decoder falls behind, drop what is queued (the
     // chain then ends at the last frame MediaCodec got; a keyframe starts a new one).
-    if (m_queue.size() > 6) {
+    if (InputQueueFull(m_queue.size(), keyframe, receivedNs, m_startupUntilNs)) {
         m_queue.clear();
         if (!keyframe) {
             m_lastFrameIndex = m_lastQueued;

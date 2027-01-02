@@ -5,6 +5,14 @@
 
 namespace rv {
 
+// At 144 Hz seven frames arrive in 49 ms, sometimes before MediaCodec has
+// even started. Preserve the first keyframe's prediction chain during that
+// short startup burst. Keep the usual low bound once playback is underway.
+inline bool InputQueueFull(size_t queued, bool keyframe, int64_t receivedNs, int64_t startupUntilNs) {
+    if (queued < 7) return false;
+    return keyframe || receivedNs >= startupUntilNs || queued >= 20;
+}
+
 // Returns the maximum number of held decoder output buffers remaining so total queued pictures
 // (held buffers + 1 live image currently in AImageReader if not stale) stay within `keepTotal`.
 inline size_t MaxHeldForTotal(size_t keepTotal, int64_t inReaderSinceNs, int64_t nowNs,

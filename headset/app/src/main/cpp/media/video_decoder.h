@@ -165,6 +165,7 @@ class VideoDecoder {
     std::thread m_inputThread;
     std::thread m_outputThread;
     bool m_hadKeyframe = false;     // the decoder has been started from a keyframe
+    int64_t m_startupUntilNs = 0;   // brief input queue allowance for VR codec startup
     bool m_seenKeyframe = false;    // the chain since then is unbroken
     uint32_t m_lastFrameIndex = 0;  // last frame accepted into the chain
     std::atomic<uint32_t> m_lastQueued{0};  // last frame actually given to MediaCodec

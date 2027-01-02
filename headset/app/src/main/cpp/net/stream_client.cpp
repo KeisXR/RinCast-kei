@@ -245,6 +245,8 @@ void StreamClient::Disconnect() {
     m_connection.reset();
     std::lock_guard sl(m_streamsMutex);
     m_streams.clear();
+    m_pendingKeyframe.clear();
+    m_feedbackNow = false;
     if (m_state != State::Failed) m_state = State::Idle;
 }
 
@@ -364,6 +366,7 @@ void StreamClient::ResetStream(uint8_t streamId) {
     std::lock_guard lock(m_streamsMutex);
     m_streams.erase(streamId);
     m_pendingKeyframe[streamId] = true;
+    m_feedbackNow = true;
 }
 
 void StreamClient::ReportDecode(uint8_t streamId, double decodeMs, double latencyMs) {
@@ -396,11 +399,15 @@ void StreamClient::OnPacket(rc::PacketType type, const uint8_t* payload, size_t 
                             std::memcpy(&m, f.metadata.data(), sizeof(m));
                             sentNs = m.pcEncodeEndNs;
                         }
-                        if (sentNs) {
+                        const bool recovered = (f.flags & (rc::kVideoKeyframe | rc::kVideoRecovery)) != 0;
+                        if (sentNs || recovered) {
                             std::lock_guard lock(m_streamsMutex);
+                            // Cancel a queued retry before handing the picture to the
+                            // decoder. It can request another if this one is unusable.
+                            if (recovered) m_pendingKeyframe[f.streamId] = false;
                             // First fragment: how late the frame started arriving is the queue in front of
                             // it. Its own transfer time (large frames on a slow link) isn't a queue.
-                            m_streams[f.streamId].delay.Add(f.firstFragmentNs - sentNs, f.completeNs);
+                            if (sentNs) m_streams[f.streamId].delay.Add(f.firstFragmentNs - sentNs, f.completeNs);
                         }
                         if (m_cb.onVideoFrame) m_cb.onVideoFrame(std::move(f));
                     });
@@ -489,7 +496,9 @@ void StreamClient::SendFeedback(bool urgentOnly) {
             feedback.push_back(fb);
         }
         for (auto& [id, pending] : m_pendingKeyframe) {
-            if (pending && !m_streams.count(id)) {
+            // ReportDecode may have recreated the stats entry before any packets arrived.
+            auto it = m_streams.find(id);
+            if (pending && (it == m_streams.end() || !it->second.reassembler)) {
                 rc::VideoFeedbackPayload fb{};
                 fb.streamId = id;
                 fb.requestKeyframe = 1;

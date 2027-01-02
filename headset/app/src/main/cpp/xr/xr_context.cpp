@@ -155,6 +155,7 @@ bool XrContext::CreateInstance(android_app* app, const std::vector<const char*>&
                             XR_MNDX_EGL_ENABLE_EXTENSION_NAME,
 #endif
                             XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME,
+                            XR_EXT_USER_PRESENCE_EXTENSION_NAME,
                             XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME,
                             XR_FB_PASSTHROUGH_EXTENSION_NAME,
                             XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME,
@@ -449,7 +450,9 @@ void XrContext::Shutdown() {
 }
 
 void XrContext::HandleStateChange(XrSessionState state) {
+    const bool wasVisible = Visible();
     m_state = state;
+    if (!wasVisible && Visible()) ++m_resumeGeneration;
     RC_LOGI("Session state %d", int(state));
     if (state == XR_SESSION_STATE_READY) {
         XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
@@ -551,9 +554,15 @@ bool XrContext::PollEvents() {
             }
             case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
                 return false;
-            default:
-                // XR_TYPE_EVENT_DATA_USER_PRESENCE_CHANGED_EXT would land here on newer runtimes.
+            case XR_TYPE_EVENT_DATA_USER_PRESENCE_CHANGED_EXT: {
+                const auto* e = reinterpret_cast<XrEventDataUserPresenceChangedEXT*>(&ev);
+                if (e->session == m_session) {
+                    if (!m_userPresent && e->isUserPresent) ++m_resumeGeneration;
+                    m_userPresent = e->isUserPresent;
+                }
                 break;
+            }
+            default: break;
         }
         ev = {XR_TYPE_EVENT_DATA_BUFFER};
     }

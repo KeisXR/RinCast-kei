@@ -79,8 +79,8 @@ class VideoReassembler {
     void HandleFragment(const uint8_t* payload, size_t size);
     void HandleParity(const uint8_t* payload, size_t size);
 
-    // Drops frames that have been pending for too long. Returns true if a frame
-    // was lost since the last call (=> caller should request a keyframe).
+    // Drops expired frames. Returns true if a new loss still needs recovery.
+    // TakeStats counts the loss even if a recovery frame has already arrived.
     bool Expire(int64_t nowNs, int64_t timeoutNs);
 
     // Returns and resets the accumulated statistics.

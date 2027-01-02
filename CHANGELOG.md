@@ -6,6 +6,10 @@ Notable changes to RinCast. Versions follow [Semantic Versioning](https://semver
 
 ### Fixed
 
+- Putting the headset back on refreshes the VR picture, including the desktop
+  background. A missed OpenXR image no longer pairs an old picture with a new
+  head pose. VR startup and recovery after packet loss also avoid redundant
+  decoder work and keyframe requests.
 - Curved keyboards and monitor controls now use OpenXR layers when available
   with sharp text enabled. Invalid eye poses are skipped during tracking recovery.
 - Magnetically linked screens keep their relative positions when you switch grips or
