@@ -200,6 +200,73 @@ struct KeyboardInputTest {
         expect({18, 1001, 1002, -1001, -1002, -18});
     }
 
+    static void WindowsShortcuts(const char* language, const char* layout, const char* bottom) {
+        Keyboard kb;
+        kb.Conf().sound = "off";
+        kb.Conf().lang = language;
+        kb.Conf().layout = layout;
+        kb.Conf().bottom = bottom;
+        kb.ConfChanged();
+        Window window;
+        kb.Size(window);
+        std::vector<int> keys;
+        kb.m_out.key = [&](uint16_t vk, bool down) { keys.push_back(down ? vk : -int(vk)); };
+        kb.m_out.text = [](const std::string&, bool) { throw std::runtime_error("shortcut sent text"); };
+        auto expect = [&](std::vector<int> sequence) {
+            if (keys != sequence) throw std::runtime_error("unexpected Windows shortcut sequence");
+            keys.clear();
+        };
+        auto press = [&](int hand, const char* name) {
+            for (int i = 0; i < int(kb.m_items.size()); ++i) {
+                const auto& key = kb.m_items[i].k;
+                if (key.label == name || key.ch == name) {
+                    kb.m_now += 0.1f;
+                    kb.Pressed(hand, i, kb.m_now);
+                    return;
+                }
+            }
+            throw std::runtime_error(std::string("missing keyboard key: ") + name);
+        };
+        auto tap = [&](const char* name) { press(0, name); kb.Release(0, kb.m_now); };
+        constexpr int win = 0x5B, shift = 0x10;
+        tap("Win");
+        tap("Shift");
+        expect({});  // no standalone Win before the shortcut
+        tap("s");
+        tap("s");
+        expect({win, shift, 'S', -'S', -shift, -win, 'S', -'S'});
+
+        press(1, "Win");
+        tap("Shift");
+        tap("s");
+        tap("d");
+        kb.Release(1, kb.m_now);
+        tap("d");
+        expect({win, shift, 'S', -'S', -shift, -win, win, 'D', -'D', -win, 'D', -'D'});
+
+        tap("Win");
+        press(1, "Shift");
+        kb.Timers(kb.m_now += 1);  // aiming with the other hand must not enable Caps Lock
+        press(0, "s");
+        kb.Timers(kb.m_now += 1);  // no bare S from key repeat
+        kb.Release(0, kb.m_now);
+        kb.Release(1, kb.m_now);
+        expect({win, shift, 'S', -'S', -shift, -win});
+
+        tap("Win");
+        tap("Win");  // double tap locks Win like Ctrl
+        tap("d");
+        tap("d");
+        tap("Win");
+        tap("d");
+        expect({win, 'D', -'D', -win, win, 'D', -'D', -win, 'D', -'D'});
+        tap("Win");
+        tap("Tab");
+        expect({win, 9, -9, -win});
+        tap("Start");
+        expect({win, -win});
+    }
+
     static void Run(const std::string& language, bool legacySetting) {
         Keyboard kb;
         std::vector<int> keys;
@@ -258,6 +325,10 @@ int main() {
     if (!rv::kb::Data::Get().Load(rv::Assets{})) return 1;
     rv::kb::KeyboardInputTest::Placement();
     rv::kb::KeyboardInputTest::Clicks();
-    for (auto language : {"ja-JP-r", "en-US"})
+    for (auto language : {"ja-JP-r", "en-US"}) {
+        rv::kb::KeyboardInputTest::WindowsShortcuts(language, "full", "default");
+        rv::kb::KeyboardInputTest::WindowsShortcuts(language, "full", "laptop");
+        rv::kb::KeyboardInputTest::WindowsShortcuts(language, "advanced", "default");
         for (bool legacySetting : {false, true}) rv::kb::KeyboardInputTest::Run(language, legacySetting);
+    }
 }
