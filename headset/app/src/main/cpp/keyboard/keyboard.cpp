@@ -127,6 +127,39 @@ Pose Keyboard::PlaceInFront(const Pose& head) const {
     return p;
 }
 
+Pose Keyboard::PlaceBelow(const Pose& head, const Window& monitor, const Window* dock, float heightM) const {
+    const Data& d = Data::Get();
+    const Vec3 center = monitor.pose.position - head.position;
+    // Stay level when seated, but use the viewer's own up for a ceiling display.
+    const Vec3 up = std::fabs(Normalize(center).y) > 0.8f ? head.Up() : Vec3{0, 1, 0};
+    const Vec3 forward = Normalize(center - up * Dot(center, up));
+    const Vec3 right = Cross(forward, up);
+    const auto pitch = [&](Vec3 v) { return std::atan2(-Dot(v, up), Dot(v, forward)); };
+    constexpr float deg = kPi / 180.f;
+    const float distance = std::clamp(Length(center) * 0.8f, 0.55f, d.distance);
+    const float tilt = d.tilt * deg;
+    // Align the keyboard's top edge as seen from the eyes. A far monitor
+    // should not take the keys out of reach or leave them over the picture.
+    const float half = heightM * 0.5f;
+    const float above = std::atan2(half * std::cos(tilt), distance + half * std::sin(tilt));
+    const float chrome = monitor.showChrome ? monitor.ChromeGapM() + monitor.ChromeHeightM() : 0;
+    const Vec3 bottom = center - monitor.pose.Up() * (monitor.HeightM() * 0.5f + chrome);
+    float down = pitch(bottom) + deg + above;
+    // Leave the dock buttons reachable if they sit immediately below the monitor.
+    if (dock && dock->visible) {
+        const Vec3 delta = dock->pose.position - head.position;
+        const float depth = Dot(delta, forward);
+        if (depth > 0 && std::fabs(Dot(delta, right)) < dock->widthM * 0.5f &&
+            std::fabs(pitch(delta) - down) < above + std::atan2(dock->HeightM() * 0.5f, depth)) {
+            down = pitch(delta - dock->pose.Up() * (dock->HeightM() * 0.5f)) + above;
+        }
+    }
+    // Limit the drop for oversized or unusually low displays.
+    down = std::clamp(down, -10.f * deg, 40.f * deg);
+    const Vec3 dir = forward * std::cos(down) - up * std::sin(down);
+    return {LookRotation(dir, up) * Quat::AxisAngle({1, 0, 0}, -tilt), head.position + dir * distance};
+}
+
 // ---------------------------------------------------------------------------------------
 // Images: the icon sheet, and the emoji (loaded when they're first needed)
 // ---------------------------------------------------------------------------------------

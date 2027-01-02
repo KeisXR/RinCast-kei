@@ -267,6 +267,7 @@ class App {
     void UpdateInput(const FrameState& frame, float dt);
     // Lets go of every PC mouse button the lasers hold down, and ends a drag on a monitor.
     void ReleaseDesktopButtons();
+    Pose KeyboardOpenPose(Window& keyboard);
     void UpdateTracking(const FrameState& frame);
     void UpdateBody(const FrameState& frame);
     void CreateVrSwapchain();
@@ -446,6 +447,7 @@ class App {
     bool m_desktopStartPending = false;      // waiting for the PC's monitor list to choose from
     bool m_desktopStreamsDirty = false;      // which monitors are shown changed: ask the PC next frame
     int m_focusedHost = kPrimaryHost;
+    std::string m_lastInputMonitor;  // MonitorKey, independent of stream order
     bool m_primaryAudioMuted = false;
     std::string m_lastClipboardText;
     int m_lastClipboardHost = -1;

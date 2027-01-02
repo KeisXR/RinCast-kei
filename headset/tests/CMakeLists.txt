@@ -79,6 +79,7 @@ add_test(NAME vr-backdrop COMMAND vr-backdrop-tests)
 set(RINCAST_GLES_HEADERS "" CACHE PATH "Directory containing EGL/, GLES2/, GLES3/ and KHR/ headers")
 if(RINCAST_GLES_HEADERS)
   add_executable(keyboard-input-tests keyboard_input_tests.cpp
+    ../app/src/main/cpp/app/desktop_input.cpp
     ../app/src/main/cpp/keyboard/keyboard.cpp ../app/src/main/cpp/keyboard/kb_layout.cpp
     ../app/src/main/cpp/keyboard/kb_swipe.cpp)
   target_compile_features(keyboard-input-tests PRIVATE cxx_std_20)

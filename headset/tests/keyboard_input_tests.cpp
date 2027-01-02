@@ -2,6 +2,7 @@
 #include <stdexcept>
 
 #include "app/desktop_buttons.h"
+#include "app/keyboard_placement.h"
 #include "keyboard/keyboard.h"
 #include "platform/assets.h"
 #include "rc/platform.h"
@@ -41,6 +42,80 @@ void ClickPlayer::Play(const std::string&, bool) {}
 void ClickPlayer::PlayHover() {}
 
 struct KeyboardInputTest {
+    static void Placement() {
+        auto check = [](bool ok, const char* message) {
+            if (!ok) throw std::runtime_error(message);
+        };
+        Pose head;
+        Window left, right;
+        left.kind = right.kind = WindowKind::Video;
+        left.visible = right.visible = true;
+        left.widthM = right.widthM = 1.6f;
+        left.aspect = right.aspect = 0.5625f;
+        left.pose.position = {-0.85f, 0, -2};
+        right.pose.position = {0.85f, 0, -2};
+        const std::vector<const Window*> screens{&left, &right};
+        check(KeyboardMonitor(head, screens, &right) == &right, "recent input breaks a tie in a gap");
+        head.orientation = Quat::Yaw(0.024f);
+        check(KeyboardMonitor(head, screens, &right) == &left, "closer edge wins in a gap");
+        head.orientation = Quat::Yaw(-0.2f);
+        check(KeyboardMonitor(head, screens, &left) == &right, "direct hit beats previous input");
+        left.pose.position = {0, 0, -3};
+        check(KeyboardMonitor(head, screens, &left) == &right, "nearest overlapping monitor");
+        right.visible = false;
+        check(KeyboardMonitor(head, screens, &right) == &left, "ignore hidden screen");
+        right.visible = true;
+        right.pose.orientation = Quat::Yaw(kPi);
+        check(KeyboardMonitor(head, screens, &right) == &left, "ignore back of screen");
+        head.orientation = Quat::Yaw(kPi);
+        check(!KeyboardMonitor(head, screens, &left), "no target behind the viewer");
+
+        left.pose.position = {0, 0, -2};
+        left.curveRadius = 2;
+        head.orientation = Quat::Yaw(-0.395f);  // inside the arc but outside the equivalent flat screen
+        right.pose = {Quat{}, {1.3f, 0, -3}};
+        check(KeyboardMonitor(head, screens, &right) == &left, "direct hit on curved edge");
+        head.orientation = Quat::AxisAngle({1, 0, 0}, -0.7f);
+        check(!KeyboardMonitor(head, {&left}, nullptr), "far miss uses original placement");
+        check(KeyboardMonitor(head, {&left}, &left) == &left, "looking down at dock after input");
+
+        Keyboard kb;
+        Window keys;
+        kb.ConfChanged();
+        kb.Size(keys);
+        head = {};
+        const float half = keys.HeightM() * 0.5f;
+        const Pose p = kb.PlaceBelow(head, left, nullptr, keys.HeightM());
+        const Vec3 top = p.Transform({0, half, 0});
+        const float bottom = left.HeightM() * 0.5f + left.ChromeGapM() + left.ChromeHeightM();
+        check(-top.y / -top.z > bottom / 2.f, "keyboard clears the screen controls in projection");
+        check(Length(p.position) <= 0.73f && Dot(Normalize(p.position), p.Forward()) > 0.9f,
+              "within reach and tilted toward the user");
+        Window dock;
+        dock.visible = true;
+        dock.pose.position = {0, -0.5f, -0.9f};
+        dock.aspect = 0.094f;
+        check(kb.PlaceBelow(head, left, &dock, keys.HeightM()).position.y < p.position.y, "avoid dock");
+        left.pose.position.y = -0.25f;
+        check(kb.PlaceBelow(head, left, nullptr, keys.HeightM()).position.y < p.position.y, "follow lower edge");
+        left.pose.position.y = -2.f;
+        check(kb.PlaceBelow(head, left, nullptr, keys.HeightM()).position.y > -0.5f, "limit drop");
+        head = {Quat::Yaw(-kPi / 2), {1, 1.6f, 2}};
+        left.pose = head * Pose{Quat{}, {0, 0, -2}};
+        const Pose side = kb.PlaceBelow(head, left, nullptr, keys.HeightM());
+        check(Length(side.position - head.Transform(p.position)) < 1e-4f, "translated side monitor");
+        head.orientation = Quat::AxisAngle({1, 0, 0}, kPi / 2);
+        left.pose = head * Pose{Quat{}, {0, 0, -2}};
+        check(KeyboardMonitor(head, {&left}, nullptr) == &left, "overhead monitor");
+        const Pose ceiling = kb.PlaceBelow(head, left, nullptr, keys.HeightM());
+        check(Length(ceiling.position - head.Transform(p.position)) < 1e-4f &&
+                  Dot(ceiling.Up(), head.orientation.Rotate(p.Up())) > 0.999f,
+              "looking straight up keeps the keys below the picture in the viewer's frame");
+        keys.pose = side;
+        kb.Size(keys);
+        check(Length(keys.pose.position - side.position) < 1e-5f, "sizing does not undo a manual move");
+    }
+
     static void Clicks() {
         Keyboard kb;
         kb.Conf().sound = "off";
@@ -181,6 +256,7 @@ struct KeyboardInputTest {
 
 int main() {
     if (!rv::kb::Data::Get().Load(rv::Assets{})) return 1;
+    rv::kb::KeyboardInputTest::Placement();
     rv::kb::KeyboardInputTest::Clicks();
     for (auto language : {"ja-JP-r", "en-US"})
         for (bool legacySetting : {false, true}) rv::kb::KeyboardInputTest::Run(language, legacySetting);

@@ -37,6 +37,7 @@
 #include "rc/platform.h"
 #include "rc/protocol.h"
 #include "stb/stb_image.h"
+#include "keyboard_placement.h"
 #include "monitor_layout.h"
 #include "multi_host.h"
 #include "pose_schedule.h"
@@ -506,6 +507,7 @@ void App::DisconnectNow() {
     }
     for (auto& [slot, ds] : m_desktopStreams) m_windows.Remove(MonitorWindowId(slot));
     m_desktopStreams.clear();
+    m_lastInputMonitor.clear();
     for (auto& [slot, sc] : m_monitorLayers) m_xr.DestroySwapchain(sc);
     m_monitorLayers.clear();
     m_monitorFresh.clear();
@@ -1178,6 +1180,22 @@ bool App::IsVisible(const std::string& id) {
     return w && w->visible;
 }
 
+Pose App::KeyboardOpenPose(Window& keyboard) {
+    if (m_mode != Mode::Desktop) return m_keyboard.PlaceInFront(m_head);
+    std::vector<const Window*> monitors;
+    const Window* last = nullptr;
+    for (const auto& [slot, stream] : m_desktopStreams) {
+        const Window* w = m_windows.Find(MonitorWindowId(slot));
+        if (!w) continue;
+        monitors.push_back(w);
+        if (MonitorKey(stream) == m_lastInputMonitor) last = w;
+    }
+    const Window* monitor = KeyboardMonitor(m_head, monitors, last);
+    if (!monitor) return m_keyboard.PlaceInFront(m_head);
+    m_keyboard.Size(keyboard);  // actual layout and user scale, even on first open
+    return m_keyboard.PlaceBelow(m_head, *monitor, m_windows.Find("dock"), keyboard.HeightM());
+}
+
 void App::ToggleWindow(const std::string& id, bool show) {
     Window* w = m_windows.Find(id);
     if (!w) return;
@@ -1193,7 +1211,8 @@ void App::ToggleWindow(const std::string& id, bool show) {
         if (transient || !m_placed.count(id) || badPos || Dot(toWin, m_head.Forward()) < 0.3f) {
             if (id == "keyboard") {
                 w->roll = 0;
-                w->pose = m_keyboard.PlaceInFront(m_head);
+                const Pose pose = KeyboardOpenPose(*w);
+                m_windows.AnimateWindowTo(*w, pose, w->widthM, 0);  // cancel any unfinished recenter
             }
             else if (id == "dock")
                 w->pose = DefaultLayoutAnchor(m_head);
@@ -3515,17 +3534,20 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         m_dragHand = held ? mouseHand : -1;
         m_dragSlot = held ? int(slot) : -1;
     };
+    // Only deliberate input counts, not a resting laser or one crossing a screen.
+    const auto focusMonitor = [&](uint16_t inputSlot) {
+        SetFocusedHost(SlotHost(inputSlot));
+        if (auto it = m_desktopStreams.find(inputSlot); it != m_desktopStreams.end())
+            m_lastInputMonitor = MonitorKey(it->second);
+    };
     // X (left) or A (right) tapped alone: back or forward button on the pointed host.
     for (int h = 0; h < 2; h++) {
         if (!backForwardTapped[h]) continue;
-        int bfHost = targetHost;
-        if (onMonitor[h]) {
-            uint16_t hSlot = 0;
-            if (ParseMonitorWindowId(m_hits[h].window->id, hSlot)) bfHost = SlotHost(hSlot);
-        }
-        StreamClient* bfClient = HostClient(bfHost);
-        if (!bfClient || bfClient->GetState() != StreamClient::State::Connected) bfClient = targetClient;
-        if (bfClient == HostClient(bfHost)) SetFocusedHost(bfHost);
+        uint16_t bfSlot = slot;
+        if (onMonitor[h] && !ParseMonitorWindowId(m_hits[h].window->id, bfSlot)) bfSlot = slot;
+        StreamClient* bfClient = HostClient(SlotHost(bfSlot));
+        if (bfClient && bfClient->GetState() == StreamClient::State::Connected) focusMonitor(bfSlot);
+        else bfClient = targetClient;
         const int index = h == 0 ? 3 : 4;
         bfClient->SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", true}});
         bfClient->SendControl({{"type", rc::msg::kMouseButton}, {"button", index}, {"down", false}});
@@ -3536,7 +3558,7 @@ void App::UpdateInput(const FrameState& frame, float dt) {
     auto button = [&](bool now, bool& prev, int index) {
         if (now != prev) {
             if (now) {
-                SetFocusedHost(targetHost);
+                focusMonitor(slot);
                 m_buttonHost[mouseHand] = targetHost;
                 st.buttons.Press(index, m_keyboard.TakeClickModifiers(), send);
                 if (m_settings.haptics) m_input.Vibrate(mouseHand, 0.25f, 0.02f);
@@ -3551,13 +3573,13 @@ void App::UpdateInput(const FrameState& frame, float dt) {
         using Pinch = HandState::Pinch;
         if (down && !st.trigger) {
             m_buttonHost[mouseHand] = targetHost;
-            SetFocusedHost(targetHost);
+            focusMonitor(slot);
             st.pinch = Pinch::Undecided;
             st.pinchTime = 0;
             st.pinchStartV = st.pinchLastV = uv.y;
         }
         const auto click = [&](int index) {
-            SetFocusedHost(targetHost);
+            focusMonitor(slot);
             st.buttons.Press(index, m_keyboard.TakeClickModifiers(), send);
             st.buttons.Release(index, send);
             if (m_settings.haptics) m_input.Vibrate(mouseHand, 0.25f, 0.02f);
@@ -3567,7 +3589,7 @@ void App::UpdateInput(const FrameState& frame, float dt) {
             if (st.pinch == Pinch::Undecided && std::fabs(uv.y - st.pinchStartV) > 0.02f) st.pinch = Pinch::Scrolling;
             if (st.pinch == Pinch::Scrolling) {
                 // The page follows the hand, as on a touch screen.
-                SetFocusedHost(targetHost);
+                focusMonitor(slot);
                 targetClient->SendControl({{"type", rc::msg::kMouseWheel}, {"dx", 0.f}, {"dy", (uv.y - st.pinchLastV) * 24.f * m_settings.scrollSpeed}});
                 st.pinchLastV = uv.y;
             } else if (st.pinch == Pinch::Undecided && st.pinchTime > 0.6f) {
@@ -3602,7 +3624,7 @@ void App::UpdateInput(const FrameState& frame, float dt) {
     const float sy = std::fabs(in.thumbstick.y) > 0.2f ? in.thumbstick.y : 0.f;
     const float sx = std::fabs(in.thumbstick.x) > 0.5f ? in.thumbstick.x : 0.f;
     if (sy != 0 || sx != 0) {
-        SetFocusedHost(targetHost);
+        focusMonitor(slot);
         targetClient->SendControl({{"type", rc::msg::kMouseWheel},
                                    {"dx", sx * dt * 8.f * m_settings.scrollSpeed},
                                    {"dy", sy * dt * 12.f * m_settings.scrollSpeed}});
